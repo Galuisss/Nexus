@@ -1,9 +1,9 @@
-import { t, locale } from './i18n.js?v=145';
-import { renderItem, turnFooter, messageEditor, isTurnRunning, formatDuration } from './views.js?v=145';
-import { filePreviewUrl, localFilePath } from './files.js?v=145';
-import { icon } from './icons.js?v=145';
-import { mountVisualizations, patchVisualizationMarkdown } from './visualizations.js?v=145';
-import { mountMermaid, preserveMermaid } from './mermaid.js?v=145';
+import { t, locale } from './i18n.js?v=158';
+import { renderItem, turnFooter, messageEditor, isTurnRunning, formatDuration } from './views.js?v=158';
+import { fileUrl, filePreviewUrl, localFilePath, newImageVersion } from './files.js?v=158';
+import { icon } from './icons.js?v=158';
+import { mountVisualizations, patchVisualizationMarkdown } from './visualizations.js?v=158';
+import { mountMermaid, preserveMermaid } from './mermaid.js?v=158';
 
 const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'functionCall', 'functionCallOutput', 'toolCallCompaction', 'webSearch', 'imageView', 'imageGeneration', 'collabAgentToolCall', 'collabToolCall']);
 const hoverActions = matchMedia('(hover: hover)');
@@ -99,7 +99,7 @@ function context(turns, threads) {
   return { agents, pendingQuestions, agentLabels: JSON.stringify([...agents]) };
 }
 
-function patchContents(node, html, { machineId, cwd } = {}) {
+function patchContents(node, html, { machineId, cwd, imageVersion } = {}) {
   const currentMessage = node.querySelector('.agent-message');
   const currentMarkdown = currentMessage?.querySelector(':scope > .markdown');
   if (currentMarkdown?.querySelector('[data-visualization-path]') && node.visualizationMachine === machineId) {
@@ -108,6 +108,7 @@ function patchContents(node, html, { machineId, cwd } = {}) {
     const nextMessage = next.content.querySelector('.agent-message');
     const nextMarkdown = nextMessage?.querySelector(':scope > .markdown');
     if (nextMarkdown) {
+      linkFiles(nextMarkdown, machineId, cwd, imageVersion);
       preserveMermaid(currentMarkdown, nextMarkdown);
       patchVisualizationMarkdown(currentMarkdown, nextMarkdown);
       const actions = nextMessage.querySelector('.agent-message-actions');
@@ -118,7 +119,6 @@ function patchContents(node, html, { machineId, cwd } = {}) {
       }
       currentMessage.toggleAttribute('tabindex', nextMessage.hasAttribute('tabindex'));
       if (nextMessage.hasAttribute('tabindex')) currentMessage.tabIndex = 0;
-      linkFiles(currentMarkdown, machineId, cwd);
       return;
     }
   }
@@ -130,6 +130,7 @@ function patchContents(node, html, { machineId, cwd } = {}) {
   const focused = node.contains(document.activeElement) ? document.activeElement : null;
   const next = document.createElement('template');
   next.innerHTML = html;
+  linkFiles(next.content, machineId, cwd, imageVersion);
   preserveMermaid(node, next.content);
   const cards = new Map([...node.querySelectorAll('details.tool-item[data-item-id]')].map(card => [card.dataset.itemId, card]));
   const sections = new Map([...node.querySelectorAll('[data-tool-card]')].map(card => [card.dataset.toolCard, card]));
@@ -165,13 +166,18 @@ function patchContents(node, html, { machineId, cwd } = {}) {
     input.replaceWith(editor);
   }
   if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
-  linkFiles(node, machineId, cwd);
 }
 
-function linkFiles(node, machineId, cwd) {
+function linkFiles(node, machineId, cwd, imageVersion) {
+  const base = `${cwd?.replace(/\/$/, '') || ''}/`;
+  node.querySelectorAll('img[src]').forEach(image => {
+    if (!image.closest('.markdown') || image.closest('.visualization, .mermaid-block')) return;
+    const path = machineId && localFilePath(base, image.getAttribute('src'));
+    if (path) image.src = fileUrl(machineId, path, true, imageVersion);
+  });
   node.querySelectorAll('a[href]').forEach(anchor => {
     if (anchor.closest('.visualization, .mermaid-block')) return;
-    const path = machineId && !anchor.hasAttribute('download') && localFilePath(`${cwd?.replace(/\/$/, '') || ''}/`, anchor.getAttribute('href'));
+    const path = machineId && !anchor.hasAttribute('download') && localFilePath(base, anchor.getAttribute('href'));
     if (path) {
       anchor.href = filePreviewUrl(machineId, path);
       anchor.removeAttribute('target');
@@ -242,7 +248,7 @@ export class ConversationRenderer {
         if (!rendered) {
           const node = document.createElement('div');
           node.className = 'conversation-item';
-          rendered = { node };
+          rendered = { node, imageVersion: newImageVersion() };
           entry.items.set(item.id, rendered);
         }
         const editing = options.editing?.itemId === item.id ? options.editing : null;
@@ -256,7 +262,8 @@ export class ConversationRenderer {
         ]);
         const dirty = this.dirty.has(turn.id) && (!this.dirty.get(turn.id) || this.dirty.get(turn.id).has(item.id));
         if (dirty || rendered.item !== item || rendered.signature !== signature) {
-          patchContents(rendered.node, renderItem(item, agents, { ...options, questionPending, turnRunning }), options);
+          const itemOptions = { ...options, questionPending, turnRunning, imageVersion: rendered.imageVersion };
+          patchContents(rendered.node, renderItem(item, agents, itemOptions), itemOptions);
           rendered.item = item;
           rendered.signature = signature;
         }

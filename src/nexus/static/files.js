@@ -1,7 +1,57 @@
-import { t } from './i18n.js?v=145';
-import { api, query } from './api.js?v=145';
+import { t } from './i18n.js?v=158';
+import { api, query } from './api.js?v=158';
 
-export const fileUrl = (machineId, path, preview = false) => `/api/machines/${encodeURIComponent(machineId)}/files/download${query({ path, ...(preview ? { preview: true } : {}) })}`;
+let imageVersionSequence = 0;
+export const newImageVersion = () => `${Date.now()}-${++imageVersionSequence}`;
+
+export const fileUrl = (machineId, path, preview = false, imageVersion) => `/api/machines/${encodeURIComponent(machineId)}/files/download${query({ path, ...(preview ? { preview: true, v: imageVersion ?? newImageVersion() } : {}) })}`;
+
+export async function downloadFile(machineId, path) {
+  const name = path.split('/').pop();
+  let handle;
+  if (window.showSaveFilePicker) {
+    try {
+      handle = await window.showSaveFilePicker({ id: 'nexus-download', suggestedName: name, startIn: 'downloads' });
+    } catch (error) {
+      if (error.name === 'AbortError') return false;
+      throw error;
+    }
+  }
+  const response = await fetch(fileUrl(machineId, path), { cache: 'no-store' });
+  if (!response.ok) {
+    const payload = await response.json();
+    throw new Error(payload.error?.message || t("无法读取文件"));
+  }
+  if (handle) {
+    const writable = await handle.createWritable();
+    await response.body.pipeTo(writable);
+    return true;
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return false;
+}
+
+export function setupFileDownloads(toast) {
+  document.addEventListener('click', async event => {
+    const button = event.target.closest('button[data-download-path]');
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    try {
+      if (await downloadFile(button.dataset.downloadMachine, button.dataset.downloadPath)) toast(t("文件已保存"));
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
 
 export function localFileReference(reference) {
   reference = reference.replace(/^([^?#]*[/.][^?#]*?):\d+(?::\d+)?(?=$|[?#])/, '$1');

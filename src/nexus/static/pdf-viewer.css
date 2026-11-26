@@ -1,0 +1,9 @@
+:root {
+  --toolbar-bg-color: light-dark(#f7f7f4, #222220);
+  --toolbar-border-color: light-dark(#e3e3dc, #3a3a36);
+  --body-bg-color: light-dark(#e9e9e4, #181817);
+  --main-color: light-dark(#262623, #e8e8e1);
+  font-family: system-ui, sans-serif;
+}
+
+#editorModeButtons, #editorModeSeparator, #secondaryOpenFile { display: none !important; }

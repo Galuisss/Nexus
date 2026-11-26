@@ -1,7 +1,7 @@
-import { api } from './api.js?v=145';
-import { t, locale } from './i18n.js?v=145';
-import { h, formatDuration } from './views.js?v=145';
-import { icon } from './icons.js?v=145';
+import { api } from './api.js?v=158';
+import { t, locale } from './i18n.js?v=158';
+import { h, formatDuration } from './views.js?v=158';
+import { icon } from './icons.js?v=158';
 
 const statuses = () => ({
   active: t("进行中"), paused: t("已暂停"), blocked: t("受阻"),

@@ -66,7 +66,8 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
                     "local", "thread", {"status": "active", "tokenBudget": None, "origin": origin}
                 )
             rpc.assert_awaited_once_with(
-                "local", "thread/goal/set",
+                "local",
+                "thread/goal/set",
                 {"threadId": "thread", "status": "active", "tokenBudget": None, "origin": origin},
             )
 
@@ -285,16 +286,181 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         ):
             await service.connect_machine("local")
             service.sessions.active_turns[("local", "thread")] = "turn"
-            service.sessions.resume_threads.add(("local", "thread"))
             await service.runtime.disconnected("local", connection, "lost")
             self.assertEqual(service.sessions.recovering_turns[("local", "thread")], "turn")
-            self.assertIn(("local", "thread"), service.sessions.resume_threads)
             await service.connect_machine("local")
             self.assertEqual(restore.await_count, 2)
             await service.disconnect_machine("local")
             self.assertNotIn("local", service.runtime.reconnect_tasks)
             self.assertNotIn("local", service.runtime.wanted)
             self.assertEqual(service.runtime.status["local"]["status"], "disconnected")
+
+    async def test_recovery_subscribes_only_active_waiting_and_viewed_sessions(self):
+        service = self.service
+        service.machine("local")["projects"] = ["/project"]
+        threads = {
+            name: {
+                "id": name,
+                "cwd": "/project",
+                "preview": name,
+                "status": {"type": "idle"},
+            }
+            for name in (
+                "running",
+                "approval",
+                "input",
+                "viewed",
+                "side",
+                "idle",
+                "closed-view",
+                "subagent",
+                "viewed-subagent",
+                "untracked",
+                "archived",
+            )
+        }
+        threads["running"]["status"] = {"type": "active", "activeFlags": []}
+        threads["approval"]["status"] = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+        threads["input"]["status"] = {"type": "active", "activeFlags": ["waitingOnUserInput"]}
+        threads["subagent"].update(status={"type": "active"}, source={"subAgent": {}})
+        threads["viewed-subagent"]["source"] = {"subAgent": {}}
+        threads["untracked"].update(status={"type": "active"}, cwd="/other")
+        threads["archived"].update(status={"type": "active"}, archived=True)
+        resumed = []
+        calls = []
+
+        async def rpc(method, params, **kwargs):
+            calls.append((method, params.get("threadId")))
+            if method == "thread/loaded/list":
+                return {"data": list(threads)}
+            if method == "thread/read":
+                return {"thread": dict(threads[params["threadId"]])}
+            if method == "config/read":
+                return {"config": {}}
+            if method == "thread/resume":
+                resumed.append(params["threadId"])
+                return {"thread": dict(threads[params["threadId"]])}
+            if method == "thread/turns/list":
+                return {"data": []}
+            self.fail(method)
+
+        connection = SimpleNamespace(rpc=rpc, hidden_threads=set(), close=AsyncMock())
+        service.runtime.connections["local"] = connection
+        service.runtime.status["local"] = {"status": "connected"}
+
+        async def ordered(machine_id, source, method, params):
+            return await source.rpc(method, params)
+
+        with service.view_threads(
+            {("local", "viewed"), ("local", "side"), ("local", "viewed-subagent")}
+        ):
+            with service.view_threads({("local", "closed-view")}):
+                pass
+            with patch.object(service, "_rpc_connection", side_effect=ordered):
+                await service._restore_observers("local", connection)
+                self.assertEqual(
+                    set(resumed),
+                    {"running", "approval", "input", "viewed", "side", "viewed-subagent"},
+                )
+                await service.history("local", "idle")
+        self.assertEqual(resumed[-1], "idle")
+        discovery = calls.index(("thread/loaded/list", None))
+        self.assertTrue(
+            all(calls.index(("thread/resume", name)) < discovery for name in ("viewed", "side"))
+        )
+
+    async def test_warm_recovery_reconciles_finished_turn_and_drops_idle_observations(self):
+        service = self.service
+        service.machine("local")["projects"] = ["/project"]
+        key = ("local", "finished")
+        service.sessions.recovering_turns[key] = "turn"
+        service.sessions.thread_details[("local", "old-idle")] = {
+            "id": "old-idle",
+            "status": {"type": "idle"},
+        }
+        connection = SimpleNamespace(hidden_threads=set(), close=AsyncMock())
+        service.runtime.connections["local"] = connection
+        resumed = []
+
+        async def rpc(machine_id, source, method, params):
+            if method == "thread/loaded/list":
+                return {"data": ["finished", "old-idle"]}
+            if method in {"thread/read", "thread/resume"}:
+                if method == "thread/resume":
+                    resumed.append(params["threadId"])
+                return {
+                    "thread": {
+                        "id": params["threadId"],
+                        "cwd": "/project",
+                        "preview": "saved",
+                        "status": {"type": "idle"},
+                    }
+                }
+            if method == "config/read":
+                return {"config": {}}
+            if method == "thread/turns/list":
+                return {"data": [{"id": "turn", "status": "completed", "items": []}]}
+            self.fail(method)
+
+        with patch.object(service, "_rpc_connection", side_effect=rpc):
+            await service._restore_observers("local", connection)
+        self.assertEqual(resumed, ["finished"])
+        self.assertNotIn(key, service.sessions.recovering_turns)
+        self.assertTrue(
+            any(event["method"] == "turn/completed" for event in service.events.history)
+        )
+
+    async def test_event_stream_tracks_views_and_replays_from_the_last_delivered_event(self):
+        from starlette.requests import Request
+
+        app = create_app(Path(self.directory.name) / "event-stream")
+        service = app.state.service
+        endpoint = next(
+            route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/events"
+        )
+        first = await service.events.publish("local", "first", {})
+        last = await service.events.publish("local", "last", {})
+        request = Request(
+            {
+                "type": "http",
+                "headers": [(b"last-event-id", f"{first['epoch']}:{first['id']}".encode())],
+            }
+        )
+        response = await endpoint(request, after=0, view=["local/thread", "local/side"])
+        stream = response.body_iterator
+        try:
+            self.assertIn("connected", await anext(stream))
+            self.assertEqual(service.viewed_threads, {("local", "thread"), ("local", "side")})
+            cursor = await anext(stream)
+            self.assertIn(f'"id": {first["id"]}', cursor)
+            replay = await anext(stream)
+            self.assertIn('"method": "last"', replay)
+            self.assertIn(f'"id": {last["id"]}', replay)
+        finally:
+            await stream.aclose()
+            self.assertEqual(service.viewed_threads, set())
+            await service.close()
+
+    async def test_viewers_release_only_their_own_sessions(self):
+        key = ("local", "thread")
+        other = ("local", "side")
+        with self.service.view_threads({key}):
+            with self.service.view_threads({key, other}):
+                self.assertEqual(self.service.viewed_threads, {key, other})
+            self.assertEqual(self.service.viewed_threads, {key})
+        self.assertEqual(self.service.viewed_threads, set())
+
+    async def test_idle_broadcast_waits_for_demand_and_active_broadcast_starts_observation(self):
+        thread = {"id": "thread", "cwd": "/project", "status": {"type": "idle"}}
+        with patch.object(self.service, "_start_observer") as observe:
+            await self.service._notification("local", "thread/started", {"thread": thread})
+            observe.assert_not_called()
+            await self.service._notification(
+                "local",
+                "thread/status/changed",
+                {"threadId": "thread", "status": {"type": "active"}},
+            )
+            observe.assert_called_once_with("local", "thread")
 
     async def test_manual_reconnect_replaces_connection_and_preserves_turn_recovery(self):
         service = self.service
@@ -311,7 +477,6 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         ):
             await service.connect_machine("local")
             service.sessions.active_turns[key] = "turn"
-            service.sessions.resume_threads.add(key)
             service.sessions.observed_threads.add(key)
 
             result = await service.reconnect_machine("local")
@@ -322,7 +487,6 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             new.connect.assert_awaited_once()
             restore.assert_awaited_with("local", new)
             self.assertEqual(service.sessions.recovering_turns[key], "turn")
-            self.assertIn(key, service.sessions.resume_threads)
             self.assertNotIn(key, service.sessions.observed_threads)
             self.assertIn("local", service.runtime.wanted)
 
@@ -355,14 +519,14 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         service.machine("local")["projects"] = ["/project"]
         cached = {"data": [{"id": "thread", "cwd": "/project"}], "nextCursor": None}
         service.listed_threads["local"] = cached
+        service.search_index.remember("local", cached["data"])
         with patch.object(service, "rpc", new_callable=AsyncMock) as rpc:
             for status in ("connecting", "reconnecting"):
                 with self.subTest(status=status):
                     service.runtime.status["local"] = {"status": status}
                     self.assertEqual(await service.list_threads("local"), cached)
-                    with self.assertRaises(NexusError) as error:
-                        await service.list_threads("local", {"scope": "history"})
-                    self.assertEqual(error.exception.status_code, 502)
+                    history = await service.list_threads("local", {"scope": "history"})
+                    self.assertEqual([thread["id"] for thread in history["data"]], ["thread"])
             rpc.assert_not_awaited()
 
     async def test_concurrent_connects_share_one_attempt_and_cancelled_caller_does_not_stop_it(
@@ -406,6 +570,32 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("local", self.service.runtime.reconnect_tasks)
         self.assertEqual(self.service.runtime.status["local"]["error"], "连接机器超时")
         connection.close.assert_awaited_once()
+
+    async def test_observer_recovery_can_outlast_the_connection_deadline(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        connection = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(), version="0.171.0")
+
+        async def restore(*args):
+            started.set()
+            await release.wait()
+
+        with (
+            patch("nexus.connections.RuntimeConnection", return_value=connection),
+            patch("nexus.connections.CONNECT_TIMEOUT", 0.02),
+            patch.object(self.service, "_restore_observers", side_effect=restore),
+            patch.object(self.service, "_start_project_index"),
+            patch.object(self.service.search_sync, "wake"),
+        ):
+            caller = asyncio.create_task(self.service.connect_machine("local"))
+            try:
+                await started.wait()
+                await asyncio.sleep(0.04)
+                self.assertFalse(caller.done())
+                connection.close.assert_not_awaited()
+            finally:
+                release.set()
+                result = await caller
+        self.assertEqual(result["status"], "connected")
 
     async def test_offline_rpc_fails_without_starting_a_connection(self):
         with patch.object(self.service, "connect_machine", new_callable=AsyncMock) as connect:
@@ -503,6 +693,7 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(archived=archived, cwd=cwd):
                         params = {
                             "scope": "history",
+                            "sortKey": "updated_at",
                             "archived": archived,
                             "searchTerm": "topic",
                             "cwd": cwd,
@@ -537,6 +728,32 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
                             {row["id"]: row["archived"] for row in actual},
                             {row["id"]: row["archived"] for row in expected},
                         )
+
+    async def test_history_uses_indexed_completion_order(self):
+        self.service.machine("local")["projects"] = ["/project"]
+        self.service.search_index.remember(
+            "local",
+            [
+                {
+                    "id": "finished",
+                    "cwd": "/project",
+                    "recencyAt": 100,
+                    "updatedAt": 900,
+                    "lastCompletedAt": 300,
+                },
+                {"id": "prompt", "cwd": "/project", "recencyAt": 200, "updatedAt": 800},
+                {"id": "resumed", "cwd": "/project", "recencyAt": 50, "updatedAt": 1000},
+            ],
+        )
+        with patch.object(self.service, "rpc", new_callable=AsyncMock) as rpc:
+            first = await self.service.list_threads("local", {"scope": "history", "limit": 1})
+            second = await self.service.list_threads(
+                "local", {"scope": "history", "limit": 1, "cursor": first["nextCursor"]}
+            )
+            rpc.assert_not_called()
+        self.assertEqual(first["data"][0]["id"], "finished")
+        self.assertEqual(second["data"][0]["id"], "prompt")
+        self.assertEqual(self.service.machine("local")["projectActivity"], {"/project": 300})
 
     async def test_loaded_scope_applies_archive_filter_without_reading_history(self):
         self.service.machine("local")["projects"] = ["/project"]

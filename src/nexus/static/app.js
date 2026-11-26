@@ -1,27 +1,28 @@
-import { t, locale, setLanguage } from './i18n.js?v=145';
-import { api, query, threadPath, openEvents } from './api.js?v=145';
-import { icon, hydrateIcons } from './icons.js?v=145';
-import * as view from './views.js?v=145';
-import { ConversationRenderer } from './conversation.js?v=145';
-import { ConversationController } from './conversation-controller.js?v=145';
-import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=145';
-import * as composer from './composer.js?v=145';
-import { GoalPanel } from './goals.js?v=145';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=145';
-import { featuresPanel, bindFeatures, toolCompactControl } from './features.js?v=145';
-import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js?v=145';
-import { FileBrowser } from './file-browser.js?v=145';
-import { TerminalBrowser } from './terminals.js?v=145';
-import { GroupChat } from './groups.js?v=145';
-import * as throughput from './throughput.js?v=145';
-import { RightPanel, setupPaneResizing } from './layout.js?v=145';
-import { setupMachineFilter } from './machine-filter.js?v=145';
-import { SidePanel } from './side.js?v=145';
-import { DeveloperPanel } from './developer.js?v=145';
-import { ContextPanel } from './context.js?v=145';
-import { AccountLimits } from './accounts.js?v=145';
-import { setupTextContextMenu, showContextMenu, copyText } from './context-menu.js?v=145';
-import './tooltip.js?v=145';
+import { t, locale, setLanguage } from './i18n.js?v=158';
+import { api, query, threadPath, openEvents } from './api.js?v=158';
+import { icon, hydrateIcons } from './icons.js?v=158';
+import * as view from './views.js?v=158';
+import { ConversationRenderer } from './conversation.js?v=158';
+import { ConversationController } from './conversation-controller.js?v=158';
+import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=158';
+import * as composer from './composer.js?v=158';
+import { GoalPanel } from './goals.js?v=158';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=158';
+import { featuresPanel, bindFeatures, toolCompactControl } from './features.js?v=158';
+import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js?v=158';
+import { FileBrowser } from './file-browser.js?v=158';
+import { setupFileDownloads } from './files.js?v=158';
+import { TerminalBrowser } from './terminals.js?v=158';
+import { GroupChat } from './groups.js?v=158';
+import * as throughput from './throughput.js?v=158';
+import { RightPanel, setupPaneResizing } from './layout.js?v=158';
+import { setupMachineFilter } from './machine-filter.js?v=158';
+import { SidePanel } from './side.js?v=158';
+import { DeveloperPanel } from './developer.js?v=158';
+import { ContextPanel } from './context.js?v=158';
+import { AccountLimits } from './accounts.js?v=158';
+import { setupTextContextMenu, showContextMenu, copyText } from './context-menu.js?v=158';
+import './tooltip.js?v=158';
 
 const $ = id => document.getElementById(id);
 const state = {
@@ -52,6 +53,7 @@ const currentProject = () => view.projectFromFilter(state.filter);
 const listProject = () => state.search.trim() && state.searchMode === 'id' ? null : currentProject();
 const asThread = thread => ({ ...thread, machineId: thread.machineId || state.selected?.machineId, machineName: thread.machineName || machine(thread.machineId || state.selected?.machineId)?.name });
 const run = fn => (...args) => Promise.resolve(fn(...args)).catch(error => toast(error.message, true));
+setupFileDownloads(toast);
 let listRefreshTimer;
 let searchTimer;
 let renderFrame;
@@ -98,6 +100,7 @@ const goalPanel = new GoalPanel({
 });
 const sidePanel = new SidePanel({
   rightPanel,
+  onViewChange: syncViewedThreads,
   toast, models: () => state.currentModels, threads: () => state.threads,
   connection: id => !state.online ? t("服务重连中") : machine(id)?.status === 'reconnecting' ? t("机器重连中") : '',
   openThread: selectThread,
@@ -143,6 +146,7 @@ const groupChat = new GroupChat({
 setupTextContextMenu(toast);
 
 function showSessions({ updateHash = true } = {}) {
+  fileBrowser.rememberPosition();
   state.section = 'sessions';
   state.filesFromSession = false;
   terminalBrowser.hide();
@@ -182,6 +186,7 @@ async function openFiles(route = {}) {
 }
 
 async function openTerminals(id) {
+  fileBrowser.rememberPosition();
   saveDraft();
   closeSelectMenu();
   state.section = 'terminals';
@@ -199,6 +204,7 @@ async function openTerminals(id) {
 }
 
 async function openGroups(name) {
+  fileBrowser.rememberPosition();
   saveDraft();
   closeSelectMenu();
   state.section = 'groups';
@@ -351,6 +357,7 @@ function updateSummaries(machineId, summaries) {
 }
 
 function renderNavigation() {
+  syncViewedThreads();
   const filter = state.section === 'sessions' ? state.filter : state.section;
   $('machine-nav').innerHTML = view.machineNav(state.machines, state.threads, filter, state.collapsedMachines, state.online);
   $('main-nav').querySelectorAll('[data-filter]').forEach(button => button.classList.toggle('active', button.dataset.filter === filter));
@@ -442,6 +449,7 @@ function refreshComposer() {
 }
 
 function activityLabel() {
+  if (conversation.retryingTurnId) return t("重连中");
   if (state.detail?.status?.activeFlags?.includes('waitingOnApproval')) return t("等待审批");
   if (state.detail?.status?.activeFlags?.includes('waitingOnUserInput')) return t("等待回答");
   const turn = [...conversation.turns].reverse().find(turn => ['inProgress', 'active'].includes(turn.status));
@@ -789,6 +797,7 @@ function clearSelection() {
   state.selected = null;
   state.detail = null;
   conversation.select(null);
+  syncViewedThreads();
   state.editing = null;
   state.settings = {};
   state.tokenUsage = null;
@@ -831,6 +840,7 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   $('welcome').hidden = true;
   $('thread-view').hidden = false;
   $('app').classList.add('mobile-detail');
+  syncViewedThreads();
   $('message-input').value = localStorage.getItem(draftStorageKey(selectedKey())) || '';
   resizeComposer();
   showThreadError();
@@ -1593,6 +1603,10 @@ function handleEvent(event) {
     const thread = state.threads.find(thread => thread.id === p.threadId && thread.machineId === event.machineId);
     if (thread) updateSummaries(event.machineId, [{ ...thread, status: p.status }]);
   }
+  if (method === 'turn/completed') {
+    const thread = state.threads.find(thread => thread.id === p.threadId && thread.machineId === event.machineId);
+    if (thread) updateSummaries(event.machineId, [{ ...thread, status: { type: 'idle' }, lastCompletedAt: Math.max(thread.lastCompletedAt || 0, p.turn.completedAt || 0) }]);
+  }
 }
 
 function handleThreadEvent(event, turnChanged) {
@@ -1625,7 +1639,10 @@ function handleThreadEvent(event, turnChanged) {
     }
     if (state.tasksOpen && method === 'item/completed' && p.item.type === 'commandExecution') refreshTasks().catch(() => {});
     scheduleConversation();
-  } else if (method === 'error') showThreadError(p.error?.message || p.message || t("执行出错"));
+  } else if (method === 'error') {
+    if (!p.willRetry) showThreadError(p.error?.message || p.message || t("执行出错"));
+    refreshComposer();
+  }
   else if (method === 'thread/archived' || method === 'thread/unarchived') applyArchived(event.machineId, p.threadId, method === 'thread/archived');
   else if (method === 'thread/name/updated') { state.detail.name = p.threadName || p.name; renderHeader(); }
   else if (method === 'thread/reverted') state.tokenUsage = null;
@@ -2029,7 +2046,8 @@ $('theme-toggle').addEventListener('click', () => {
 $('open-nav').addEventListener('click', showNavigation);
 $('close-nav').addEventListener('click', hideNavigation);
 $('nav-scrim').addEventListener('click', hideNavigation);
-$('back-to-list').addEventListener('click', () => $('app').classList.remove('mobile-detail'));
+$('back-to-list').addEventListener('click', () => { $('app').classList.remove('mobile-detail'); syncViewedThreads(); });
+window.addEventListener('resize', syncViewedThreads);
 document.querySelector('.brand').addEventListener('click', event => { event.preventDefault(); showSessions({ updateHash: false }); clearSelection(); history.replaceState(null, '', location.pathname); });
 document.addEventListener('click', event => {
   if (!event.target.closest('#thread-menu')) $('thread-menu').open = false;
@@ -2105,6 +2123,16 @@ function connectEvents() {
     setConnection(online);
     if (online && reconnecting) syncClient().catch(error => showThreadError(error.message));
   });
+  syncViewedThreads();
+}
+
+function syncViewedThreads() {
+  if (!events) return;
+  const visible = state.section === 'sessions' && state.selected
+    && (innerWidth > 720 || $('app').classList.contains('mobile-detail'));
+  const views = visible ? [state.selected] : [];
+  if (visible && sidePanel.opened && sidePanel.id) views.push({ machineId: sidePanel.parent.machineId, threadId: sidePanel.id });
+  events.setViews(views);
 }
 
 async function boot() {

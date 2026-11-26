@@ -11,6 +11,71 @@ from nexus.events import EventBroker
 from nexus.search import SearchIndex, SearchSync
 
 
+class SearchIndexTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.directory.name))
+        self.index = SearchIndex(self.database)
+
+    def tearDown(self):
+        self.database.close()
+        self.directory.cleanup()
+
+    def test_completion_orders_history_and_search_across_pages_and_reopen(self):
+        self.index.remember(
+            "machine",
+            [
+                {
+                    "id": "finished",
+                    "cwd": "/project",
+                    "name": "topic",
+                    "recencyAt": 100,
+                    "updatedAt": 900,
+                },
+                {
+                    "id": "prompt",
+                    "cwd": "/project",
+                    "name": "topic",
+                    "recencyAt": 200,
+                    "updatedAt": 800,
+                },
+                {
+                    "id": "resumed",
+                    "cwd": "/project",
+                    "name": "topic",
+                    "recencyAt": 50,
+                    "updatedAt": 1000,
+                },
+            ],
+        )
+        rowid, _, _ = self.index.versions("machine", "finished")
+        self.index.replace_turns(rowid, [{"id": "turn", "completedAt": 300}], [], set(), "900")
+        for index in (self.index, SearchIndex(self.database)):
+            for mode, term in (("list", ""), ("title", "topic")):
+                with self.subTest(mode=mode):
+                    ids, cursor = [], None
+                    while True:
+                        page = index.query(
+                            term, mode, [("machine", "/project")], limit=1, cursor=cursor
+                        )
+                        ids.extend(thread["id"] for thread in page["data"])
+                        cursor = page["nextCursor"]
+                        if not cursor:
+                            break
+                    self.assertEqual(ids, ["finished", "prompt", "resumed"])
+
+    def test_native_metadata_preserves_completion_and_revert_recomputes_it(self):
+        thread = {"id": "thread", "cwd": "/project", "recencyAt": 100, "updatedAt": 900}
+        self.index.remember("machine", [thread])
+        rowid, _, _ = self.index.versions("machine", "thread")
+        self.index.replace_turns(rowid, [{"id": "turn", "completedAt": 300}], [], set(), "900")
+        self.index.remember("machine", [{**thread, "updatedAt": 1000}])
+        self.assertEqual(self.index.completions("machine"), {"thread": 300})
+        self.index.replace_turns(rowid, [], [], set(), "1000")
+        self.assertEqual(self.index.completions("machine"), {"thread": 0})
+        self.assertEqual(self.index.project_activity("machine"), {"/project": 100})
+
+
 class History:
     def __init__(self):
         self.threads = {

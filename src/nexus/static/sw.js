@@ -1,24 +1,32 @@
-const CACHE = 'nexus-shell-v145';
+const CACHE = 'nexus-shell-v158';
 const PREFERENCES = 'nexus-preferences';
 const ASSETS = [
   '/', '/offline.html', '/manifest.webmanifest',
-  '/static/style.css?v=145', '/static/app.js?v=145', '/static/api.js?v=145', '/static/views.js?v=145',
-  '/static/i18n.js?v=145', '/static/en.js?v=145', '/static/manifest.zh-CN.webmanifest?v=145',
-  '/static/composer.js?v=145', '/static/select.js?v=145', '/static/pwa.js?v=145', '/static/icons.js?v=145', '/static/files.js?v=145', '/static/file-browser.js?v=145',
-  '/static/goals.js?v=145',
-  '/static/throughput.js?v=145', '/static/markdown.js?v=145', '/static/layout.js?v=145', '/static/machine-filter.js?v=145',
-  '/static/context-menu.js?v=145', '/static/groups.js?v=145',
-  '/static/tooltip.js?v=145', '/static/accounts.js?v=145', '/static/features.js?v=145',
-  '/static/conversation.js?v=145', '/static/conversation-state.js?v=145', '/static/conversation-controller.js?v=145',
-  '/static/conversation-actions.js?v=145',
-  '/static/context.js?v=145', '/static/side.js?v=145', '/static/developer.js?v=145', '/static/terminals.js?v=145',
-  '/static/vendor/xterm.js?v=145', '/static/vendor/xterm-addon-fit.js?v=145', '/static/vendor/xterm.css?v=145',
-  '/static/visualizations.js?v=145', '/static/vendor/visualize-template.html?v=145', '/static/vendor/visualize-calendar.js?v=145', '/static/vendor/lucide.js?v=145',
-  '/static/vendor/marked.js?v=145', '/static/vendor/purify.js?v=145',
-  '/static/mermaid.js?v=145', '/static/vendor/mermaid.js?v=145',
-  '/static/vendor/katex.js?v=145', '/static/vendor/katex.css', '/static/favicon.svg?v=145',
-  '/static/icon-192.png?v=145', '/static/icon-512.png?v=145', '/static/icon-maskable-512.png?v=145',
-  '/static/apple-touch-icon.png?v=145',
+  '/static/style.css?v=158', '/static/app.js?v=158', '/static/api.js?v=158', '/static/views.js?v=158',
+  '/static/i18n.js?v=158', '/static/en.js?v=158', '/static/manifest.zh-CN.webmanifest?v=158',
+  '/static/composer.js?v=158', '/static/select.js?v=158', '/static/pwa.js?v=158', '/static/icons.js?v=158', '/static/files.js?v=158', '/static/file-browser.js?v=158',
+  '/static/goals.js?v=158',
+  '/static/throughput.js?v=158', '/static/markdown.js?v=158', '/static/layout.js?v=158', '/static/machine-filter.js?v=158',
+  '/static/context-menu.js?v=158', '/static/groups.js?v=158',
+  '/static/tooltip.js?v=158', '/static/accounts.js?v=158', '/static/features.js?v=158',
+  '/static/conversation.js?v=158', '/static/conversation-state.js?v=158', '/static/conversation-controller.js?v=158',
+  '/static/conversation-actions.js?v=158',
+  '/static/context.js?v=158', '/static/side.js?v=158', '/static/developer.js?v=158', '/static/terminals.js?v=158',
+  '/static/vendor/xterm.js?v=158', '/static/vendor/xterm-addon-fit.js?v=158', '/static/vendor/xterm.css?v=158',
+  '/static/visualizations.js?v=158', '/static/vendor/visualize-template.html?v=158', '/static/vendor/visualize-calendar.js?v=158', '/static/vendor/lucide.js?v=158',
+  '/static/vendor/marked.js?v=158', '/static/vendor/purify.js?v=158',
+  '/static/mermaid.js?v=158', '/static/vendor/mermaid.js?v=158',
+  '/static/pdf-viewer.js?v=158', '/static/pdf-viewer.css?v=158',
+  ...[
+    'web/viewer.html', 'web/viewer.mjs', 'web/viewer.css',
+    'build/pdf.mjs', 'build/pdf.worker.mjs', 'build/pdf.renderer.mjs',
+  ].map(path => `/static/vendor/pdfjs-6.5.438/${path}?v=158`),
+  '/static/vendor/pdfjs-6.5.438/web/locale/locale.json',
+  '/static/vendor/pdfjs-6.5.438/web/locale/en-US/viewer.ftl',
+  '/static/vendor/pdfjs-6.5.438/web/locale/zh-CN/viewer.ftl',
+  '/static/vendor/katex.js?v=158', '/static/vendor/katex.css', '/static/favicon.svg?v=158',
+  '/static/icon-192.png?v=158', '/static/icon-512.png?v=158', '/static/icon-maskable-512.png?v=158',
+  '/static/apple-touch-icon.png?v=158',
 ];
 
 self.addEventListener('message', event => {
@@ -44,8 +52,8 @@ self.addEventListener('push', event => {
     let error;
     try {
       await self.registration.showNotification(english ? titles[title] || title : title, {
-        body, tag: message.tag, renotify: Boolean(message.tag), icon: '/static/icon-192.png?v=145',
-        badge: '/static/icon-192.png?v=145', data: { url: message.url || '/' },
+        body, tag: message.tag, renotify: Boolean(message.tag), icon: '/static/icon-192.png?v=158',
+        badge: '/static/icon-192.png?v=158', data: { url: message.url || '/' },
       });
     } catch (cause) {
       if (!message.testId) throw cause;

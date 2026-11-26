@@ -8,6 +8,7 @@ import json
 import logging
 import time
 from collections import defaultdict
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from uuid import uuid4
 
@@ -34,6 +35,7 @@ from .tool_call_protocol import (
     text_projection_supported,
     text_tokens,
 )
+from .upstream import UpstreamHTTPClient
 
 logger = logging.getLogger(__name__)
 CALLS = {"function_call", "custom_tool_call"}
@@ -50,11 +52,23 @@ def is_tool_output(item):
     return item.get("type") in OUTPUTS and "call_id" in item
 
 
+class UpstreamStreamingResponse(StreamingResponse):
+    def __init__(self, *args, cleanup, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.cleanup.aclose()
+
+
 class ToolContext:
     def __init__(self, service):
         self.service = service
         self.db, self.lock = service.database.connection, service.database.lock
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=30))
+        self.http = UpstreamHTTPClient()
         self.serving_locks = defaultdict(asyncio.Lock)
         with self.lock, self.db:
             self.db.executescript("""
@@ -782,9 +796,16 @@ class ToolContext:
                 body = encode(payload).encode()
         if await request.is_disconnected():
             return Response(status_code=499)
-        upstream = await self.http.send(
-            self.http.build_request(request.method, url, headers=headers, content=body), stream=True
-        )
+        cleanup = AsyncExitStack()
+        try:
+            upstream = await cleanup.enter_async_context(
+                self.http.stream(request.method, url, headers=headers, content=body)
+            )
+        except httpx.RequestError as error:
+            status = 504 if isinstance(error, httpx.TimeoutException) else 502
+            raise NexusError(
+                f"上游连接失败（{type(error).__name__}）", status_code=status
+            ) from error
         response_headers = {
             k: v
             for k, v in upstream.headers.items()
@@ -796,8 +817,10 @@ class ToolContext:
             suffix == "responses" and payload is not None and payload.get("stream") is True
         ) or "text/event-stream" in upstream.headers.get("content-type", "")
         if upstream.status_code >= 400 or not streaming:
-            content = await upstream.aread()
-            await upstream.aclose()
+            try:
+                content = await upstream.aread()
+            finally:
+                await cleanup.aclose()
             if upstream.status_code < 400 and suffix == "responses/compact":
                 compacted = json.loads(content)
                 counter = self.by_token(state["token"])["counter"]
@@ -840,8 +863,8 @@ class ToolContext:
                                     )
                     yield (line + "\n").encode()
             finally:
-                await upstream.aclose()
+                await cleanup.aclose()
 
-        return StreamingResponse(
-            stream(), status_code=upstream.status_code, headers=response_headers
+        return UpstreamStreamingResponse(
+            stream(), status_code=upstream.status_code, headers=response_headers, cleanup=cleanup
         )

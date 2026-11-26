@@ -11,14 +11,14 @@ def thread_time(thread: dict, sort_key: str = "recency_at") -> int:
     field = {"recency_at": "recencyAt", "updated_at": "updatedAt", "created_at": "createdAt"}[
         sort_key
     ]
-    return thread.get(field) or thread.get("updatedAt") or thread.get("createdAt") or 0
+    value = thread.get(field) or thread.get("updatedAt") or thread.get("createdAt") or 0
+    return max(value, thread.get("lastCompletedAt") or 0) if sort_key == "recency_at" else value
 
 
 class SessionState:
     def __init__(self):
         self.active_turns: dict[tuple[str, str], str] = {}
         self.observed_threads: set[tuple[str, str]] = set()
-        self.resume_threads: set[tuple[str, str]] = set()
         self.recovering_turns: dict[tuple[str, str], str] = {}
         self.thread_details: dict[tuple[str, str], dict] = {}
         self.fresh_threads: dict[tuple[str, str], dict] = {}
@@ -42,7 +42,6 @@ class SessionState:
             self.active_turns.pop(key, None)
         if method in {"thread/closed", "thread/archived", "thread/deleted"}:
             self.observed_threads.discard(key)
-            self.resume_threads.discard(key)
             self.recovering_turns.pop(key, None)
             fresh = self.fresh_threads.get(key)
             if method == "thread/archived" and fresh and not fresh["turns"]:
@@ -116,12 +115,19 @@ class SessionState:
 
     def remember_thread(self, machine_id: str, thread: dict) -> None:
         details = self.thread_details.setdefault((machine_id, thread["id"]), {})
+        thread["lastCompletedAt"] = max(
+            details.get("lastCompletedAt") or 0, thread.get("lastCompletedAt") or 0
+        )
         # Native summaries can omit a saved name; explicit name updates clear it.
         if not thread.get("name") and details.get("name"):
             thread["name"] = details["name"]
         details.update({field: value for field, value in thread.items() if field != "turns"})
 
     def remember_turns(self, machine_id: str, thread_id: str, turns: list[dict]) -> None:
+        completed = max((turn.get("completedAt") or 0 for turn in turns), default=0)
+        if completed:
+            details = self.thread_details.setdefault((machine_id, thread_id), {})
+            details["lastCompletedAt"] = max(details.get("lastCompletedAt") or 0, completed)
         for turn in turns:
             self.compaction_ids.setdefault((machine_id, thread_id), set()).update(
                 item["id"]
@@ -180,7 +186,6 @@ class SessionState:
 
     def forget_machine(self, machine_id: str) -> None:
         self.clear_machine(machine_id)
-        self.resume_threads = {key for key in self.resume_threads if key[0] != machine_id}
         self.recovering_turns = {
             key: turn for key, turn in self.recovering_turns.items() if key[0] != machine_id
         }
@@ -224,7 +229,6 @@ class SessionState:
             result_key = (machine_id, result["thread"]["id"])
             if method in {"thread/start", "thread/resume", "thread/fork"}:
                 self.observed_threads.add(result_key)
-                self.resume_threads.add(result_key)
                 self.remember_settings(result_key, result)
                 if summary := (params.get("config") or {}).get("model_reasoning_summary"):
                     self.remember_settings(result_key, {"summary": summary})
@@ -245,13 +249,13 @@ class SessionState:
             self.remember_turns(
                 machine_id, result["thread"]["id"], result["thread"].get("turns", [])
             )
+            result["thread"]["lastCompletedAt"] = self.thread_details[result_key]["lastCompletedAt"]
         if method == "thread/turns/list":
             if result.get("data"):
                 self.fresh_threads.pop(key, None)
             self.remember_turns(machine_id, params["threadId"], result.get("data", []))
         if method in {"thread/archive", "thread/unsubscribe"}:
             self.observed_threads.discard(key)
-            self.resume_threads.discard(key)
             fresh = self.fresh_threads.get(key)
             if method == "thread/archive" and fresh and not fresh["turns"]:
                 fresh["archived"] = True

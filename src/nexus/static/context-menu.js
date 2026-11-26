@@ -1,5 +1,5 @@
-import { t } from './i18n.js?v=145';
-import { icon } from './icons.js?v=145';
+import { t } from './i18n.js?v=158';
+import { icon } from './icons.js?v=158';
 
 const menu = document.createElement('div');
 menu.className = 'context-menu';

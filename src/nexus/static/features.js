@@ -1,5 +1,5 @@
-import { api } from './api.js?v=145';
-import { setSettingsDisabled } from './select.js?v=145';
+import { api } from './api.js?v=158';
+import { setSettingsDisabled } from './select.js?v=158';
 
 export function featuresPanel(features = {}) {
   return `<label class="switch-field"><span><strong>Tool call ID</strong></span><input type="checkbox" role="switch" id="feature-tool-call-id" aria-label="Tool call ID" ${features.toolCallId ? 'checked' : ''}><span class="switch-track" aria-hidden="true"></span></label>`;

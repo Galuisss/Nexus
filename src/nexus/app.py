@@ -128,7 +128,7 @@ def create_app(
         service.push.public_key()
         subject = os.environ.get("NEXUS_PUSH_SUBJECT") or str(request.base_url).rstrip("/")
         service.push.subscribe(body, subject)
-        service.observe_loaded()
+        service.observe_active()
         return {"subscribed": True}
 
     @app.delete("/api/push/subscriptions")
@@ -366,7 +366,7 @@ def create_app(
     async def rename_file(machine_id: str, body: FileRename):
         return await service.files.rename(machine_id, body)
 
-    @app.get("/api/machines/{machine_id}/files/download")
+    @app.api_route("/api/machines/{machine_id}/files/download", methods=["GET", "HEAD"])
     async def download_file(machine_id: str, path: str, preview: bool = False):
         local, staging = await service.files.download(machine_id, path)
         info = file_info(local)
@@ -757,42 +757,60 @@ def create_app(
         threadId: str | None = None,
         after: int | None = None,
         epoch: str | None = None,
+        view: list[str] = Query(default=[]),
     ):
         last_id = request.headers.get("last-event-id")
-        if after is None and last_id:
+        if last_id:
             if ":" in last_id:
                 epoch, last_id = last_id.rsplit(":", 1)
             after = int(last_id)
+        views = set()
+        for reference in view:
+            host, separator, thread = reference.partition("/")
+            if not separator or not thread:
+                raise NexusError("view 格式应为 machineId/threadId")
+            service.machine(host)
+            views.add((host, thread))
 
         async def stream():
+            cursor = (
+                service.events.cursor()
+                if after is None
+                else {"epoch": epoch or service.events.epoch, "id": after}
+            )
             iterator = service.events.subscribe(
-                after=after,
+                after=cursor["id"],
                 machine_id=machineId,
                 thread_id=threadId,
-                epoch=epoch,
+                epoch=cursor["epoch"],
             )
             pending = asyncio.create_task(anext(iterator))
-            try:
-                yield ": connected\n\n"
-                while True:
-                    ready, _ = await asyncio.wait({pending}, timeout=15)
-                    if not ready:
-                        yield ": keepalive\n\n"
-                        continue
-                    try:
-                        event = pending.result()
-                    except StopAsyncIteration:
-                        return
+            with service.view_threads(views):
+                try:
+                    yield ": connected\n\n"
                     yield (
-                        f"id: {event['epoch']}:{event['id']}\nevent: nexus\n"
-                        f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                        f"id: {cursor['epoch']}:{cursor['id']}\nevent: cursor\n"
+                        f"data: {json.dumps(cursor)}\n\n"
                     )
-                    pending = asyncio.create_task(anext(iterator))
-            finally:
-                pending.cancel()
-                with suppress(asyncio.CancelledError, StopAsyncIteration):
-                    await pending
-                await iterator.aclose()
+                    while True:
+                        ready, _ = await asyncio.wait({pending}, timeout=15)
+                        if not ready:
+                            yield ": keepalive\n\n"
+                            continue
+                        try:
+                            event = pending.result()
+                        except StopAsyncIteration:
+                            return
+                        yield (
+                            f"id: {event['epoch']}:{event['id']}\nevent: nexus\n"
+                            f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                        )
+                        pending = asyncio.create_task(anext(iterator))
+                finally:
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError, StopAsyncIteration):
+                        await pending
+                    await iterator.aclose()
 
         return StreamingResponse(
             stream(),

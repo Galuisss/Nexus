@@ -46,8 +46,7 @@ class MachineConnections:
 
     async def _connect_with_timeout(self, machine_id: str) -> dict:
         try:
-            async with asyncio.timeout(CONNECT_TIMEOUT):
-                return await self._connect(machine_id)
+            return await self._connect(machine_id)
         except TimeoutError as exc:
             error = NexusError("连接机器超时", status_code=504)
             self.status[machine_id] = {"status": "reconnecting", "error": str(error)}
@@ -89,7 +88,8 @@ class MachineConnections:
             )
             self.connections[machine_id] = connection
             try:
-                await connection.connect()
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    await connection.connect()
                 await self.service._restore_observers(machine_id, connection)
             except (Exception, asyncio.CancelledError) as exc:
                 self.connections.pop(machine_id, None)

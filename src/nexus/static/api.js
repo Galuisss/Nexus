@@ -1,4 +1,4 @@
-import { t } from './i18n.js?v=145';
+import { t } from './i18n.js?v=158';
 export class ApiError extends Error {
   constructor(message, status, detail) {
     super(message);
@@ -48,12 +48,23 @@ export function openEvents(onEvent, onConnection = () => {}) {
   let source;
   let closed = false;
   let timer;
+  let cursor;
+  let views = '';
+  let updatePending = false;
 
   function connect() {
     source?.close();
-    source = new EventSource('/api/events');
-    source.addEventListener('nexus', event => onEvent(JSON.parse(event.data)));
-    source.onmessage = event => onEvent(JSON.parse(event.data));
+    const params = new URLSearchParams(views);
+    if (cursor) { params.set('after', cursor.id); params.set('epoch', cursor.epoch); }
+    source = new EventSource(`/api/events${params.size ? `?${params}` : ''}`);
+    source.addEventListener('cursor', event => { cursor = JSON.parse(event.data); });
+    const receive = event => {
+      const payload = JSON.parse(event.data);
+      cursor = { id: payload.id, epoch: payload.epoch };
+      onEvent(payload);
+    };
+    source.addEventListener('nexus', receive);
+    source.onmessage = receive;
     source.onopen = () => onConnection(true);
     source.onerror = () => onConnection(false);
   }
@@ -75,6 +86,19 @@ export function openEvents(onEvent, onConnection = () => {}) {
   connect();
   timer = setTimeout(checkConnection, 10000);
   return {
+    setViews(threads) {
+      const params = new URLSearchParams();
+      for (const ref of [...new Set(threads.map(thread => `${thread.machineId}/${thread.threadId}`))].sort()) params.append('view', ref);
+      const next = params.toString();
+      if (next === views || closed) return;
+      views = next;
+      if (updatePending) return;
+      updatePending = true;
+      queueMicrotask(() => {
+        updatePending = false;
+        if (!closed) connect();
+      });
+    },
     close() {
       closed = true;
       clearTimeout(timer);

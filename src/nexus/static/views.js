@@ -1,8 +1,8 @@
-import { t, locale } from './i18n.js?v=145';
-import { markdown } from './markdown.js?v=145';
-import { icon } from './icons.js?v=145';
-import * as throughput from './throughput.js?v=145';
-import { fileUrl } from './files.js?v=145';
+import { t, locale } from './i18n.js?v=158';
+import { markdown } from './markdown.js?v=158';
+import { icon } from './icons.js?v=158';
+import * as throughput from './throughput.js?v=158';
+import { fileUrl } from './files.js?v=158';
 
 export const h = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 export { markdown };
@@ -53,8 +53,8 @@ export function timeAgo(value) {
 }
 
 export const threadTime = thread => {
-  const value = thread.recencyAt || thread.updatedAt || thread.createdAt || 0;
-  return typeof value === 'number' ? value * (value < 1e12 ? 1000 : 1) : new Date(value).getTime();
+  const values = [thread.recencyAt || thread.updatedAt || thread.createdAt || 0, thread.lastCompletedAt || 0];
+  return Math.max(...values.map(value => typeof value === 'number' ? value * (value < 1e12 ? 1000 : 1) : new Date(value).getTime()));
 };
 export const byRecent = (a, b) => threadTime(b) - threadTime(a);
 export function sessionSections(threads, requests = []) {
@@ -194,6 +194,16 @@ function toolItem(item, title, glyph, content, { cards = false, status = '' } = 
 
 const toolValue = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '';
 const toolFinished = item => item._active === false || ['completed', 'failed', 'declined', 'cancelled', 'interrupted'].includes(item.status);
+const toolTextTypes = new Set(['text', 'inputText', 'input_text', 'output_text']);
+
+function toolResult(value) {
+  const content = Array.isArray(value) ? value : value?.content;
+  if (Array.isArray(content) && content.some(block => toolTextTypes.has(block?.type))) {
+    return content.map(block => toolTextTypes.has(block?.type)
+      ? block.text : toolValue(block)).join('\n');
+  }
+  return toolValue(value?.structuredContent ?? value);
+}
 
 function toolCard(id, title, value) {
   return `<section class="tool-card" data-tool-card="${h(id)}"><div class="tool-card-heading">${h(title)}</div><pre>${h(toolValue(value))}</pre></section>`;
@@ -201,7 +211,7 @@ function toolCard(id, title, value) {
 
 function toolCards(item, title, input, output) {
   const content = toolCard(`${item.id}:call`, t("工具调用"), input)
-    + (output === undefined ? '' : toolCard(`${item.id}:result`, t("工具返回"), output));
+    + (output === undefined ? '' : toolCard(`${item.id}:result`, t("工具返回"), toolResult(output)));
   return toolItem(item, title, 'terminal', content, { cards: true });
 }
 
@@ -286,7 +296,7 @@ export function messageEditor(editing, running = false) {
   return `<form class="message-editor" data-edit-form><textarea class="message-edit-input" data-item-id="${h(editing.itemId)}" aria-label="${t("编辑消息")}" rows="3" ${editing.saving ? 'disabled' : ''} data-i18n-aria-label="编辑消息">${h(editing.text)}</textarea>${editing.error ? `<div class="message-edit-error" role="alert">${h(editing.error)}</div>` : ''}<div class="message-edit-actions"><button class="button subtle" type="button" data-cancel-edit ${editing.saving ? 'disabled' : ''} data-i18n="取消">${t("取消")}</button><button class="button primary" type="submit" ${editing.saving || (!editing.text.trim() && !editing.hasAttachments) || (editing.recovery && running) ? 'disabled' : ''}>${editing.saving ? t("正在重新发送…") : running ? t("停止并重新发送") : t("重新发送")}</button></div></form>`;
 }
 
-function userContent(item, machineId) {
+function userContent(item, machineId, imageVersion) {
   const parts = Array.isArray(item.content) ? item.content : [];
   const lines = itemText(item).split('\n');
   const filePattern = /^(?:Attached file: |附件文件：)(\/.*)$/;
@@ -294,11 +304,11 @@ function userContent(item, machineId) {
   const text = lines.filter(line => !filePattern.test(line)).join('\n');
   const images = parts.filter(part => ['localImage', 'image', 'input_image'].includes(part.type));
   const downloads = files.map(path => {
-    return `<a class="message-file" href="${h(fileUrl(machineId, path))}" download data-tooltip="${h(path)}">${icon('file-code')}<span>${h(basename(path))}</span>${icon('download')}</a>`;
+    return `<button type="button" class="message-file" data-download-machine="${h(machineId)}" data-download-path="${h(path)}" data-tooltip="${h(path)}">${icon('file-code')}<span>${h(basename(path))}</span>${icon('download')}</button>`;
   }).join('');
   return h(text) + downloads + images.map(image => {
-    const url = /^(data:image\/(png|jpeg|webp|gif);base64,|https?:\/\/)/i.test(image.url || '') ? image.url : image.path && machineId ? fileUrl(machineId, image.path, true) : '';
-    const download = image.path && machineId ? `<a class="message-file" href="${h(fileUrl(machineId, image.path))}" download data-tooltip="${h(image.path)}">${icon('image')}<span>${h(basename(image.path))}</span>${icon('download')}</a>` : '';
+    const url = /^(data:image\/(png|jpeg|webp|gif);base64,|https?:\/\/)/i.test(image.url || '') ? image.url : image.path && machineId ? fileUrl(machineId, image.path, true, imageVersion) : '';
+    const download = image.path && machineId ? `<button type="button" class="message-file" data-download-machine="${h(machineId)}" data-download-path="${h(image.path)}" data-tooltip="${h(image.path)}">${icon('image')}<span>${h(basename(image.path))}</span>${icon('download')}</button>` : '';
     return url ? `<button type="button" class="message-image" data-preview-image aria-label="${t("预览图片")}" data-i18n-aria-label="预览图片"><img src="${h(url)}" alt="${t("用户图片")}" loading="lazy" data-i18n-alt="用户图片"></button>${download}` : `<div class="message-image-path">${icon('image')}${h(image.path || t("图片"))}</div>`;
   }).join('');
 }
@@ -309,7 +319,7 @@ function agentMessageActions(item, { busy, editing, readOnly, turnRunning }) {
   return `<div class="agent-message-actions" role="group" aria-label="${t("这条消息的操作")}" data-i18n-aria-label="这条消息的操作"><button class="icon-button" data-copy-message="${h(item.id)}" data-tooltip="${t("复制这条消息")}" aria-label="${t("复制这条消息")}" data-i18n-data-tooltip="复制这条消息" data-i18n-aria-label="复制这条消息">${icon('copy')}</button><button class="icon-button" data-fork-message="${h(item.id)}" data-tooltip="${t("从消息末尾分叉")}" aria-label="${t("从消息末尾分叉")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-data-tooltip="从消息末尾分叉" data-i18n-aria-label="从消息末尾分叉">${icon('git-fork')}</button><button class="icon-button" data-regenerate-message="${h(item.id)}" data-tooltip="${t("重新生成这条消息")}" aria-label="${t("重新生成这条消息")}" ${busy || editing ? 'disabled' : ''} data-i18n-data-tooltip="重新生成这条消息" data-i18n-aria-label="重新生成这条消息">${icon('refresh')}</button></div>`;
 }
 
-export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, readOnly = false } = {}) {
+export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, imageVersion, readOnly = false } = {}) {
   switch (item.type) {
     case 'userMessage': {
       const delivery = messageDelivery(item);
@@ -319,7 +329,7 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
       const sentAt = item.startedAtMs ?? item.completedAtMs;
       const timestamp = sentAt == null ? '' : `<time class="message-time" datetime="${new Date(sentAt).toISOString()}" data-tooltip="${t("发送时间")}" data-i18n-data-tooltip="发送时间">${formatDateTime(sentAt / 1000)}</time>`;
       const retry = item._sendError ? `<button class="icon-button small message-send-error" data-retry-message="${h(item.id)}" data-tooltip="${t("发送失败：{0}。点击重新发送", h(item._sendError))}" aria-label="${t("发送失败，重新发送")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-aria-label="发送失败，重新发送">${icon('circle-alert')}</button>` : '';
-      const content = editing?.itemId === item.id && !editing.regenerating ? messageEditor(editing, running) : `<div class="user-bubble">${userContent(item, machineId)}</div>${copiedRecipients(delivery)}${readOnly ? '' : `<div class="message-actions${item._sendError ? ' has-send-error' : ''}">${timestamp}<button class="icon-button small" data-copy-message="${h(item.id)}" data-tooltip="${t("复制消息")}" aria-label="${t("复制消息")}" data-i18n-data-tooltip="复制消息" data-i18n-aria-label="复制消息">${icon('copy')}</button>${retry || `<button class="icon-button small" data-edit-message="${h(item.id)}" data-tooltip="${t("编辑消息")}" aria-label="${t("编辑消息")}" ${busy || editing?.saving || item._local ? 'disabled' : ''} data-i18n-data-tooltip="编辑消息" data-i18n-aria-label="编辑消息">${icon('pencil')}</button>`}</div>`}`;
+      const content = editing?.itemId === item.id && !editing.regenerating ? messageEditor(editing, running) : `<div class="user-bubble">${userContent(item, machineId, imageVersion)}</div>${copiedRecipients(delivery)}${readOnly ? '' : `<div class="message-actions${item._sendError ? ' has-send-error' : ''}">${timestamp}<button class="icon-button small" data-copy-message="${h(item.id)}" data-tooltip="${t("复制消息")}" aria-label="${t("复制消息")}" data-i18n-data-tooltip="复制消息" data-i18n-aria-label="复制消息">${icon('copy')}</button>${retry || `<button class="icon-button small" data-edit-message="${h(item.id)}" data-tooltip="${t("编辑消息")}" aria-label="${t("编辑消息")}" ${busy || editing?.saving || item._local ? 'disabled' : ''} data-i18n-data-tooltip="编辑消息" data-i18n-aria-label="编辑消息">${icon('pencil')}</button>`}</div>`}`;
       const label = !incoming && name ? `<div class="message-source">${icon('link')}${h(name)}</div>` : '';
       return `<div class="message user-message${incoming ? ' incoming-message' : ''}" data-message-id="${h(item.id)}"${readOnly ? '' : ' tabindex="0"'}>${header ? `${header.avatar}<div class="incoming-message-content">${header.meta}${content}</div>` : label + content}</div>`;
     }
@@ -352,7 +362,7 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
       return toolCards(item, title, item.arguments ?? item.input, result ?? (item.type !== 'functionCall' && toolFinished(item) ? '' : undefined));
     }
     case 'functionCallOutput':
-      return toolItem(item, [item.namespace, item.name].filter(Boolean).join(' · ') || t("工具返回"), 'corner-down-left', toolCard(`${item.id}:result`, t("工具返回"), item.output), { cards: true });
+      return toolItem(item, [item.namespace, item.name].filter(Boolean).join(' · ') || t("工具返回"), 'corner-down-left', toolCard(`${item.id}:result`, t("工具返回"), toolResult(item.output)), { cards: true });
     case 'webSearch':
       return toolItem(item, item.query ? t("搜索 {0}", item.query) : t("网页搜索"), 'globe', `<pre>${h(JSON.stringify(item.action || item, null, 2))}</pre>`);
     case 'plan':

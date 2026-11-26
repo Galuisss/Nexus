@@ -8,7 +8,7 @@ import json
 import logging
 import re
 from collections import defaultdict
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -95,6 +95,7 @@ class SessionService:
         self.messaging = AgentMessaging(self)
         self.listed_threads: dict[str, dict] = {}
         self.observer_tasks: set[asyncio.Task] = set()
+        self.viewers: dict[object, set[tuple[str, str]]] = {}
         self.project_tasks: dict[str, asyncio.Task] = {}
         self.title_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self.pending_requests: dict[str, dict] = {}
@@ -318,7 +319,11 @@ class SessionService:
                 if message[:2] != key
             }
         if (
-            (method == "thread/started" and not params["thread"].get("ephemeral"))
+            (
+                method == "thread/started"
+                and not params["thread"].get("ephemeral")
+                and self._needs_observer(machine_id, params["thread"])
+            )
             or method == "thread/status/changed"
             and params["status"].get("type") == "active"
         ):
@@ -354,6 +359,7 @@ class SessionService:
             "thread/unarchived",
             "thread/reverted",
             "thread/status/changed",
+            "thread/closed",
             "turn/started",
             "turn/completed",
         } or (
@@ -574,8 +580,8 @@ class SessionService:
 
     async def _index_projects(self, machine: dict, threads: list[dict]) -> None:
         projects = machine.setdefault("projects", [])
-        activity = machine.setdefault("projectActivity", {})
-        changed = False
+        cached = await asyncio.to_thread(self.search_index.project_activity, machine["id"])
+        activity = {cwd: cached[cwd] for cwd in projects if cwd in cached}
         for thread in threads:
             cwd = thread.get("cwd")
             if cwd not in projects or thread.get("ephemeral"):
@@ -583,8 +589,8 @@ class SessionService:
             updated = thread_time(thread)
             if updated > activity.get(cwd, 0):
                 activity[cwd] = updated
-                changed = True
-        if changed:
+        if activity != machine.get("projectActivity", {}):
+            machine["projectActivity"] = activity
             if not self.demo:
                 self.store.save()
             await self._machine_event(machine["id"])
@@ -650,7 +656,12 @@ class SessionService:
         return await self.runtime.reconnect(machine_id)
 
     async def _observe_thread(
-        self, machine_id: str, thread_id: str, connection: RuntimeConnection
+        self,
+        machine_id: str,
+        thread_id: str,
+        connection: RuntimeConnection,
+        *,
+        active_only: bool = False,
     ) -> None:
         key = (machine_id, thread_id)
         await self.message_history.ready(machine_id, thread_id)
@@ -666,10 +677,13 @@ class SessionService:
             thread = summary["thread"]
             if (
                 thread.get("cwd") not in self.machine(machine_id).get("projects", [])
+                or thread.get("archived")
                 or thread.get("ephemeral")
-                or isinstance(thread.get("source"), dict)
-                and "subAgent" in thread["source"]
+                or is_subagent(thread)
+                and key not in self.viewed_threads
             ):
+                return
+            if active_only and not self._needs_observer(machine_id, thread):
                 return
             if not await self._can_list_thread(machine_id, summary["thread"], connection):
                 return
@@ -683,7 +697,6 @@ class SessionService:
             if self.runtime.connections.get(machine_id) is not connection:
                 return
             self.sessions.observed_threads.add(key)
-            self.sessions.resume_threads.add(key)
             self.sessions.remember_thread(machine_id, result["thread"])
             self.sessions.remember_settings(key, result)
             if (
@@ -714,20 +727,77 @@ class SessionService:
             logger.warning("Could not restore session %s/%s: %s", machine_id, thread_id, exc)
 
     async def _restore_observers(self, machine_id: str, connection: RuntimeConnection) -> None:
-        threads = {
-            thread_id for host, thread_id in self.sessions.resume_threads if host == machine_id
+        priority = {
+            thread_id
+            for host, thread_id in (
+                self.viewed_threads
+                | self.sessions.active_turns.keys()
+                | self.sessions.recovering_turns.keys()
+            )
+            if host == machine_id
         }
+        priority.update(
+            thread_id
+            for (host, thread_id), thread in self.sessions.thread_details.items()
+            if host == machine_id and self._needs_observer(machine_id, thread)
+        )
+        priority.update(
+            request["threadId"]
+            for request in self.pending_requests.values()
+            if request["machineId"] == machine_id and request.get("threadId")
+        )
+        await asyncio.gather(
+            *(self._observe_thread(machine_id, thread_id, connection) for thread_id in priority)
+        )
         try:
             loaded = await self._rpc_connection(machine_id, connection, "thread/loaded/list", {})
-            threads.update(loaded["data"])
         except NexusError as exc:
             logger.warning("Could not discover sessions on %s: %s", machine_id, exc)
+            return
+        semaphore = asyncio.Semaphore(8)
+
+        async def discover(thread_id: str) -> None:
+            async with semaphore:
+                await self._observe_thread(machine_id, thread_id, connection, active_only=True)
+
         await asyncio.gather(
             *(
-                self._observe_thread(machine_id, thread_id, connection)
-                for thread_id in threads
-                if thread_id not in connection.hidden_threads
+                discover(thread_id)
+                for thread_id in loaded["data"]
+                if thread_id not in priority and thread_id not in connection.hidden_threads
             )
+        )
+        logger.info(
+            "Restored observers on %s: %d subscribed, %d loaded",
+            machine_id,
+            sum(host == machine_id for host, _ in self.sessions.observed_threads),
+            len(loaded["data"]),
+        )
+
+    @property
+    def viewed_threads(self) -> set[tuple[str, str]]:
+        return set().union(*self.viewers.values())
+
+    @contextmanager
+    def view_threads(self, threads: set[tuple[str, str]]):
+        viewer = object()
+        self.viewers[viewer] = threads
+        try:
+            yield
+        finally:
+            self.viewers.pop(viewer)
+
+    def _needs_observer(self, machine_id: str, thread: dict) -> bool:
+        key = (machine_id, thread["id"])
+        status = thread.get("status", {})
+        return (
+            status.get("type") == "active"
+            or bool(
+                set(status.get("activeFlags", [])) & {"waitingOnApproval", "waitingOnUserInput"}
+            )
+            or key in self.viewed_threads
+            or key in self.sessions.active_turns
+            or key in self.sessions.recovering_turns
         )
 
     def _start_observer(self, machine_id: str, thread_id: str | None = None) -> None:
@@ -743,7 +813,7 @@ class SessionService:
         self.observer_tasks.add(task)
         task.add_done_callback(self.observer_tasks.discard)
 
-    def observe_loaded(self) -> None:
+    def observe_active(self) -> None:
         for machine_id in self.runtime.connections:
             self._start_observer(machine_id)
 
@@ -976,6 +1046,31 @@ class SessionService:
                 directories = [cwd] if cwd in projects else []
             if not directories:
                 return {"data": [], "nextCursor": None}
+            if scope == "history" and params["sortKey"] == "recency_at":
+                result = await asyncio.to_thread(
+                    self.search_index.query,
+                    params.get("searchTerm") or "",
+                    "list",
+                    [(machine["id"], cwd) for cwd in directories],
+                    archived=params.get("archived"),
+                    cursor=params.get("cursor"),
+                    limit=params["limit"],
+                )
+                result["data"] = [
+                    {
+                        **thread,
+                        "botId": bot_id(thread["id"]),
+                        "machineId": machine["id"],
+                        "machineName": machine["name"],
+                    }
+                    for thread in result["data"]
+                ]
+                for thread in result["data"]:
+                    details = self.sessions.thread_details.get((machine["id"], thread["id"]), {})
+                    if "status" in details:
+                        thread["status"] = details["status"]
+                await self._index_projects(machine, result["data"])
+                return result
             state = self.runtime.status.get(machine["id"], {})
             if state.get("status") == "disconnected":
                 return {"data": [], "nextCursor": None}
@@ -997,6 +1092,7 @@ class SessionService:
                     return cached
                 raise NexusError(state.get("error") or "机器正在连接", status_code=502)
             if scope == "loaded":
+                completions = await asyncio.to_thread(self.search_index.completions, machine["id"])
                 loaded = await self.rpc(machine["id"], "thread/loaded/list", {})
                 hidden = (
                     self.runtime.connections[machine["id"]].hidden_threads
@@ -1018,6 +1114,10 @@ class SessionService:
                     if isinstance(summary, Exception):
                         raise summary
                     thread = summary["thread"]
+                    thread["lastCompletedAt"] = max(
+                        thread.get("lastCompletedAt") or 0, completions.get(thread["id"]) or 0
+                    )
+                    self.sessions.remember_thread(machine["id"], thread)
                     if (
                         not thread.get("ephemeral")
                         and not is_side(thread)

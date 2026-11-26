@@ -105,7 +105,13 @@ class AgentMessaging:
                 "cwd": thread.get("cwd", ""),
                 **{
                     field: thread[field]
-                    for field in ("status", "recencyAt", "updatedAt", "createdAt")
+                    for field in (
+                        "status",
+                        "recencyAt",
+                        "lastCompletedAt",
+                        "updatedAt",
+                        "createdAt",
+                    )
                     if field in thread
                 },
             }

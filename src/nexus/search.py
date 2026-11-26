@@ -79,12 +79,17 @@ class SearchIndex:
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(threads)")}
             if "updated_at" in columns:
                 self.db.execute("ALTER TABLE threads RENAME COLUMN updated_at TO recency_at")
-                self.db.execute(
-                    "UPDATE threads SET recency_at=COALESCE(json_extract(metadata, '$.recencyAt'), recency_at)"
-                )
                 self.db.execute("""UPDATE threads SET
                     indexed_version=CASE WHEN indexed_version=version THEN CAST(CAST(recency_at AS INTEGER) AS TEXT) END,
                     version=CAST(CAST(recency_at AS INTEGER) AS TEXT)""")
+            self.db.execute("""UPDATE threads SET metadata=json_set(metadata, '$.lastCompletedAt',
+                COALESCE((SELECT max(json_extract(version, '$[1]')) FROM turns
+                    WHERE thread_rowid=threads.id), 0))""")
+            self.db.execute("""UPDATE threads SET recency_at=max(COALESCE(
+                NULLIF(json_extract(metadata, '$.recencyAt'), 0),
+                NULLIF(json_extract(metadata, '$.updatedAt'), 0),
+                json_extract(metadata, '$.createdAt'), 0),
+                json_extract(metadata, '$.lastCompletedAt'))""")
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS threads_scope ON threads(machine_id, cwd, archived, recency_at DESC)"
             )
@@ -99,6 +104,10 @@ class SearchIndex:
                     (machine_id, thread["id"]),
                 ).fetchone()
                 before = json.loads(previous[0]) if previous else None
+                metadata["lastCompletedAt"] = max(
+                    metadata.get("lastCompletedAt") or 0,
+                    (before or {}).get("lastCompletedAt") or 0,
+                )
                 fields = (
                     "name",
                     "title",
@@ -107,6 +116,7 @@ class SearchIndex:
                     "archived",
                     "updatedAt",
                     "recencyAt",
+                    "lastCompletedAt",
                     "status",
                     "path",
                 )
@@ -114,7 +124,7 @@ class SearchIndex:
                     before.get(field) != metadata.get(field) for field in fields
                 ):
                     changed.append(metadata)
-                version = str(thread_time(thread))
+                version = str(thread_time(thread, "updated_at"))
                 row = self.db.execute(
                     """
                     INSERT INTO threads(machine_id, thread_id, cwd, recency_at, archived, metadata, version)
@@ -128,7 +138,7 @@ class SearchIndex:
                         machine_id,
                         thread["id"],
                         thread["cwd"],
-                        thread_time(thread),
+                        thread_time(metadata),
                         bool(thread.get("archived")),
                         json.dumps(metadata, ensure_ascii=False),
                         version,
@@ -158,6 +168,24 @@ class SearchIndex:
             rows = self.db.execute("SELECT machine_id, metadata FROM threads").fetchall()
         return [{**json.loads(row["metadata"]), "machineId": row["machine_id"]} for row in rows]
 
+    def completions(self, machine_id: str) -> dict[str, int]:
+        with self.lock:
+            return dict(
+                self.db.execute(
+                    "SELECT thread_id, json_extract(metadata, '$.lastCompletedAt') FROM threads WHERE machine_id=?",
+                    (machine_id,),
+                )
+            )
+
+    def project_activity(self, machine_id: str) -> dict[str, int]:
+        with self.lock:
+            return dict(
+                self.db.execute(
+                    "SELECT cwd, max(recency_at) FROM threads WHERE machine_id=? GROUP BY cwd",
+                    (machine_id,),
+                )
+            )
+
     def find_addresses(self, identifier: str, machine_id: str | None = None) -> list[dict]:
         with self.lock:
             rows = self.db.execute(
@@ -182,7 +210,7 @@ class SearchIndex:
 
     def replace_turns(
         self, rowid: int, turns: list[dict], entries: list[dict], changed: set[str], version: str
-    ) -> None:
+    ) -> dict | None:
         with self.lock, self.db:
             retained = {turn["id"] for turn in turns}
             old = {
@@ -213,6 +241,18 @@ class SearchIndex:
                 [(rowid, turn["id"], turn_version(turn)) for turn in turns],
             )
             self.db.execute("UPDATE threads SET indexed_version=? WHERE id=?", (version, rowid))
+            metadata = json.loads(
+                self.db.execute("SELECT metadata FROM threads WHERE id=?", (rowid,)).fetchone()[0]
+            )
+            completed = max((turn.get("completedAt") or 0 for turn in turns), default=0)
+            if metadata.get("lastCompletedAt") == completed:
+                return None
+            metadata["lastCompletedAt"] = completed
+            self.db.execute(
+                "UPDATE threads SET metadata=?, recency_at=? WHERE id=?",
+                (json.dumps(metadata, ensure_ascii=False), thread_time(metadata), rowid),
+            )
+            return metadata
 
     def prune(self, machine_id: str, retained: set[str]) -> list[str]:
         with self.lock, self.db:
@@ -242,11 +282,11 @@ class SearchIndex:
         cursor: str | None = None,
         limit: int = 10,
     ) -> dict:
-        if not term or not projects or allowed == set():
+        if not projects or allowed == set() or not term and mode != "list":
             return {"data": [], "nextCursor": None}
         folded = term.casefold()
         args: list = []
-        if mode == "id":
+        if mode in {"id", "list"}:
             statement = "SELECT t.*, NULL AS text, NULL AS kind FROM threads t"
         else:
             match = "instr(d.folded, ?) > 0"
@@ -267,6 +307,11 @@ class SearchIndex:
                 JOIN documents d ON d.id=m.document_id"""
         scope = "(" + " OR ".join("(t.machine_id=? AND t.cwd=?)" for _ in projects) + ")"
         args.extend(part for project in projects for part in project)
+        if mode == "list" and term:
+            scope += """ AND instr(lower(COALESCE(json_extract(t.metadata, '$.name'), '') ||
+                char(10) || COALESCE(json_extract(t.metadata, '$.preview'), '') ||
+                char(10) || t.cwd), ?) > 0"""
+            args.append(term.lower())
         if mode == "id":
             scope += " AND substr(lower(t.thread_id), -length(?))=?"
             args.extend([folded, folded])
@@ -397,7 +442,15 @@ class SearchSync:
             "nexus/threads/changed",
             {
                 "updated": [
-                    {**thread, **details.get((machine_id, thread["id"]), {})} for thread in updated
+                    {
+                        **thread,
+                        **details.get((machine_id, thread["id"]), {}),
+                        "lastCompletedAt": max(
+                            thread.get("lastCompletedAt") or 0,
+                            details.get((machine_id, thread["id"]), {}).get("lastCompletedAt") or 0,
+                        ),
+                    }
+                    for thread in updated
                 ],
                 "removedThreadIds": sorted(removed),
             },
@@ -479,6 +532,7 @@ class SearchSync:
                         "limit": 100,
                         "cursor": cursor,
                         "useStateDbOnly": not full,
+                        "sortKey": "updated_at",
                     },
                 )
                 page = result["data"]
@@ -488,10 +542,11 @@ class SearchSync:
                 await self._publish_threads(machine_id, updates)
                 if full:
                     await self._publish(machine_id)
-                newest = max([newest, *(thread_time(thread) for thread in page)])
+                newest = max([newest, *(thread_time(thread, "updated_at") for thread in page)])
                 cursor = result.get("nextCursor")
                 if not cursor or (
-                    not full and any(thread_time(thread) < watermark for thread in page)
+                    not full
+                    and any(thread_time(thread, "updated_at") < watermark for thread in page)
                 ):
                     break
             self.watermarks[(machine_id, archived)] = newest
@@ -653,6 +708,16 @@ class SearchSync:
                             machine_id, "thread/items/list", {**params, "turnId": turn_id}
                         )
                     )
-        await asyncio.to_thread(
-            self.index.replace_turns, rowid, turns, entries, changed, str(thread_time(thread))
+        updated = await asyncio.to_thread(
+            self.index.replace_turns,
+            rowid,
+            turns,
+            entries,
+            changed,
+            str(thread_time(thread, "updated_at")),
         )
+        if updated:
+            details = self.service.sessions.thread_details.get((machine_id, thread_id))
+            if details is not None:
+                details["lastCompletedAt"] = updated["lastCompletedAt"]
+            await self._publish_threads(machine_id, [updated])

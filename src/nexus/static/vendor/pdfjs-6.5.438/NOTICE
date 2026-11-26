@@ -1,0 +1,8 @@
+PDF.js 6.5.438, Mozilla Foundation, Apache-2.0.
+Source: https://github.com/mozilla/pdf.js/releases/tag/v6.5.438
+Distribution: pdfjs-6.5.438-dist.zip.
+
+Nexus adds versioned viewer resource URLs and its PDF stylesheet to web/viewer.html.
+web/viewer.mjs adds live language switching to GenericL10n and cancels stale DOM translations.
+Source maps, demo/debug files, the scripting sandbox and unused locales are omitted.
+Adobe CMaps, standard fonts and other bundled resources retain their license files.

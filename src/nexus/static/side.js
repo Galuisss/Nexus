@@ -1,20 +1,20 @@
-import { t, locale } from './i18n.js?v=145';
-import { api, threadPath } from './api.js?v=145';
-import { icon } from './icons.js?v=145';
-import { ConversationRenderer } from './conversation.js?v=145';
-import { ConversationController } from './conversation-controller.js?v=145';
-import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=145';
-import * as view from './views.js?v=145';
-import * as composer from './composer.js?v=145';
-import { GoalPanel } from './goals.js?v=145';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=145';
-import { toolCompactControl } from './features.js?v=145';
+import { t, locale } from './i18n.js?v=158';
+import { api, threadPath } from './api.js?v=158';
+import { icon } from './icons.js?v=158';
+import { ConversationRenderer } from './conversation.js?v=158';
+import { ConversationController } from './conversation-controller.js?v=158';
+import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=158';
+import * as view from './views.js?v=158';
+import * as composer from './composer.js?v=158';
+import { GoalPanel } from './goals.js?v=158';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=158';
+import { toolCompactControl } from './features.js?v=158';
 
 const $ = id => document.getElementById(`side-${id}`);
 
 export class SidePanel {
-  constructor({ toast, models, threads, connection, openThread, openImage, refreshRequests, rightPanel, openModal, closeModal }) {
-    Object.assign(this, { toast, models, threads, connection, openThread, openImage, refreshRequests, rightPanel });
+  constructor({ toast, models, threads, connection, openThread, openImage, refreshRequests, rightPanel, openModal, closeModal, onViewChange }) {
+    Object.assign(this, { toast, models, threads, connection, openThread, openImage, refreshRequests, rightPanel, onViewChange });
     rightPanel.register('side', $('pane'), () => this.show(false));
     this.renderer = new ConversationRenderer($('conversation'));
     this.contextRenderer = new ConversationRenderer($('context'));
@@ -68,6 +68,7 @@ export class SidePanel {
 
   show(open = true) {
     this.opened = open;
+    this.onViewChange?.();
     this.rightPanel.show('side', open);
     document.getElementById('toggle-side').classList.toggle('active', open);
     document.getElementById('toggle-side').setAttribute('aria-expanded', String(open));
@@ -315,7 +316,9 @@ export class SidePanel {
     else if (method === 'thread/reverted') this.tokenUsage = null;
     else if (method === 'thread/status/changed' && this.thread) this.thread.status = p.status;
     else if (method === 'thread/name/updated') this.names.set(this.id, p.threadName || p.name);
-    else if (method === 'error') this.error(p.error?.message || p.message || t("执行出错"));
+    else if (method === 'error') {
+      if (!p.willRetry) this.error(p.error?.message || p.message || t("执行出错"));
+    }
     else if (turnChanged) {
       this.renderer.invalidate(p.turnId || p.turn?.id, p.itemId || p.item?.id);
       if (this.thread && ['turn/started', 'turn/completed'].includes(method)) this.thread.status = { type: method === 'turn/started' ? 'active' : 'idle' };
@@ -395,7 +398,7 @@ export class SidePanel {
     const duration = turn && view.turnDuration(turn);
     $('duration').textContent = duration == null ? '' : view.formatDuration(duration);
     const item = [...(turn?.items || [])].reverse().find(item => item._active ?? (item.status === 'inProgress' || view.isCompactionRunning(item, true)));
-    $('activity').textContent = this.thread && view.isWaiting(this.thread) ? view.statusLabel(this.thread) : item?.type === 'contextCompaction' ? t("正在压缩") : item?.type === 'toolCallCompaction' ? t("正在压缩 Tool call") : item?.type === 'agentMessage' ? t("正在回复") : item?.type === 'commandExecution' ? t("执行命令") : item?.progressMessage || t("思考中");
+    $('activity').textContent = this.conversation.retryingTurnId ? t("重连中") : this.thread && view.isWaiting(this.thread) ? view.statusLabel(this.thread) : item?.type === 'contextCompaction' ? t("正在压缩") : item?.type === 'toolCallCompaction' ? t("正在压缩 Tool call") : item?.type === 'agentMessage' ? t("正在回复") : item?.type === 'commandExecution' ? t("执行命令") : item?.progressMessage || t("思考中");
   }
 
   renderControls() {

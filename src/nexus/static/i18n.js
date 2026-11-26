@@ -1,4 +1,4 @@
-import english from './en.js?v=145';
+import english from './en.js?v=158';
 
 const storageKey = 'nexus-language';
 const supported = ['en', 'zh-CN'];
@@ -29,7 +29,7 @@ export function translateDOM(root = document) {
 function applyLanguage() {
   document.documentElement.lang = language;
   const manifest = document.querySelector('link[rel="manifest"]');
-  if (manifest) manifest.href = language === 'en' ? '/manifest.webmanifest' : '/static/manifest.zh-CN.webmanifest?v=145';
+  if (manifest) manifest.href = language === 'en' ? '/manifest.webmanifest' : '/static/manifest.zh-CN.webmanifest?v=158';
   translateDOM();
   delete document.documentElement.dataset.languagePending;
 }

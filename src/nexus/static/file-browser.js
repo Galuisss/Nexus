@@ -1,18 +1,21 @@
-import { t } from './i18n.js?v=145';
-import { api, query } from './api.js?v=145';
-import { fileUrl, filePreviewUrl, localFilePath } from './files.js?v=145';
-import { icon } from './icons.js?v=145';
-import { h } from './views.js?v=145';
-import { markdown } from './markdown.js?v=145';
-import { mountMermaid } from './mermaid.js?v=145';
-import { setupMachineFilter } from './machine-filter.js?v=145';
-import { showContextMenu } from './context-menu.js?v=145';
+import { t } from './i18n.js?v=158';
+import { api, query } from './api.js?v=158';
+import { fileUrl, filePreviewUrl, localFilePath } from './files.js?v=158';
+import { icon } from './icons.js?v=158';
+import { h } from './views.js?v=158';
+import { markdown } from './markdown.js?v=158';
+import { mountMermaid } from './mermaid.js?v=158';
+import { setupMachineFilter } from './machine-filter.js?v=158';
+import { showContextMenu } from './context-menu.js?v=158';
+import { PDFPreview } from './pdf-viewer.js?v=158';
 
 const $ = id => document.getElementById(id);
 const imagePattern = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
 const markdownPattern = /\.(md|markdown|mdown)$/i;
 const maxTextPreviewSize = 2 * 1024 * 1024;
 const editorText = text => text.replace(/\r\n?/g, '\n');
+const positionStorageKey = 'nexus-file-positions';
+const positionKey = (machineId, path) => JSON.stringify([machineId, path]);
 
 export class FileBrowser {
   constructor({ onNavigate, onBack, onOpenNavigation, onOpenTerminal, openModal, closeModal, toast }) {
@@ -23,6 +26,9 @@ export class FileBrowser {
     this.closeModal = closeModal;
     this.paths = new Map();
     this.histories = new Map();
+    this.positions = new Map();
+    try { this.positions = new Map(JSON.parse(localStorage.getItem(positionStorageKey) || '[]')); }
+    catch { /* Start with no saved reading positions. */ }
     this.entries = [];
     this.navigation = 0;
     this.objectUrl = null;
@@ -65,22 +71,31 @@ export class FileBrowser {
     });
     $('files-preview-back').addEventListener('click', onBack);
     $('files-preview-mode').addEventListener('click', () => {
-      this.source = !this.source;
-      this.renderText();
+      this.setTextMode(!this.source, this.editing);
     });
     $('files-edit').addEventListener('click', () => {
-      this.editing = true;
       this.draft = editorText(this.text);
-      this.source = true;
-      this.renderText();
+      this.setTextMode(true, true);
     });
     $('files-save').addEventListener('click', () => this.save());
     $('files-cancel').addEventListener('click', () => {
       if (!this.canLeave()) return;
-      this.editing = false;
-      this.source = false;
       $('files-edit-error').hidden = true;
-      this.renderText();
+      this.setTextMode(false);
+    });
+    for (const container of [$('files-list'), $('files-preview-content')]) {
+      container.addEventListener('scroll', () => this.rememberPosition(), { capture: true, passive: true });
+      for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+        container.addEventListener(type, () => { this.positionRestore = null; }, { passive: true });
+      }
+    }
+    const flushPosition = () => {
+      this.rememberPosition();
+      this.persistPositions();
+    };
+    window.addEventListener('pagehide', flushPosition);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushPosition();
     });
     $('files-preview-content').addEventListener('input', event => {
       if (!event.target.matches('.files-editor')) return;
@@ -99,6 +114,7 @@ export class FileBrowser {
       this.save();
     });
     window.addEventListener('beforeunload', event => {
+      flushPosition();
       if (!this.dirty && !this.saving) return;
       event.preventDefault();
       event.returnValue = '';
@@ -211,7 +227,15 @@ export class FileBrowser {
         const result = await api(`/machines/${encodeURIComponent(machineId)}/files/rename`, {
           method: 'POST', body: { path: file.path, name: form.get('name') },
         });
+        this.rememberPosition();
         const replace = path => path === file.path || path?.startsWith(`${file.path}/`) ? result.path + path.slice(file.path.length) : path;
+        for (const [key, position] of [...this.positions]) {
+          const [machine, path] = JSON.parse(key);
+          if (machine !== machineId || replace(path) === path) continue;
+          this.positions.delete(key);
+          this.positions.set(positionKey(machineId, replace(path)), position);
+        }
+        this.persistPositions();
         const history = this.histories.get(machineId);
         if (history) {
           for (const entry of history.entries) {
@@ -222,10 +246,9 @@ export class FileBrowser {
         if (this.machineId === machineId && this.file && replace(this.file.path) !== this.file.path) {
           this.file = { ...this.file, path: replace(this.file.path), name: form.get('name') };
           $('files-preview-name').dataset.tooltip = this.file.path;
-          $('files-preview-download').href = fileUrl(machineId, this.file.path);
-          $('files-preview-download').download = this.file.name;
+          $('files-preview-download').dataset.downloadPath = this.file.path;
           $('files-preview-mode').hidden = !this.editable || !markdownPattern.test(this.file.name);
-          if (this.editable) this.renderText();
+          if (this.editable) { this.renderText(); this.restorePosition(); }
           else this.updateEditorControls();
         }
         if (this.machineId === machineId) await this.loadEntries();
@@ -331,29 +354,74 @@ export class FileBrowser {
   }
 
   rememberPosition() {
-    const history = this.histories.get(this.machineId);
-    const entry = history?.entries[history.index];
+    if ($('files-workspace').hidden || this.positionRestore) return;
+    const entry = this.currentEntry;
     if (!entry || entry.path !== this.path || entry.file !== (this.file?.path || null)) return;
     if ($('files-browser').getClientRects().length) {
       entry.listScroll = { top: $('files-list').scrollTop, left: $('files-list').scrollLeft };
+      this.positions.set(positionKey(this.machineId, this.path), { listScroll: entry.listScroll });
     }
     const content = $('files-preview-content').querySelector('.files-editor') || $('files-preview-content');
-    entry.previewScroll = { top: content.scrollTop, left: content.scrollLeft };
-    entry.source = Boolean(this.source);
+    if (this.file && content.getClientRects().length) {
+      entry[this.scrollKey] = { top: content.scrollTop, left: content.scrollLeft };
+      if (!this.editing) {
+        entry.source = Boolean(this.source);
+        if (this.pdfPreview?.position) entry.pdfPosition = this.pdfPreview.position;
+        this.positions.set(positionKey(this.machineId, this.file.path), {
+          source: entry.source, previewScroll: entry.previewScroll, sourceScroll: entry.sourceScroll,
+          pdfPosition: entry.pdfPosition,
+        });
+      }
+    }
+    clearTimeout(this.positionTimer);
+    this.positionTimer = setTimeout(() => this.persistPositions(), 150);
   }
 
-  restorePosition(entry, generation) {
+  persistPositions() {
+    clearTimeout(this.positionTimer);
+    try { localStorage.setItem(positionStorageKey, JSON.stringify([...this.positions])); }
+    catch { /* Keep reading positions in memory when storage is unavailable. */ }
+  }
+
+  get scrollKey() {
+    return this.editing && this.source ? 'editorScroll' : this.source ? 'sourceScroll' : 'previewScroll';
+  }
+
+  get currentEntry() {
+    const history = this.histories.get(this.machineId);
+    return history?.entries[history.index];
+  }
+
+  setTextMode(source, editing = false) {
+    this.rememberPosition();
+    this.source = source;
+    this.editing = editing;
+    this.renderText();
+    this.restorePosition();
+  }
+
+  restorePosition(entry = this.currentEntry, generation = this.navigation) {
+    const container = $('files-preview-content');
+    const content = container.querySelector('.files-editor') || container;
+    const listScroll = { top: 0, left: 0, ...entry.listScroll };
+    const previewScroll = { top: 0, left: 0, ...entry[this.scrollKey] };
     const restore = () => {
-      if (generation !== this.navigation) return;
-      $('files-list').scrollTo(entry.listScroll || { top: 0, left: 0 });
-      const content = $('files-preview-content').querySelector('.files-editor') || $('files-preview-content');
-      content.scrollTo(entry.previewScroll || { top: 0, left: 0 });
+      if (generation !== this.navigation || this.positionRestore !== restore) return;
+      $('files-list').scrollTo(listScroll);
+      content.scrollTo(previewScroll);
     };
+    this.positionRestore = restore;
     restore();
     requestAnimationFrame(restore);
-    for (const image of $('files-preview-content').querySelectorAll('img')) {
-      image.addEventListener('load', restore, { once: true });
-    }
+    Promise.allSettled([
+      document.fonts.ready, this.previewReady,
+      ...[...container.querySelectorAll('img')].map(image => image.decode().then(restore)),
+    ]).then(() => requestAnimationFrame(() => {
+      restore();
+      if (generation !== this.navigation || this.positionRestore !== restore) return;
+      this.positionRestore = null;
+      this.rememberPosition();
+    }));
   }
 
   travel(direction) {
@@ -432,8 +500,10 @@ export class FileBrowser {
       } else if (current?.path !== location.path || current?.file !== location.file) {
         history.entries.splice(history.index + 1);
         history.entries.push({
+          ...this.positions.get(positionKey(machineId, location.file)),
           path: location.path, file: location.file,
-          listScroll: current?.path === location.path ? current.listScroll : { top: 0, left: 0 },
+          listScroll: current?.path === location.path ? current.listScroll
+            : this.positions.get(positionKey(machineId, location.path))?.listScroll,
         });
         history.index = history.entries.length - 1;
       }
@@ -470,10 +540,14 @@ export class FileBrowser {
 
   renderEntries() {
     const entries = this.entries.map((file, index) => ({ file, index }));
-    $('files-list').innerHTML = entries.length ? entries.map(({ file, index }) => `<div data-file-entry="${index}" class="files-entry ${this.file?.path === file.path ? 'selected' : ''}"><button type="button" class="files-entry-open" data-file-index="${index}" data-tooltip="${h(file.path)}">${icon(file.isDirectory ? 'folder' : imagePattern.test(file.name) ? 'image' : 'file-code')}<span>${h(file.name)}</span>${file.isDirectory ? icon('chevron-right') : ''}</button>${file.isDirectory ? '' : `<a class="icon-button small files-entry-download" href="${h(fileUrl(this.machineId, file.path))}" download aria-label="${t("下载 {0}", h(file.name))}" data-tooltip="${t("下载")}" data-i18n-data-tooltip="下载">${icon('download')}</a>`}</div>`).join('') : `<div class="list-empty" data-i18n="暂无文件">${t("暂无文件")}</div>`;
+    $('files-list').innerHTML = entries.length ? entries.map(({ file, index }) => `<div data-file-entry="${index}" class="files-entry ${this.file?.path === file.path ? 'selected' : ''}"><button type="button" class="files-entry-open" data-file-index="${index}" data-tooltip="${h(file.path)}">${icon(file.isDirectory ? 'folder' : imagePattern.test(file.name) ? 'image' : 'file-code')}<span>${h(file.name)}</span>${file.isDirectory ? icon('chevron-right') : ''}</button>${file.isDirectory ? '' : `<button type="button" class="icon-button small files-entry-download" data-download-machine="${h(this.machineId)}" data-download-path="${h(file.path)}" aria-label="${t("下载 {0}", h(file.name))}" data-tooltip="${t("下载")}" data-i18n-data-tooltip="下载">${icon('download')}</button>`}</div>`).join('') : `<div class="list-empty" data-i18n="暂无文件">${t("暂无文件")}</div>`;
   }
 
   resetPreview() {
+    this.pdfPreview?.destroy();
+    this.pdfPreview = null;
+    this.positionRestore = null;
+    this.previewReady = null;
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
     this.objectUrl = null;
     this.file = null;
@@ -530,8 +604,7 @@ export class FileBrowser {
     $('files-preview-toolbar').hidden = false;
     $('files-preview-name').textContent = file.name;
     $('files-preview-name').dataset.tooltip = file.path;
-    $('files-preview-download').href = fileUrl(this.machineId, file.path);
-    $('files-preview-download').download = file.name;
+    Object.assign($('files-preview-download').dataset, { downloadMachine: this.machineId, downloadPath: file.path });
     $('files-preview-mode').hidden = true;
     const content = $('files-preview-content');
     content.className = 'files-preview-content';
@@ -542,8 +615,13 @@ export class FileBrowser {
       wrapper.append(preview.image);
       content.replaceChildren(wrapper);
     } else if (preview.kind === 'pdf') {
-      this.objectUrl = URL.createObjectURL(new Blob([preview.blob], { type: 'application/pdf' }));
-      content.innerHTML = `<iframe class="files-pdf" src="${h(this.objectUrl)}" title="${h(file.name)}"></iframe>`;
+      this.pdfPreview = new PDFPreview({
+        blob: preview.blob, name: file.name, position: this.currentEntry.pdfPosition,
+        onChange: () => this.rememberPosition(),
+        onDownload: () => $('files-preview-download').click(),
+      });
+      this.previewReady = this.pdfPreview.ready;
+      content.replaceChildren(this.pdfPreview.frame);
     } else if (preview.kind === 'text') {
       this.text = preview.text;
       this.editable = true;
@@ -557,10 +635,11 @@ export class FileBrowser {
   }
 
   renderDownload(message = this.file.name) {
-    $('files-preview-content').innerHTML = `<div class="files-empty">${icon('file-code')}<span>${h(message)}</span><a class="button subtle" href="${h(fileUrl(this.machineId, this.file.path))}" download>${t("{0}下载文件", icon('download'))}</a></div>`;
+    $('files-preview-content').innerHTML = `<div class="files-empty">${icon('file-code')}<span>${h(message)}</span><button type="button" class="button subtle" data-download-machine="${h(this.machineId)}" data-download-path="${h(this.file.path)}">${t("{0}下载文件", icon('download'))}</button></div>`;
   }
 
   renderText() {
+    this.previewReady = null;
     const content = $('files-preview-content');
     const rendered = markdownPattern.test(this.file.name) && !this.source;
     const text = this.editing ? this.draft : this.text;
@@ -578,7 +657,7 @@ export class FileBrowser {
     content.className = `files-preview-content ${rendered ? 'markdown files-markdown' : 'files-text'}`;
     content.innerHTML = rendered ? markdown(text) : `<pre>${h(text)}</pre>`;
     if (!rendered) return;
-    mountMermaid(content);
+    this.previewReady = mountMermaid(content);
     for (const image of content.querySelectorAll('img[src]')) {
       const source = image.getAttribute('src');
       const path = localFilePath(this.file.path, source);

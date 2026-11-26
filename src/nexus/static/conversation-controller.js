@@ -1,6 +1,6 @@
-import { api, query, threadPath } from './api.js?v=145';
-import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=145';
-import * as throughput from './throughput.js?v=145';
+import { api, query, threadPath } from './api.js?v=158';
+import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=158';
+import * as throughput from './throughput.js?v=158';
 
 // Each pane owns a controller; selection changes and history invalidation
 // discard pending reads without changing drafts or other pane state.
@@ -16,6 +16,7 @@ export class ConversationController {
     this.invalidate();
     this.selection = selection;
     this.turns = [];
+    this.retryingTurnId = null;
     this.compactions = null;
     this.settings = {};
     this.goal = null;
@@ -90,6 +91,7 @@ export class ConversationController {
       changed = settingsChanged || result.nextCursor !== this.cursor || turns.length !== this.turns.length
         || turns.some((turn, index) => turn !== this.turns[index]);
       this.turns = turns;
+      if (!turns.some(turn => turn.id === this.retryingTurnId && ['inProgress', 'active', 'running'].includes(turn.status))) this.retryingTurnId = null;
       this.reconcileSubmissions();
       this.compactions = new Set(result.compactionIds);
       this.cursor = result.nextCursor;
@@ -169,6 +171,8 @@ export class ConversationController {
       for (const turn of this.turns) for (const item of turn.items) delete item._throughput;
     }
     const turnChanged = applyTurnEvent(this.turns, event.method, p, this.settings);
+    if (event.method === 'error') this.retryingTurnId = p.willRetry ? p.turnId : null;
+    else if (turnChanged && this.retryingTurnId === (p.turnId || p.turn?.id)) this.retryingTurnId = null;
     if (turnChanged && (p.turn || p.item?.type === 'userMessage')) this.reconcileSubmissions();
     if (event.method === 'item/completed' && p.item.type === 'contextCompaction') this.compactions?.add(p.item.id);
     if (event.method === 'turn/completed') {
