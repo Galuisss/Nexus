@@ -28,10 +28,12 @@ export function live(turn, now = performance.now()) {
   const item = [...(turn?.items || [])].reverse().find(item => item.type === 'agentMessage' && item._throughput?.active && item._active !== false);
   if (!item) return null;
   const { samples } = item._throughput;
-  trimSamples(samples, now);
+  const end = samples.at(-1).at;
+  // Hidden reasoning can continue before item/completed arrives.
+  if (now - end >= windowMs) return null;
   const first = samples[0];
-  const start = Math.max(now - windowMs, first.at);
-  const duration = now - start;
+  const start = Math.max(end - windowMs, first.at);
+  const duration = end - start;
   if (duration < 500) return null;
   let baseline = first.tokens;
   if (first.at < start && samples.length > 1) {
@@ -50,12 +52,13 @@ export function average(turn) {
   for (const item of messages) {
     const metric = item.nexusTps;
     const meter = item._throughput;
+    const measuredMs = meter && (meter.durationMs ?? meter.samples.at(-1).at - meter.firstAt);
     if (metric) {
       tokens += metric.tokens;
       durationMs += metric.durationMs;
-    } else if (meter && !meter.active && meter.durationMs >= 500) {
+    } else if (measuredMs >= 500) {
       tokens += meter.bytes / 4;
-      durationMs += meter.durationMs;
+      durationMs += measuredMs;
       estimated = true;
     }
   }
