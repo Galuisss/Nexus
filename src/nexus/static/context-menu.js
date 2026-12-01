@@ -1,5 +1,6 @@
-import { t } from './i18n.js?v=158';
-import { icon } from './icons.js?v=158';
+import { ApiError } from './api.js?v=169';
+import { t } from './i18n.js?v=169';
+import { icon } from './icons.js?v=169';
 
 const menu = document.createElement('div');
 menu.className = 'context-menu';
@@ -98,7 +99,7 @@ export function copyText(text) {
   };
   document.addEventListener('copy', copy, { once: true });
   try {
-    if (!document.execCommand('copy')) throw new Error(t("复制失败"));
+    if (!document.execCommand('copy')) throw new ApiError("复制失败", 400);
   } finally {
     document.removeEventListener('copy', copy);
   }
@@ -117,7 +118,7 @@ export function setupTextContextMenu(toast) {
       ['search', t("使用 Google 搜索"), () => window.open(`https://www.google.com/search?q=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer')],
       ['copy', t("复制"), async () => {
         try { await copyText(text); }
-        catch (error) { toast(error.message, true); }
+        catch (error) { toast(error, true); }
       }],
     ]);
   });

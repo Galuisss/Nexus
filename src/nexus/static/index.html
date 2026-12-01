@@ -3,7 +3,7 @@
 <head>
   <script>document.documentElement.dataset.languagePending = '';</script>
   <style>html[data-language-pending] body { visibility: hidden; }</style>
-  <script type="module" src="/static/i18n.js?v=158"></script>
+  <script type="module" src="/static/i18n.js?v=169"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
@@ -13,11 +13,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Nexus">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=158">
-  <link rel="icon" href="/static/favicon.svg?v=158" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=169">
+  <link rel="icon" href="/static/favicon.svg?v=169" type="image/svg+xml">
   <link rel="stylesheet" href="/static/vendor/katex.css">
-  <link rel="stylesheet" href="/static/vendor/xterm.css?v=158">
-  <link rel="stylesheet" href="/static/style.css?v=158">
+  <link rel="stylesheet" href="/static/vendor/xterm.css?v=169">
+  <link rel="stylesheet" href="/static/style.css?v=169">
   <script>
     document.documentElement.dataset.theme = localStorage.getItem('nexus-theme') || 'system';
     document.documentElement.dataset.terminalTheme = localStorage.getItem('nexus-terminal-theme') || 'client';
@@ -82,14 +82,20 @@
           </div>
         </header>
         <div id="thread-error" class="thread-error" role="status" hidden></div>
-        <div class="thread-workspace"><section id="conversation-scroll" class="conversation-scroll"><div class="conversation-width"><div id="history-loading" class="history-loading" hidden><span class="spinner"></span><span data-i18n="正在读取对话">正在读取对话</span></div><button class="text-button history-more" id="older-history" hidden><span data-i18n="加载更早的对话">加载更早的对话</span><span data-icon="chevron-up"></span></button><div id="conversation" class="conversation"></div><div id="pending-requests" class="pending-requests"></div><div id="working-state" class="working-state" hidden><span class="working-pulse"></span><span id="activity-label"></span><span id="working-duration" class="working-duration" hidden></span><span id="working-tps" class="working-tps" data-tooltip="实时回复速度（估算）" hidden data-i18n-data-tooltip="实时回复速度（估算）"></span><button type="button" class="button working-action" id="working-interrupt"><span data-icon="square"></span><span data-i18n="中断">中断</span></button><button type="button" class="button working-action" id="working-resume" hidden><span data-icon="play"></span><span data-i18n="恢复">恢复</span></button></div><div id="conversation-end"></div></div></section>
+        <div class="thread-workspace"><section id="conversation-scroll" class="conversation-scroll"><div class="conversation-width"><div id="history-loading" class="history-loading" hidden><span class="spinner"></span><span data-i18n="正在读取对话">正在读取对话</span></div><button class="text-button history-more" id="older-history" hidden><span data-i18n="加载更早的对话">加载更早的对话</span><span data-icon="chevron-up"></span></button><div id="conversation" class="conversation"></div><div id="pending-requests" class="pending-requests"></div><div id="working-state" class="working-state" hidden><span class="working-pulse"></span><span id="activity-label" role="status"></span><span id="working-duration" class="working-duration" hidden></span><span id="working-tps" class="working-tps" data-tooltip="实时回复速度（估算）" hidden data-i18n-data-tooltip="实时回复速度（估算）"></span><button type="button" class="button working-action" id="working-interrupt"><span data-icon="square"></span><span data-i18n="中断">中断</span></button><button type="button" class="button working-action" id="working-resume" hidden><span data-icon="play"></span><span data-i18n="恢复">恢复</span></button></div><div id="conversation-end"></div></div></section>
         <aside id="task-panel" class="task-panel" aria-label="后台任务" hidden data-i18n-aria-label="后台任务"><div class="panel-heading"><h3 data-i18n="后台任务">后台任务</h3><button class="icon-button small" id="refresh-tasks" aria-label="刷新后台任务" data-icon="refresh" data-i18n-aria-label="刷新后台任务"></button><button class="icon-button small" id="close-tasks" aria-label="关闭后台任务" data-icon="x" data-i18n-aria-label="关闭后台任务"></button></div><div id="task-list" class="task-list"></div><div class="panel-bottom"><button class="button subtle full-width" id="clean-tasks"><span data-icon="square"></span><span data-i18n="停止全部后台任务">停止全部后台任务</span></button></div></aside></div>
         <footer class="composer-area">
-          <section id="goal-panel" class="goal-panel" aria-label="Goal" hidden></section>
+          <section id="goal-panel" class="goal-panel" aria-label="目标" data-i18n-aria-label="目标" hidden></section>
           <div id="attachment-chips" class="attachment-chips" hidden></div>
           <input id="attachment-files" type="file" multiple hidden>
           <input id="attachment-images" type="file" accept="image/*" multiple hidden>
           <div id="attachment-menu" class="attachment-menu" popover="auto" role="menu"><button type="button" role="menuitem" data-upload-kind="file"><span data-icon="file-code"></span><span data-i18n="上传文件">上传文件</span></button><button type="button" role="menuitem" data-upload-kind="image"><span data-icon="image"></span><span data-i18n="上传图片">上传图片</span></button></div>
+          <div id="composer-options-menu" class="composer-options-menu" popover="auto" role="menu">
+            <button type="button" id="composer-agent-limit" role="menuitem"><span data-icon="users"></span><span data-i18n="最大子代理数">最大子代理数</span><span id="composer-agent-limit-value" class="menu-value"></span></button>
+            <button type="button" id="composer-handoff" role="menuitem" hidden><span data-icon="check"></span><span data-i18n="完成交接">完成交接</span></button>
+            <button type="button" id="permission-info" role="menuitem"><span data-icon="sliders"></span><span data-i18n="执行模式">执行模式</span><span id="permission-label" class="menu-value"></span></button>
+            <button type="button" id="composer-tool-compact" role="menuitemcheckbox" aria-pressed="false" aria-checked="false" hidden><span data-icon="shrink"></span><span>Tool call compact</span><span class="menu-value" data-compact-value></span></button>
+          </div>
           <form class="composer" id="message-form">
             <div id="slash-menu" class="slash-menu" role="listbox" aria-label="命令" hidden data-i18n-aria-label="命令"></div>
             <textarea id="message-input" rows="2" placeholder="发送消息…" aria-label="发送消息" aria-autocomplete="list" spellcheck="false" data-i18n-placeholder="发送消息…" data-i18n-aria-label="发送消息"></textarea>
@@ -100,11 +106,10 @@
                 <div class="composer-effort"><select id="composer-effort" aria-label="推理强度" data-i18n-aria-label="推理强度"><option value="" data-i18n="推理强度">推理强度</option></select></div>
               </div>
               <div class="composer-settings">
-                <button type="button" id="composer-goal" class="composer-toggle" aria-label="设置 Goal"><span data-icon="target"></span><span>Goal</span></button>
-                <button type="button" id="composer-tool-compact" class="composer-toggle" aria-pressed="false" hidden><span data-icon="shrink"></span><span>Tool call compact</span></button>
+                <button type="button" id="composer-goal" class="composer-toggle" aria-label="设置目标"><span data-icon="target"></span><span data-i18n="目标">目标</span></button>
                 <button type="button" id="composer-fast" class="composer-fast" aria-pressed="false" hidden><span data-icon="zap"></span><span class="speed-label">Fast</span></button>
                 <button type="button" id="composer-ultra" class="composer-toggle" aria-pressed="false" hidden><span data-icon="sparkles"></span><span>Ultra</span></button>
-                <button type="button" class="composer-permissions" id="permission-info" data-tooltip="会话权限" data-i18n-data-tooltip="会话权限"><span data-icon="sliders"></span><span id="permission-label" data-i18n="权限">权限</span></button>
+                <button type="button" id="composer-options" class="icon-button composer-options" popovertarget="composer-options-menu" aria-haspopup="menu" aria-label="更多会话设置" data-tooltip="更多会话设置" data-icon="ellipsis" data-i18n-aria-label="更多会话设置" data-i18n-data-tooltip="更多会话设置"></button>
               </div>
               <div class="composer-send-actions">
                 <details id="context-usage" class="context-usage"><summary aria-label="上下文使用情况" data-tooltip="上下文使用情况" data-i18n-aria-label="上下文使用情况" data-i18n-data-tooltip="上下文使用情况"><span id="context-ring" class="context-ring"></span><span id="context-percent">—</span></summary><div id="context-popover" class="context-popover"></div></details>
@@ -124,11 +129,16 @@
       <div id="side-error" class="thread-error" role="status" hidden></div>
       <details id="side-shared" class="side-shared" hidden><summary><span data-icon="git-fork"></span><span data-i18n="分叉位置">分叉位置</span><span data-icon="chevron-down"></span></summary><div id="side-context" class="conversation"></div></details>
       <div id="side-boundary" class="side-boundary" role="separator" aria-label="侧聊开始" hidden data-i18n-aria-label="侧聊开始"></div>
-      <section id="side-scroll" role="tabpanel" class="conversation-scroll" aria-label="侧聊对话" data-i18n-aria-label="侧聊对话"><div class="conversation-width"><div id="side-loading" class="history-loading" hidden><span class="spinner"></span><span data-i18n="正在读取对话">正在读取对话</span></div><button type="button" id="side-older" class="text-button history-more" hidden data-i18n="加载更早的对话">加载更早的对话</button><div id="side-conversation" class="conversation"></div><div id="side-requests" class="pending-requests"></div><div id="side-working" class="working-state" hidden><span class="working-pulse"></span><span id="side-activity" data-i18n="思考中">思考中</span><span id="side-duration" class="working-duration"></span><button type="button" id="side-working-interrupt" class="button working-action"><span data-icon="square"></span><span data-i18n="中断">中断</span></button><button type="button" id="side-working-resume" class="button working-action" hidden><span data-icon="play"></span><span data-i18n="恢复">恢复</span></button></div></div></section>
+      <section id="side-scroll" role="tabpanel" class="conversation-scroll" aria-label="侧聊对话" data-i18n-aria-label="侧聊对话"><div class="conversation-width"><div id="side-loading" class="history-loading" hidden><span class="spinner"></span><span data-i18n="正在读取对话">正在读取对话</span></div><button type="button" id="side-older" class="text-button history-more" hidden data-i18n="加载更早的对话">加载更早的对话</button><div id="side-conversation" class="conversation"></div><div id="side-requests" class="pending-requests"></div><div id="side-working" class="working-state" hidden><span class="working-pulse"></span><span id="side-activity" role="status"></span><span id="side-duration" class="working-duration"></span><button type="button" id="side-working-interrupt" class="button working-action"><span data-icon="square"></span><span data-i18n="中断">中断</span></button><button type="button" id="side-working-resume" class="button working-action" hidden><span data-icon="play"></span><span data-i18n="恢复">恢复</span></button></div></div></section>
       <footer class="composer-area">
-        <section id="side-goal-panel" class="goal-panel" aria-label="Goal" hidden></section>
+        <section id="side-goal-panel" class="goal-panel" aria-label="目标" data-i18n-aria-label="目标" hidden></section>
         <div id="side-attachments" class="attachment-chips" hidden></div><input id="side-files" type="file" multiple hidden><input id="side-images" type="file" accept="image/*" multiple hidden>
         <div id="side-upload-menu" class="attachment-menu" popover="auto" role="menu"><button type="button" role="menuitem" data-side-upload="file"><span data-icon="file-code"></span><span data-i18n="上传文件">上传文件</span></button><button type="button" role="menuitem" data-side-upload="image"><span data-icon="image"></span><span data-i18n="上传图片">上传图片</span></button></div>
+        <div id="side-options-menu" class="composer-options-menu" popover="auto" role="menu">
+          <button type="button" id="side-agent-limit" role="menuitem"><span data-icon="users"></span><span data-i18n="最大子代理数">最大子代理数</span><span id="side-agent-limit-value" class="menu-value"></span></button>
+            <button type="button" id="side-handoff" role="menuitem" hidden><span data-icon="check"></span><span data-i18n="完成交接">完成交接</span></button>
+          <button type="button" id="side-tool-compact" role="menuitemcheckbox" aria-pressed="false" aria-checked="false" hidden><span data-icon="shrink"></span><span>Tool call compact</span><span class="menu-value" data-compact-value></span></button>
+        </div>
         <form id="side-form" class="composer">
           <textarea id="side-input" rows="2" placeholder="发送侧聊消息…" aria-label="发送侧聊消息" spellcheck="false" data-i18n-placeholder="发送侧聊消息…" data-i18n-aria-label="发送侧聊消息"></textarea>
           <div class="side-toolbar">
@@ -137,8 +147,8 @@
               <div class="composer-model"><select id="side-model" aria-label="侧聊模型" data-i18n-aria-label="侧聊模型"><option value="" data-i18n="模型">模型</option></select></div>
               <div class="composer-effort"><select id="side-effort" aria-label="侧聊推理强度" data-i18n-aria-label="侧聊推理强度"><option value="" data-i18n="推理强度">推理强度</option></select></div>
             </div>
-            <button type="button" id="side-goal" class="composer-toggle" aria-label="设置 Goal"><span data-icon="target"></span><span>Goal</span></button>
-            <button type="button" id="side-tool-compact" class="composer-toggle" aria-pressed="false" hidden><span data-icon="shrink"></span><span>Tool call compact</span></button>
+            <button type="button" id="side-goal" class="composer-toggle" aria-label="设置目标"><span data-icon="target"></span><span data-i18n="目标">目标</span></button>
+            <button type="button" id="side-options" class="icon-button composer-options" popovertarget="side-options-menu" aria-haspopup="menu" aria-label="更多会话设置" data-tooltip="更多会话设置" data-icon="ellipsis" data-i18n-aria-label="更多会话设置" data-i18n-data-tooltip="更多会话设置"></button>
                 <button type="button" id="side-fast" class="composer-fast" aria-pressed="false" hidden><span data-icon="zap"></span><span class="speed-label">Fast</span></button>
             <div class="composer-send-actions">
               <details id="side-context-usage" class="context-usage"><summary aria-label="侧聊上下文使用情况" data-tooltip="上下文使用情况" data-i18n-aria-label="侧聊上下文使用情况" data-i18n-data-tooltip="上下文使用情况"><span id="side-context-ring" class="context-ring"></span><span id="side-context-percent">—</span></summary><div id="side-context-popover" class="context-popover"></div></details>
@@ -229,7 +239,7 @@
       <main class="terminal-detail" aria-label="交互终端" data-i18n-aria-label="交互终端">
         <div id="terminal-empty" class="files-empty"><span data-icon="terminal"></span><span data-i18n="选择终端">选择终端</span></div>
         <div id="terminal-view" class="terminal-view" hidden>
-          <header class="thread-header"><button id="terminal-back" class="icon-button mobile-only" aria-label="返回终端列表" data-icon="arrow-left" data-i18n-aria-label="返回终端列表"></button><div class="thread-heading"><h2 id="terminal-title"></h2><div id="terminal-location" class="thread-location"></div></div><span id="terminal-status" class="terminal-status" role="status"></span><button id="terminal-thread" class="icon-button" aria-label="返回绑定会话" data-tooltip="返回会话" data-icon="inbox" hidden data-i18n-aria-label="返回绑定会话" data-i18n-data-tooltip="返回会话"></button><button id="terminal-close" class="icon-button" aria-label="关闭当前终端" data-tooltip="关闭终端" data-icon="trash" data-i18n-aria-label="关闭当前终端" data-i18n-data-tooltip="关闭终端"></button></header>
+          <header class="thread-header"><button id="terminal-back" class="icon-button mobile-only" aria-label="返回终端列表" data-icon="arrow-left" data-i18n-aria-label="返回终端列表"></button><div class="thread-heading"><h2 id="terminal-title"></h2><div id="terminal-location" class="thread-location"></div></div><span id="terminal-status" class="terminal-status" role="status"></span><button id="terminal-thread" class="icon-button" aria-label="返回绑定会话" data-tooltip="返回会话" data-icon="inbox" hidden data-i18n-aria-label="返回绑定会话" data-i18n-data-tooltip="返回会话"></button><button id="terminal-history-older" class="icon-button" aria-label="更早记录" data-tooltip="更早记录" data-icon="chevron-left" hidden data-i18n-aria-label="更早记录" data-i18n-data-tooltip="更早记录"></button><button id="terminal-history-newer" class="icon-button" aria-label="更新记录" data-tooltip="更新记录" data-icon="chevron-right" hidden data-i18n-aria-label="更新记录" data-i18n-data-tooltip="更新记录"></button><button id="terminal-history" class="icon-button" aria-label="查看终端历史" data-tooltip="查看终端历史" data-icon="history" data-i18n-aria-label="查看终端历史" data-i18n-data-tooltip="查看终端历史"></button><button id="terminal-close" class="icon-button" aria-label="关闭当前终端" data-tooltip="关闭终端" data-icon="trash" data-i18n-aria-label="关闭当前终端" data-i18n-data-tooltip="关闭终端"></button></header>
           <div id="terminal-screen" class="terminal-screen"></div>
           <div id="terminal-keys" class="terminal-keys" aria-label="终端按键" data-i18n-aria-label="终端按键"><button data-terminal-key="ctrl" aria-pressed="false">Ctrl</button><button data-terminal-key="escape">Esc</button><button data-terminal-key="tab">Tab</button><button data-terminal-key="interrupt">Ctrl C</button><button data-terminal-key="left" aria-label="左方向键" data-i18n-aria-label="左方向键">←</button><button data-terminal-key="down" aria-label="下方向键" data-i18n-aria-label="下方向键">↓</button><button data-terminal-key="up" aria-label="上方向键" data-i18n-aria-label="上方向键">↑</button><button data-terminal-key="right" aria-label="右方向键" data-i18n-aria-label="右方向键">→</button></div>
         </div>
@@ -238,7 +248,7 @@
   </div>
   <dialog id="modal" class="modal"><form id="modal-form"><header class="modal-header"><h2 id="modal-title"></h2><button type="button" class="icon-button" id="modal-close" aria-label="关闭" data-icon="x" data-i18n-aria-label="关闭"></button></header><div id="modal-body" class="modal-body"></div><div id="modal-error" class="form-error" role="alert" hidden></div><footer id="modal-footer" class="modal-footer"><button type="button" class="button subtle" id="modal-cancel" data-i18n="取消">取消</button><button type="submit" class="button primary" id="modal-submit" data-i18n="保存">保存</button></footer></form></dialog>
   <div id="toast-region" class="toast-region" popover="manual" aria-live="polite"></div>
-  <dialog id="offline-screen" class="offline-screen" aria-labelledby="offline-title"><main><img src="/static/favicon.svg?v=158" alt=""><h1 id="offline-title" data-i18n="当前离线">当前离线</h1><button id="offline-reconnect" class="button primary" type="button" data-i18n="重新连接">重新连接</button></main></dialog>
-  <script type="module" src="/static/app.js?v=158"></script>
+  <dialog id="offline-screen" class="offline-screen" aria-labelledby="offline-title"><main><img src="/static/favicon.svg?v=169" alt=""><h1 id="offline-title" data-i18n="无法连接 Nexus">无法连接 Nexus</h1><button id="offline-reconnect" class="button primary" type="button" data-i18n="重新连接">重新连接</button></main></dialog>
+  <script type="module" src="/static/app.js?v=169"></script>
 </body>
 </html>

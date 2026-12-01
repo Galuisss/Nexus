@@ -1,4 +1,5 @@
 const paths = {
+  history: '<path d="M3 11a9 9 0 1 1 2.6 6.4M3 4v7h7m2-4v5l3 2"/>',
   'messages': '<path d="M21 11a7 7 0 0 1-7 7H7l-5 3 2-6a7 7 0 0 1-1-4 8 8 0 0 1 9-8 8 8 0 0 1 9 8Z"/><path d="M8 9h8m-8 4h5"/>',
   users: '<circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3m1-16a3 3 0 0 1 0 6m2 4a5 5 0 0 1 3 4v2"/>',
   user: '<circle cx="12" cy="7" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',
@@ -34,6 +35,7 @@ const paths = {
   square: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
   'chevron-up': '<path d="m6 15 6-6 6 6"/>',
   'chevron-down': '<path d="m6 9 6 6 6-6"/>',
+  'chevron-left': '<path d="m15 6-6 6 6 6"/>',
   'chevron-right': '<path d="m9 6 6 6-6 6"/>',
   sliders: '<path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   x: '<path d="m6 6 12 12M6 18 18 6"/>',

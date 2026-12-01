@@ -1,10 +1,10 @@
-import { t } from './i18n.js?v=158';
-import { api } from './api.js?v=158';
-import { icon } from './icons.js?v=158';
-import { h, basename } from './views.js?v=158';
-import { copyText } from './context-menu.js?v=158';
-import './vendor/xterm.js?v=158';
-import './vendor/xterm-addon-fit.js?v=158';
+import { t } from './i18n.js?v=169';
+import { api } from './api.js?v=169';
+import { icon } from './icons.js?v=169';
+import { h, basename } from './views.js?v=169';
+import { copyText } from './context-menu.js?v=169';
+import './vendor/xterm.js?v=169';
+import './vendor/xterm-addon-fit.js?v=169';
 
 const $ = id => document.getElementById(id);
 const terminalName = terminal => terminal.name.replace(/^终端 (\d+)$/, (_, number) => t('终端 {0}', number));
@@ -17,9 +17,16 @@ export class TerminalBrowser {
     this.instances = new Map();
     this.visible = false;
     $('terminals-open-nav').addEventListener('click', onOpenNavigation);
-    $('terminals-refresh').addEventListener('click', () => this.refresh().catch(error => toast(error.message, true)));
+    $('terminals-refresh').addEventListener('click', () => this.refresh().catch(error => toast(error, true)));
     $('terminal-back').addEventListener('click', () => $('terminals-workspace').classList.remove('terminal-selected'));
     $('terminal-close').addEventListener('click', () => this.remove(this.selected));
+    $('terminal-history').addEventListener('click', () => {
+      const instance = this.instances.get(this.selected);
+      if (instance?.review) this.closeHistory(instance);
+      else this.loadHistory();
+    });
+    $('terminal-history-older').addEventListener('click', () => this.loadHistory('older'));
+    $('terminal-history-newer').addEventListener('click', () => this.loadHistory('newer'));
     $('terminal-thread').addEventListener('click', () => {
       const terminal = this.items.find(item => item.id === this.selected);
       if (terminal?.threadId) onOpenThread(terminal.machineId, terminal.threadId);
@@ -27,7 +34,7 @@ export class TerminalBrowser {
     $('terminal-screen').addEventListener('contextmenu', event => {
       event.preventDefault();
       const instance = this.instances.get(this.selected);
-      if (instance) this.rightClick(instance);
+      if (instance) this.rightClick(instance.review || instance);
     });
     $('terminals-list').addEventListener('click', event => {
       const close = event.target.closest('[data-close-terminal]');
@@ -40,13 +47,14 @@ export class TerminalBrowser {
       if (!button) return;
       button.disabled = true;
       try { await this.create(button.dataset.terminalMachine); }
-      catch (error) { toast(error.message, true); }
+      catch (error) { toast(error, true); }
       finally { button.disabled = false; }
     });
     $('terminal-keys').addEventListener('pointerdown', event => event.preventDefault());
     $('terminal-keys').addEventListener('click', event => {
       const button = event.target.closest('[data-terminal-key]');
       if (!button) return;
+      if (this.instances.get(this.selected)?.review) return;
       if (button.dataset.terminalKey === 'ctrl') {
         this.ctrl = !this.ctrl;
         button.setAttribute('aria-pressed', this.ctrl);
@@ -75,6 +83,7 @@ export class TerminalBrowser {
     for (const [id, instance] of this.instances) {
       if (!data.some(item => item.id === id)) {
         this.disconnect(id);
+        this.closeHistory(instance);
         instance.term.dispose();
         instance.host.remove();
         this.instances.delete(id);
@@ -116,7 +125,7 @@ export class TerminalBrowser {
       await api(`/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' });
       await this.refresh();
       if (!this.selected && this.items.length) this.select(this.items[0].id);
-    } catch (error) { this.toast(error.message, true); }
+    } catch (error) { this.toast(error, true); }
   }
 
   handleEvent(event) {
@@ -135,6 +144,7 @@ export class TerminalBrowser {
     $('terminal-location').dataset.tooltip = terminal.cwd;
     $('terminal-thread').hidden = !terminal.threadId;
     if (terminal.status === 'exited') this.status('已退出 · {0}', terminal.exitCode);
+    this.historyControls();
   }
 
   clear() {
@@ -169,8 +179,9 @@ export class TerminalBrowser {
       term.open(host);
       term.textarea.setAttribute('aria-label', t("终端输入"));
       term.textarea.setAttribute('autocapitalize', 'off');
-      instance = { term, fit, host, offset: 0 };
+      instance = { id, term, fit, host, offset: 0, start: 0 };
       this.instances.set(id, instance);
+      this.bindTouchScroll(instance);
       term.onData(data => {
         if (!instance.live) return;
         if (this.ctrl && data.length === 1) {
@@ -190,12 +201,145 @@ export class TerminalBrowser {
         return true;
       });
     }
-    for (const [key, value] of this.instances) value.host.hidden = key !== id;
+    for (const [key, value] of this.instances) {
+      value.host.hidden = key !== id || Boolean(value.review);
+      if (value.review) value.review.host.hidden = key !== id;
+    }
     this.theme();
     this.render();
     this.onNavigate(id);
     this.connect(id);
-    requestAnimationFrame(() => { this.fit(); instance.term.focus(); });
+    requestAnimationFrame(() => { this.fit(); (instance.review || instance).term.focus(); });
+  }
+
+  historyControls() {
+    const instance = this.instances.get(this.selected);
+    const review = instance?.review;
+    const loading = Boolean(instance?.loadingHistory);
+    const button = $('terminal-history');
+    button.disabled = !instance || loading;
+    button.innerHTML = icon(review ? 'terminal' : 'history');
+    const label = review ? t('返回实时终端') : t('查看终端历史');
+    button.setAttribute('aria-label', label);
+    button.dataset.tooltip = label;
+    $('terminal-history-older').hidden = !review;
+    $('terminal-history-newer').hidden = !review;
+    $('terminal-history-older').disabled = loading || !review?.start;
+    $('terminal-history-newer').disabled = loading || review?.end >= instance?.offset;
+    for (const key of $('terminal-keys').querySelectorAll('button')) key.disabled = Boolean(review);
+  }
+
+  closeHistory(instance) {
+    if (!instance.review) return;
+    instance.review.term.dispose();
+    instance.review.host.remove();
+    instance.review = null;
+    instance.host.hidden = instance !== this.instances.get(this.selected);
+    this.historyControls();
+    this.fit();
+    if (!instance.host.hidden) instance.term.focus();
+  }
+
+  async loadHistory(direction) {
+    const instance = this.instances.get(this.selected);
+    if (!instance || instance.loadingHistory) return;
+    instance.loadingHistory = true;
+    this.historyControls();
+    let host, term;
+    try {
+      const range = direction === 'newer' ? `after=${instance.review.end}`
+        : `before=${direction === 'older' ? instance.review.start : instance.start || instance.offset}`;
+      const page = await api(`/terminals/${encodeURIComponent(instance.id)}/history?${range}`);
+      if (instance !== this.instances.get(this.selected)) return;
+      const prefix = Uint8Array.from(atob(page.prefix), char => char.charCodeAt(0));
+      const output = Uint8Array.from(atob(page.data), char => char.charCodeAt(0));
+      host = document.createElement('div');
+      host.className = 'terminal-instance';
+      host.style.visibility = 'hidden';
+      $('terminal-screen').append(host);
+      term = new window.Terminal({
+        cols: instance.term.cols, rows: instance.term.rows, disableStdin: true,
+        scrollback: Math.max(10000, output.filter(byte => byte === 10).length + Math.ceil(output.length / instance.term.cols)),
+        fontSize: 14, fontFamily: instance.term.options.fontFamily, theme: instance.term.options.theme,
+        rightClickSelectsWord: false,
+      });
+      const fit = new window.FitAddon.FitAddon();
+      term.loadAddon(fit);
+      term.open(host);
+      term.textarea.setAttribute('aria-label', t('终端历史'));
+      this.bindTouchScroll({ term });
+      term.resize(page.cols, page.rows);
+      term.write(prefix);
+      let offset = 0;
+      for (const size of page.sizes) {
+        const next = size.offset - page.start;
+        await new Promise(resolve => term.write(output.subarray(offset, next), resolve));
+        term.resize(size.cols, size.rows);
+        offset = next;
+      }
+      term.write(output.subarray(offset));
+      await new Promise(resolve => term.write('\x1b[?1000;1002;1003;25l', resolve));
+      if (instance !== this.instances.get(this.selected)) return;
+      instance.review?.term.dispose();
+      instance.review?.host.remove();
+      instance.review = { term, fit, host, start: page.start, end: page.end };
+      instance.host.hidden = true;
+      host.style.visibility = '';
+      term.scrollToBottom();
+      term.focus();
+      term = host = null;
+    } catch (error) { this.toast(error, true); }
+    finally {
+      term?.dispose();
+      host?.remove();
+      instance.loadingHistory = false;
+      this.historyControls();
+      this.fit();
+    }
+  }
+
+  bindTouchScroll(instance) {
+    const { term } = instance;
+    let gesture;
+    term.element.addEventListener('touchstart', event => {
+      gesture = null;
+      if (event.touches.length !== 1) return;
+      const touch = event.touches[0];
+      gesture = { id: touch.identifier, x: touch.clientX, y: touch.clientY, lastY: touch.clientY, pixels: 0 };
+      event.stopPropagation();
+    }, { capture: true, passive: true });
+    term.element.addEventListener('touchmove', event => {
+      if (!gesture) return;
+      if (event.touches.length !== 1) { gesture = null; return; }
+      event.preventDefault();
+      event.stopPropagation();
+      const touch = event.touches[0];
+      if (touch.identifier !== gesture.id) return;
+      gesture.pixels += gesture.lastY - touch.clientY;
+      gesture.lastY = touch.clientY;
+      const height = term.element.querySelector('.xterm-screen').getBoundingClientRect().height / term.rows;
+      const lines = Math.trunc(gesture.pixels / height);
+      gesture.pixels -= lines * height;
+      if (['none', 'x10'].includes(term.modes.mouseTrackingMode)) {
+        term.scrollLines(lines);
+        return;
+      }
+      if (!instance.live) return;
+      // Let xterm encode mouse reports for the application's current protocol.
+      for (let line = 0; line < Math.abs(lines); line++) {
+        term.element.dispatchEvent(new WheelEvent('wheel', {
+          bubbles: true, cancelable: true, clientX: gesture.x, clientY: gesture.y,
+          deltaY: Math.sign(lines), deltaMode: WheelEvent.DOM_DELTA_LINE,
+        }));
+      }
+    }, { capture: true, passive: false });
+    const end = event => {
+      if (!gesture) return;
+      event.stopPropagation();
+      gesture = null;
+    };
+    term.element.addEventListener('touchend', end, { capture: true });
+    term.element.addEventListener('touchcancel', end, { capture: true });
   }
 
   async rightClick(instance) {
@@ -213,14 +357,15 @@ export class TerminalBrowser {
         term.paste(text);
       }
     } catch {
-      this.toast(selection ? t("复制失败，请检查剪贴板权限") : t("无法读取剪贴板，请允许访问或使用粘贴快捷键"), true);
+      this.toast(selection ? "复制失败，请检查剪贴板权限" : "无法读取剪贴板，请允许访问或使用粘贴快捷键", true);
     }
   }
 
   theme() {
     const css = getComputedStyle($('terminal-screen'));
     const color = name => css.getPropertyValue(name).trim();
-    for (const { term } of this.instances.values()) {
+    const terminals = [...this.instances.values()].flatMap(instance => [instance.term, instance.review?.term]).filter(Boolean);
+    for (const term of terminals) {
       term.options.theme = { background: color('--terminal-bg'), foreground: color('--terminal-text'), cursor: color('--terminal-text'),
         selectionBackground: color('--terminal-selection'), black: '#252525', red: '#c45b55', green: '#6c975f',
         yellow: '#b58b32', blue: '#5985c4', magenta: '#a76db7', cyan: '#429b9d', white: '#d4d4ce',
@@ -242,30 +387,33 @@ export class TerminalBrowser {
   fit() {
     const instance = this.instances.get(this.selected);
     if (!this.visible || !instance || !$('terminal-screen').clientWidth || !$('terminal-screen').clientHeight) return;
-    instance.fit.fit();
+    (instance.review || instance).fit.fit();
   }
 
   connect(id) {
     const instance = this.instances.get(id);
     if (!this.visible || !instance || instance.socket || instance.retry) return;
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(`${scheme}//${location.host}/api/terminals/${encodeURIComponent(id)}/stream?after=${instance.offset}`);
+    const socket = new WebSocket(`${scheme}//${location.host}/api/terminals/${encodeURIComponent(id)}/stream`);
     instance.socket = socket;
     instance.live = false;
-    this.status('连接中');
+    this.status('正在连接终端');
     socket.onmessage = event => {
       if (instance.socket !== socket) return;
       const message = JSON.parse(event.data);
       if (message.type === 'ready') {
         if (message.reset) instance.term.reset();
+        if (message.reset || !instance.offset) instance.start = message.start ?? message.offset;
         instance.term.resize(message.cols, message.rows);
         instance.offset = message.offset;
         instance.replayEnd = message.end;
-        if (message.offset === message.end) this.ready(instance);
       } else if (message.type === 'output') {
         const data = Uint8Array.from(atob(message.data), char => char.charCodeAt(0));
         instance.term.write(data, () => {
           instance.offset = message.offset;
+          if (instance.review && this.selected === id) {
+            $('terminal-history-newer').disabled = instance.loadingHistory || instance.review.end >= instance.offset;
+          }
           if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ack', offset: message.offset }));
           if (!instance.live && instance.offset >= instance.replayEnd) this.ready(instance);
         });
@@ -284,7 +432,7 @@ export class TerminalBrowser {
       instance.term.options.disableStdin = true;
       if (event.code === 1008) { this.status('终端已关闭'); this.refresh().catch(() => {}); return; }
       if (!this.visible || this.selected !== id || instance.exited) return;
-      this.status('重连中');
+      this.status('正在重连终端');
       instance.retry = setTimeout(() => { instance.retry = null; this.connect(id); }, 1500);
     };
   }
@@ -294,9 +442,10 @@ export class TerminalBrowser {
     instance.live = true;
     instance.term.options.disableStdin = false;
     if (instance === this.instances.get(this.selected)) {
-      this.status('已连接');
+      this.status('终端已连接');
       this.fit();
       this.send({ type: 'resize', cols: instance.term.cols, rows: instance.term.rows });
+      this.historyControls();
     }
   }
 

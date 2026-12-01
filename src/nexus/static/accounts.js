@@ -1,7 +1,8 @@
-import { api } from './api.js?v=158';
-import { t, locale } from './i18n.js?v=158';
-import { icon } from './icons.js?v=158';
-import { h } from './views.js?v=158';
+import { machineLabel, errorText } from './feedback.js?v=169';
+import { api } from './api.js?v=169';
+import { t, locale } from './i18n.js?v=169';
+import { icon } from './icons.js?v=169';
+import { h } from './views.js?v=169';
 
 function timestamp(seconds) {
   if (seconds == null) return '—';
@@ -11,13 +12,13 @@ function timestamp(seconds) {
 }
 
 function machines(items) {
-  return `<div class="account-machines">${items.map(machine => `<span class="account-machine" title="${h(t(machine.error || ({ connected: '已连接', disconnected: '未连接', connecting: '连接中', reconnecting: '正在重连' }[machine.status] || '连接出错')))}"><i class="status-dot ${h(machine.status)}"></i>${h(machine.name)}</span>`).join('')}</div>`;
+  return `<div class="account-machines">${items.map(machine => `<span class="account-machine" title="${h(machine.error ? errorText(machine.errorDetail || machine.error) : machineLabel(machine))}"><i class="status-dot ${h(machine.status)}"></i>${h(machine.name)}</span>`).join('')}</div>`;
 }
 
 function windowCard(label, window) {
   const remaining = window ? Math.max(0, Math.min(100, 100 - window.usedPercent)) : null;
   const color = remaining === null ? 'unknown' : remaining <= 10 ? 'critical' : remaining <= 25 ? 'low' : '';
-  return `<div class="quota-window ${color}"><div class="quota-window-heading"><span>${h(label)}</span><strong>${remaining === null ? '—' : h(t('剩余 {0}%', remaining))}</strong></div><div class="quota-track" ${remaining === null ? '' : `role="progressbar" aria-label="${h(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${remaining}" aria-valuetext="${h(t('剩余 {0}%', remaining))}"`}><span style="width:${remaining ?? 0}%"></span></div><div class="quota-reset"><span>${t('刷新时间')}</span>${timestamp(window?.resetsAt)}</div></div>`;
+  return `<div class="quota-window ${color}"><div class="quota-window-heading"><span>${h(label)}</span><strong>${remaining === null ? '—' : h(t('剩余 {0}%', remaining))}</strong></div><div class="quota-track" ${remaining === null ? '' : `role="progressbar" aria-label="${h(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${remaining}" aria-valuetext="${h(t('剩余 {0}%', remaining))}"`}><span style="width:${remaining ?? 0}%"></span></div><div class="quota-reset"><span>${t('重置时间')}</span>${timestamp(window?.resetsAt)}</div></div>`;
 }
 
 function quotaBucket(bucket) {
@@ -54,13 +55,15 @@ function accountCard(account, distinguishWorkspace) {
   const plan = ({ prolite: 'Pro 10x', pro: 'Pro 20x', promax: 'Pro 50x' })[planType]
     || (planType ? planType.replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase()) : '');
   const workspace = account.workspaceName || (distinguishWorkspace ? t('工作区 {0}', account.accountId?.slice(0, 8) || account.machines[0].name) : '');
-  return `<article class="account-card"><header class="account-card-heading"><h3>${h(account.email || account.userId || t('ChatGPT 账号'))}</h3>${plan ? `<span class="account-plan">${h(plan)}</span>` : ''}</header>${workspace ? `<div class="account-workspace">${h(workspace)}</div>` : ''}${machines(account.machines)}<div class="account-quotas">${buckets.map(quotaBucket).join('')}</div><div class="account-balances">${creditBalance(usage?.rateLimits?.credits || usage?.rateLimitsByLimitId?.codex?.credits)}${resets(usage?.rateLimitResetCredits)}</div>${account.error ? `<div class="account-error" role="alert">${h(t(account.error))}${account.updatedAt ? `<span>${h(t('更新于 {0}', new Date(account.updatedAt).toLocaleString(locale())))}</span>` : ''}</div>` : ''}</article>`;
+  return `<article class="account-card"><header class="account-card-heading"><h3>${h(account.email || account.userId || t('ChatGPT 账号'))}</h3>${plan ? `<span class="account-plan">${h(plan)}</span>` : ''}</header>${workspace ? `<div class="account-workspace">${h(workspace)}</div>` : ''}${machines(account.machines)}<div class="account-quotas">${buckets.map(quotaBucket).join('')}</div><div class="account-balances">${creditBalance(usage?.rateLimits?.credits || usage?.rateLimitsByLimitId?.codex?.credits)}${resets(usage?.rateLimitResetCredits)}</div>${account.error ? `<div class="account-error" role="alert">${h(errorText(account.errorDetail || account.error))}${account.updatedAt ? `<span>${h(t('更新于 {0}', new Date(account.updatedAt).toLocaleString(locale())))}</span>` : ''}</div>` : ''}</article>`;
 }
 
 function otherMachine(machine) {
   const labels = { apiKey: 'API Key', amazonBedrock: 'Amazon Bedrock', gcp: 'Google Cloud', external: '自定义接口', loggedOut: '未登录', unavailable: '未连接' };
-  const label = machine.authType === 'unavailable' ? ({ connected: '读取账号失败', connecting: '连接中', reconnecting: '正在重连', error: '连接出错' }[machine.status] || '未连接') : labels[machine.authType] || machine.authType;
-  return `<article class="account-other"><div class="account-other-heading">${machines([machine])}<span>${h(machine.providerName || t(label))}</span></div>${machine.error ? `<div class="account-error" role="alert">${h(t(machine.error))}</div>` : ''}</article>`;
+  const label = machine.authType === 'unavailable'
+    ? machine.status === 'connected' ? t('读取账号失败') : machineLabel(machine)
+    : t(labels[machine.authType] || '账号类型未知');
+  return `<article class="account-other"><div class="account-other-heading">${machines([machine])}<span>${h(machine.providerName || label)}</span></div>${machine.error ? `<div class="account-error" role="alert">${h(errorText(machine.errorDetail || machine.error))}</div>` : ''}</article>`;
 }
 
 export class AccountLimits {
@@ -98,7 +101,7 @@ export class AccountLimits {
     button.dataset.tooltip = t('刷新限额');
     button.setAttribute('aria-busy', String(Boolean(this.loading)));
     button.disabled = Boolean(this.loading);
-    this.root.querySelector('.account-limits-error').textContent = t(this.error);
+    this.root.querySelector('.account-limits-error').textContent = this.error ? errorText(this.error) : '';
     const rows = this.data ? [
       ...this.data.accounts.map(account => ({ key: account.id, html: accountCard(account, this.data.accounts.some(other => other.id !== account.id && other.email === account.email)) })),
       ...this.data.otherMachines.map(machine => ({ key: `machine:${machine.id}`, html: otherMachine(machine) })),
@@ -132,7 +135,7 @@ export class AccountLimits {
       this.data = await this.loading;
       this.error = '';
     } catch (error) {
-      this.error = error.message;
+      this.error = error;
     } finally {
       this.loading = null;
       if (this.visible) {

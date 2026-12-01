@@ -1,17 +1,13 @@
-import { api } from './api.js?v=158';
-import { t, locale } from './i18n.js?v=158';
-import { h, formatDuration } from './views.js?v=158';
-import { icon } from './icons.js?v=158';
-
-const statuses = () => ({
-  active: t("进行中"), paused: t("已暂停"), blocked: t("受阻"),
-  usageLimited: t("额度受限"), budgetLimited: t("预算已用尽"), complete: t("已完成"),
-});
+import { outcomeLabel, setFeedback } from './feedback.js?v=169';
+import { api } from './api.js?v=169';
+import { t, locale } from './i18n.js?v=169';
+import { h, formatDuration } from './views.js?v=169';
+import { icon } from './icons.js?v=169';
 
 export class GoalPanel {
   constructor({ element, button, conversation, openModal, closeModal }) {
     Object.assign(this, { element, button, conversation, openModal, closeModal });
-    element.innerHTML = `<div class="goal-heading"><button type="button" class="goal-disclosure" aria-expanded="false"><span class="goal-label">${icon('target')}Goal</span><span class="goal-status"></span>${icon('chevron-down', 'goal-chevron')}</button><span class="goal-usage"></span><div class="goal-actions"><button type="button" class="goal-primary"></button><details class="goal-menu"><summary class="icon-button">${icon('ellipsis')}</summary><div class="menu-popup"><button type="button" class="goal-toggle"></button><button type="button" class="goal-edit">${icon('pencil')}<span></span></button><button type="button" class="goal-clear">${icon('trash')}<span></span></button></div></details></div></div><button type="button" class="goal-objective" aria-expanded="false"></button><div class="goal-details" hidden><span class="goal-usage-expanded"></span></div><div class="goal-error form-error" role="alert" hidden></div>`;
+    element.innerHTML = `<div class="goal-heading"><button type="button" class="goal-disclosure" aria-expanded="false"><span class="goal-label">${icon('target')}<span data-i18n="目标">${t('目标')}</span></span><span class="goal-status"></span>${icon('chevron-down', 'goal-chevron')}</button><span class="goal-usage"></span><div class="goal-actions"><button type="button" class="goal-primary"></button><details class="goal-menu"><summary class="icon-button">${icon('ellipsis')}</summary><div class="menu-popup"><button type="button" class="goal-toggle"></button><button type="button" class="goal-edit">${icon('pencil')}<span></span></button><button type="button" class="goal-clear">${icon('trash')}<span></span></button></div></details></div></div><button type="button" class="goal-objective" aria-expanded="false"></button><div class="goal-details" hidden><span class="goal-usage-expanded"></span></div><div class="goal-error form-error" role="alert" hidden></div>`;
     this.node = selector => element.querySelector(selector);
     for (const selector of ['.goal-objective', '.goal-disclosure']) this.node(selector).addEventListener('click', () => this.expand(!element.classList.contains('expanded')));
     button.addEventListener('click', () => this.edit());
@@ -30,7 +26,7 @@ export class GoalPanel {
         this.node('.goal-menu').open = false;
         this.command(command).catch(error => {
           if (selection !== this.conversation.selection) return;
-          this.error = error.message;
+          this.error = error;
           this.render(this.options);
         });
       });
@@ -40,7 +36,7 @@ export class GoalPanel {
   expand(expanded) {
     this.element.classList.toggle('expanded', expanded);
     for (const selector of ['.goal-objective', '.goal-disclosure']) this.node(selector).setAttribute('aria-expanded', String(expanded));
-    this.node('.goal-disclosure').setAttribute('aria-label', expanded ? t("收起 Goal") : t("展开 Goal"));
+    this.node('.goal-disclosure').setAttribute('aria-label', expanded ? t("收起目标") : t("展开目标"));
     this.node('.goal-details').hidden = !expanded;
   }
 
@@ -58,13 +54,13 @@ export class GoalPanel {
     this.button.hidden = !goalSupported;
     this.button.disabled = disabled || !selection || busy;
     this.button.classList.toggle('enabled', Boolean(goal));
-    this.button.setAttribute('aria-label', goal ? t("编辑 Goal") : t("设置 Goal"));
+    this.button.setAttribute('aria-label', goal ? t("编辑目标") : t("设置目标"));
     this.element.hidden = !goal || !goalSupported;
     if (!goal) return;
     this.element.setAttribute('aria-busy', String(busy));
-    this.node('.goal-status').textContent = statuses()[goal.status] || goal.status;
+    this.node('.goal-status').textContent = outcomeLabel(goal.status);
     this.node('.goal-status').dataset.status = goal.status;
-    this.node('.goal-status').title = statuses()[goal.status] || goal.status;
+    this.node('.goal-status').title = outcomeLabel(goal.status);
     const number = value => Number(value || 0).toLocaleString(locale());
     const tokens = goal.tokenBudget == null ? number(goal.tokensUsed) : `${number(goal.tokensUsed)} / ${number(goal.tokenBudget)}`;
     const usage = `${tokens} tokens · ${formatDuration(goal.timeUsedSeconds * 1000)}`;
@@ -73,21 +69,21 @@ export class GoalPanel {
     this.node('.goal-objective').textContent = goal.objective;
     const active = goal.status === 'active';
     const primaryIcon = running ? 'square' : active ? 'pause' : 'play';
-    const primaryLabel = running ? t("停止") : active ? t("暂停 Goal") : t("恢复 Goal");
+    const primaryLabel = running ? t("停止") : active ? t("暂停目标") : t("恢复目标");
     const compactLabel = running ? t("停止") : active ? t("暂停") : t("恢复");
     this.node('.goal-primary').innerHTML = `${icon(primaryIcon)}<span class="goal-action-full">${primaryLabel}</span><span class="goal-action-compact">${compactLabel}</span>`;
     this.node('.goal-primary').setAttribute('aria-label', primaryLabel);
-    this.node('.goal-menu summary').setAttribute('aria-label', t("Goal 操作"));
-    this.node('.goal-disclosure').setAttribute('aria-label', this.element.classList.contains('expanded') ? t("收起 Goal") : t("展开 Goal"));
-    this.node('.goal-toggle').innerHTML = `${icon(active ? 'pause' : 'play')}<span>${active ? t("暂停 Goal") : t("恢复 Goal")}</span>`;
+    this.node('.goal-menu summary').setAttribute('aria-label', t("目标操作"));
+    this.node('.goal-disclosure').setAttribute('aria-label', this.element.classList.contains('expanded') ? t("收起目标") : t("展开目标"));
+    this.node('.goal-toggle').innerHTML = `${icon(active ? 'pause' : 'play')}<span>${active ? t("暂停目标") : t("恢复目标")}</span>`;
     this.node('.goal-toggle').hidden = !running;
-    for (const [selector, label] of [['.goal-edit', t("编辑 Goal")], ['.goal-clear', t("清除 Goal")]]) {
+    for (const [selector, label] of [['.goal-edit', t("编辑目标")], ['.goal-clear', t("清除目标")]]) {
       this.node(selector).setAttribute('aria-label', label);
       this.node(`${selector} span`).textContent = label;
     }
     for (const button of this.element.querySelectorAll('.goal-actions button')) button.disabled = disabled || busy;
     this.node('.goal-error').hidden = !this.error;
-    this.node('.goal-error').textContent = this.error || '';
+    setFeedback(this.node('.goal-error'), this.error);
   }
 
   async mutate(suffix, method, body) {
@@ -126,9 +122,9 @@ export class GoalPanel {
     if (!selection) return;
     const goal = this.conversation.goal;
     this.openModal({
-      title: goal ? t("编辑 Goal") : t("设置 Goal"),
-      submitLabel: goal ? t("保存") : t("启动 Goal"),
-      body: `<label class="field"><span>${t("目标")}</span><textarea name="objective" class="goal-editor" rows="6" required>${h(goal?.objective || '')}</textarea></label><div class="field-row goal-form-grid"><label class="field"><span>${t("Token 预算")}</span><input name="tokenBudget" type="number" min="1" step="1" placeholder="${t("不限")}" value="${h(goal?.tokenBudget ?? '')}"></label><label class="field"><span>${t("状态")}</span><select name="status">${Object.entries(statuses()).filter(([value]) => ['active', 'paused', 'complete', goal?.status].includes(value)).map(([value, label]) => `<option value="${value}" ${value === (goal?.status || 'active') ? 'selected' : ''}>${h(label)}</option>`).join('')}</select></label></div>`,
+      title: goal ? t("编辑目标") : t("设置目标"),
+      submitLabel: goal ? t("保存") : t("启动目标"),
+      body: `<label class="field"><span>${t("目标")}</span><textarea name="objective" class="goal-editor" rows="6" required>${h(goal?.objective || '')}</textarea></label><div class="field-row goal-form-grid"><label class="field"><span>${t("Token 预算")}</span><input name="tokenBudget" type="number" min="1" step="1" placeholder="${t("不限")}" value="${h(goal?.tokenBudget ?? '')}"></label><label class="field"><span>${t("状态")}</span><select name="status">${['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'].filter(value => ['active', 'paused', 'complete', goal?.status].includes(value)).map(value => `<option value="${value}" ${value === (goal?.status || 'active') ? 'selected' : ''}>${h(outcomeLabel(value))}</option>`).join('')}</select></label></div>`,
       onSubmit: async form => {
         if (selection !== this.conversation.selection) return this.closeModal();
         const objective = form.get('objective').trim();

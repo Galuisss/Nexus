@@ -6,6 +6,7 @@ from copy import deepcopy
 from openai_codex.types import ThreadTokenUsage
 
 from .errors import NexusError
+from .message_history import rollout_records
 
 
 async def frozen_usage(service, machine_id: str, thread: dict) -> dict | None:
@@ -13,9 +14,8 @@ async def frozen_usage(service, machine_id: str, thread: dict) -> dict | None:
     path = thread.get("path")
     while path:
         path, data = await service.message_history.read(machine_id, path, end)
-        records = data.splitlines()
-        for line in reversed(records):
-            record = json.loads(line)
+        records = rollout_records(data)
+        for record in reversed(records):
             payload = record.get("payload", {})
             if (
                 record["type"] == "event_msg"
@@ -30,7 +30,7 @@ async def frozen_usage(service, machine_id: str, thread: dict) -> dict | None:
                         "model_context_window": info.get("model_context_window"),
                     }
                 ).model_dump(by_alias=True, exclude_none=True)
-        boundary = json.loads(records[0])["payload"].get("history_base")
+        boundary = records[0]["payload"].get("history_base")
         if not boundary:
             return None
         path = await service.message_history.ancestor_path(machine_id, path, boundary["thread_id"])
@@ -60,8 +60,7 @@ async def frozen_context(
     turns = {}
     pending = {}
     current = None
-    for line in data.splitlines():
-        record = json.loads(line)
+    for record in rollout_records(data):
         payload = record.get("payload", {})
         if record["type"] == "event_msg":
             if payload.get("type") == "task_started":

@@ -1,7 +1,8 @@
-import { t, locale } from './i18n.js?v=158';
-import { api, query, threadPath } from './api.js?v=158';
-import { icon } from './icons.js?v=158';
-import { h, markdown, basename, projectFilter, sessionSections, identicon } from './views.js?v=158';
+import { errorText, setFeedback } from './feedback.js?v=169';
+import { t, locale } from './i18n.js?v=169';
+import { api, query, threadPath, ApiError } from './api.js?v=169';
+import { icon } from './icons.js?v=169';
+import { h, markdown, basename, projectFilter, sessionSections, identicon } from './views.js?v=169';
 
 const $ = id => document.getElementById(id);
 const path = name => `/groups/${encodeURIComponent(name)}`;
@@ -26,17 +27,17 @@ export class GroupChat {
     this.loaded = false;
     this.metadataVersion = 0;
     $('groups-open-nav').addEventListener('click', onOpenNavigation);
-    $('groups-new').addEventListener('click', () => this.edit().catch(error => toast(error.message, true)));
-    $('group-welcome-new').addEventListener('click', () => this.edit().catch(error => toast(error.message, true)));
-    $('group-edit').addEventListener('click', () => this.edit(this.selected).catch(error => toast(error.message, true)));
-    $('group-members').addEventListener('click', () => this.edit(this.selected).catch(error => toast(error.message, true)));
+    $('groups-new').addEventListener('click', () => this.edit().catch(error => toast(error, true)));
+    $('group-welcome-new').addEventListener('click', () => this.edit().catch(error => toast(error, true)));
+    $('group-edit').addEventListener('click', () => this.edit(this.selected).catch(error => toast(error, true)));
+    $('group-members').addEventListener('click', () => this.edit(this.selected).catch(error => toast(error, true)));
     $('group-delete').addEventListener('click', () => this.remove());
-    $('groups-refresh').addEventListener('click', () => this.refresh().catch(error => this.listError(error.message)));
+    $('groups-refresh').addEventListener('click', () => this.refresh().catch(error => this.listError(error)));
     $('groups-search').addEventListener('input', () => this.renderList());
     $('groups-sort').addEventListener('change', () => this.renderList());
     $('groups-list').addEventListener('click', event => {
       const row = event.target.closest('[data-group-name]');
-      if (row) this.select(row.dataset.groupName).catch(error => this.listError(error.message));
+      if (row) this.select(row.dataset.groupName).catch(error => this.listError(error));
     });
     $('group-back').addEventListener('click', () => {
       $('groups-workspace').classList.remove('group-selected');
@@ -58,7 +59,7 @@ export class GroupChat {
       try {
         const address = await api(`/threads/resolve${query({ threadId: sender.dataset.groupSender })}`);
         await this.onOpenThread(address.machineId, address.threadId);
-      } catch (error) { toast(error.message, true); }
+      } catch (error) { toast(error, true); }
     });
   }
 
@@ -68,7 +69,7 @@ export class GroupChat {
   }
 
   listError(message = '') {
-    $('groups-list-error').textContent = message;
+    setFeedback($('groups-list-error'), message);
     $('groups-list-error').hidden = !message;
   }
 
@@ -210,7 +211,7 @@ export class GroupChat {
       if (older || !cache.loaded) cache.cursor = result.nextCursor;
       cache.loaded = true;
       cache.error = '';
-    } catch (error) { cache.error = error.message; }
+    } catch (error) { cache.error = error; }
     finally {
       cache.loading = false;
       cache.loadingMore = false;
@@ -231,7 +232,7 @@ export class GroupChat {
     const nearBottom = beforeHeight - beforeTop - scroll.clientHeight < 90;
     const status = $('group-history-status');
     status.hidden = Boolean(messages.length) && !cache.error;
-    status.textContent = cache.error || (cache.loaded ? messages.length ? '' : t("暂无消息") : t("正在读取消息…"));
+    setFeedback(status, cache.error || (cache.loaded ? messages.length ? '' : t("暂无消息") : t("正在读取消息…")));
     $('group-history-more').hidden = !cache.cursor;
     $('group-history-more').disabled = cache.loadingMore;
     let previous = null;
@@ -269,7 +270,7 @@ export class GroupChat {
       time.textContent = date.toLocaleTimeString(locale(), { hour12: false });
       delivery.className = `group-delivery ${message.status}`;
       delivery.textContent = ({ pending: t("发送中"), partial: t("部分未送达"), failed: t("未送达") })[message.status] || '';
-      delivery.dataset.tooltip = (message.delivery?.errors || []).map(item => `${item.botId || ''}: ${item.error}`).join('\n');
+      delivery.dataset.tooltip = errorText({ errors: message.delivery?.errors || [] });
       if (node !== (previous ? previous.nextSibling : root.firstChild)) root.insertBefore(node, previous ? previous.nextSibling : root.firstChild);
       previous = node;
       used.add(message.id);
@@ -284,7 +285,7 @@ export class GroupChat {
     $('group-send').setAttribute('aria-busy', String(this.sending.has(this.selected)));
     const error = this.errors.get(this.selected) || '';
     $('group-send-error').hidden = !error;
-    $('group-send-error').textContent = error;
+    setFeedback($('group-send-error'), error);
   }
 
   resizeInput() {
@@ -305,7 +306,7 @@ export class GroupChat {
     try {
       const result = await api(`${path(name)}/messages`, { method: 'POST', body: { text, clientMessageId: id } });
       this.merge(name, [result.message]);
-      if (result.errors.length && !result.data.length) throw new Error(result.errors.map(item => `${item.botId}: ${item.error}`).join('；'));
+      if (result.errors.length && !result.data.length) throw new ApiError('消息发送失败', 400, { errors: result.errors });
       this.errors.delete(name);
       if (this.selected === name && $('group-message-input').value.trim() === text) {
         $('group-message-input').value = '';
@@ -313,7 +314,7 @@ export class GroupChat {
         this.resizeInput();
       } else if (localStorage.getItem(draftKey(name))?.trim() === text) localStorage.removeItem(draftKey(name));
     } catch (error) {
-      this.errors.set(name, error.message);
+      this.errors.set(name, error);
       const message = this.conversation(name).messages.get(id);
       if (!message.sequence) message.status = 'failed';
     } finally {
@@ -345,7 +346,7 @@ export class GroupChat {
       this.cache.delete(data.groupName);
       if (this.selected === data.groupName) this.clear();
       this.renderList();
-    } else if (event.method === 'nexus/resync' && this.visible) this.refresh().catch(error => this.listError(error.message));
+    } else if (event.method === 'nexus/resync' && this.visible) this.refresh().catch(error => this.listError(error));
   }
 
   async edit(name) {
@@ -408,8 +409,8 @@ export class GroupChat {
       },
       onSubmit: async form => {
         const group = name || form.get('groupName').trim();
-        if (!selected.size && !name) throw new Error(t("请选择群成员"));
-        if (!name && group in this.groups) throw new Error(t("群名已存在"));
+        if (!selected.size && !name) throw new ApiError("请选择群成员", 400);
+        if (!name && group in this.groups) throw new ApiError("群名已存在", 400);
         const result = await api(path(group), { method: 'PUT', body: { threadIds: [...visited].filter(id => selected.has(id)) } });
         this.groups[group] = result.members;
         if (!this.creationOrder.includes(group)) this.creationOrder.push(group);

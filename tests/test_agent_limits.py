@@ -1,0 +1,200 @@
+import asyncio
+import tempfile
+import unittest
+from collections import defaultdict
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from nexus.agent_limits import LIMIT_KEY, V2_LIMIT_KEY, AgentLimits
+from nexus.database import Database
+from nexus.errors import NexusError
+from nexus.events import EventBroker
+
+
+class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.directory.name))
+        self.service = SimpleNamespace(
+            database=self.database,
+            demo=True,
+            closing=False,
+            observer_tasks=set(),
+            turn_locks=defaultdict(asyncio.Lock),
+            sessions=SimpleNamespace(thread_settings={}, fresh_threads={}),
+            events=EventBroker(),
+            rpc=AsyncMock(return_value={}),
+            active_turn_id=AsyncMock(side_effect=lambda machine, thread: "turn-" + thread),
+            read_goal=AsyncMock(return_value={"goal": None}),
+            send_message=AsyncMock(return_value={"turnId": "next"}),
+        )
+        self.control = AgentLimits(self.service)
+        self.key = ("local", "root")
+        self.state = self.control._initial(3, 3, {LIMIT_KEY: 3})
+        self.state.update(target=1, targetOverride=1, phase="draining", members=["child"])
+        self.control._save(self.key, self.state)
+        self.control.parents[("local", "child")] = "root"
+
+    async def asyncTearDown(self):
+        self.service.closing = True
+        await self.control.close()
+        await asyncio.gather(*self.service.observer_tasks, return_exceptions=True)
+        await self.service.events.close()
+        self.database.close()
+        self.directory.cleanup()
+
+    async def test_pause_preserves_handoff_and_resume_starts_only_root(self):
+        self.control.loaded_tree = AsyncMock(
+            side_effect=[
+                {name: {"status": {"type": "active"}} for name in ("root", "child")},
+                {name: {"status": {"type": "idle"}} for name in ("root", "child")},
+            ]
+        )
+        await self.control.pause(*self.key)
+        self.assertEqual(self.state["execution"], "paused")
+        self.assertEqual(self.state["phase"], "draining")
+        self.assertEqual((self.state["current"], self.state["target"]), (3, 1))
+        stopped = [call.args[2]["threadId"] for call in self.service.rpc.call_args_list]
+        self.assertEqual(stopped, ["root", "child"])
+        self.assertTrue(
+            await self.control.gate_message(*self.key, {"actor": "agent", "text": "result"})
+        )
+        self.assertFalse(await self.control.gate_message(*self.key, {"text": "resume"}))
+        self.assertEqual(self.state["execution"], "enabled")
+        self.service.send_message.assert_not_called()
+        with self.database.lock:
+            count = self.database.connection.execute(
+                "SELECT count(*) FROM agent_tree_mail"
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    async def test_handoff_keeps_old_capacity_and_blocks_new_agents(self):
+        denied = await self.control.hook(*self.key, "PreToolUse", "collaborationspawn_agent")
+        self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+        for tool in ("mcp__nexus__create_thread", "mcp__nexus__fork_thread"):
+            denied = await self.control.hook(*self.key, "PreToolUse", tool)
+            self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+        permitted = await self.control.hook(*self.key, "PreToolUse", "collaborationfollowup_task")
+        self.assertNotIn("permissionDecision", permitted["hookSpecificOutput"])
+        self.assertEqual(self.state["current"], 3)
+        with self.assertRaisesRegex(NexusError, "主代理"):
+            await self.control.complete("local", "child")
+
+    async def test_handoff_confirmation_waits_for_running_child(self):
+        tree = {"root": {"status": {"type": "idle"}}, "child": {"status": {"type": "active"}}}
+        self.control.loaded_tree = AsyncMock(side_effect=lambda key: tree)
+        self.control._switch = AsyncMock()
+        await self.control.complete(*self.key)
+        await asyncio.sleep(0.01)
+        self.control._switch.assert_not_called()
+        tree["child"]["status"]["type"] = "idle"
+        await asyncio.wait_for(self.control.tasks[self.key], 2)
+        self.control._switch.assert_awaited_once()
+
+    async def test_switch_and_restart_retain_pause_and_agent_identity(self):
+        self.state.update(phase="switching", execution="paused", handoffComplete=True)
+        self.control._save(self.key, self.state)
+        restored = AgentLimits(self.service)
+        self.assertEqual(restored.trees[self.key]["phase"], "switching")
+        self.assertEqual(restored.key("local", "child"), self.key)
+        await restored._switch(self.key, {})
+        state = restored.trees[self.key]
+        self.assertEqual(
+            (state["current"], state["phase"], state["execution"]), (1, "normal", "paused")
+        )
+        self.assertEqual(state["members"], ["child"])
+        request = self.service.rpc.call_args_list[0].args
+        self.assertEqual(request[1], "thread/resume")
+        self.assertEqual(request[2]["config"][LIMIT_KEY], 1)
+        self.assertEqual(request[2]["config"][V2_LIMIT_KEY], 2)
+        self.service.send_message.assert_not_called()
+        await restored.close()
+
+    async def test_cancel_lowering_restores_normal_scheduling(self):
+        self.control.loaded_tree = AsyncMock(return_value={})
+        await self.control.set_limit(*self.key, 3)
+        self.assertEqual(
+            (self.state["phase"], self.state["current"], self.state["target"]), ("normal", 3, 3)
+        )
+        self.assertFalse(self.control.settings(*self.key)["agentLimitPending"])
+
+    async def test_switching_buffers_human_input_and_records_resume_intent(self):
+        self.state.update(phase="switching", execution="paused")
+        self.assertTrue(
+            await self.control.gate_message(*self.key, {"text": "continue after switching"})
+        )
+        self.assertEqual(self.state["execution"], "enabled")
+        with self.assertRaisesRegex(NexusError, "切换"):
+            await self.control.set_limit(*self.key, 2)
+
+    async def test_validation(self):
+        for invalid in (0, -1, True, 1.5, "3"):
+            with self.subTest(value=invalid), self.assertRaises(NexusError):
+                self.control.validate(invalid)
+
+    async def test_empty_session_survives_runtime_replacement(self):
+        self.service.sessions.thread_details = {self.key: {"id": "root", "cwd": "/project"}}
+        self.service.sessions.fresh_threads[self.key] = {"id": "root", "turns": []}
+        await self.control._switch(self.key, {})
+        fresh = self.service.sessions.fresh_threads[self.key]
+        self.assertEqual(fresh["turns"], [])
+        self.assertEqual(fresh["id"], "root")
+
+    async def test_pause_during_switch_only_records_pause_intent(self):
+        self.state["phase"] = "switching"
+        await self.control.pause(*self.key)
+        self.assertEqual(self.state["execution"], "paused")
+        self.assertEqual(self.state["phase"], "switching")
+        self.service.rpc.assert_not_called()
+
+    async def test_goal_continuation_stays_paused_after_switch_interruption(self):
+        self.state.update(phase="switching", execution="paused", switchGoal=True)
+        await self.control._switch(self.key, {})
+        self.assertTrue(self.state["resumeGoal"])
+        self.assertNotIn("switchGoal", self.state)
+        calls = [call.args for call in self.service.rpc.call_args_list]
+        self.assertFalse(any(method == "thread/goal/set" for _, method, _ in calls))
+
+    async def test_explicit_goal_change_clears_automatic_resume_intent(self):
+        self.state.update(switchGoal=True, resumeGoal=True)
+        self.control.goal_changed(*self.key)
+        self.assertNotIn("switchGoal", self.state)
+        self.assertNotIn("resumeGoal", self.state)
+
+    async def test_resume_keeps_provider_without_replaying_initial_model_settings(self):
+        config = {
+            LIMIT_KEY: 3,
+            "model": "initial-model",
+            "model_reasoning_effort": "high",
+            "model_provider": "custom",
+            "model_providers.custom.base_url": "https://provider.example",
+        }
+        self.control.remember_result(
+            "local", "thread/start", {"config": config}, {"thread": {"id": "new"}}
+        )
+        params = await self.control.prepare("local", "thread/resume", {"threadId": "new"})
+        self.assertNotIn("model", params["config"])
+        self.assertNotIn("model_reasoning_effort", params["config"])
+        self.assertEqual(params["config"]["model_provider"], "custom")
+        self.assertEqual(
+            params["config"]["model_providers.custom.base_url"], "https://provider.example"
+        )
+
+    async def test_reduction_without_children_holds_goal_until_switch(self):
+        self.service.demo = False
+        self.state.update(members=[], phase="normal", target=3, targetOverride=3)
+        self.service.read_goal.return_value = {"goal": {"status": "active"}}
+        self.control.loaded_tree = AsyncMock(return_value={"root": {"status": {"type": "active"}}})
+        self.control.schedule = Mock()
+        await self.control.set_limit(*self.key, 1)
+        self.assertTrue(self.state["handoffComplete"])
+        self.assertTrue(self.state["switchGoal"])
+        self.assertIn(
+            (
+                "local",
+                "thread/goal/set",
+                {"threadId": "root", "status": "paused", "origin": "automatic"},
+            ),
+            [call.args for call in self.service.rpc.call_args_list],
+        )

@@ -1,8 +1,10 @@
-import { api } from './api.js?v=158';
-import { setSettingsDisabled } from './select.js?v=158';
+import { setFeedback } from './feedback.js?v=169';
+import { api } from './api.js?v=169';
+import { t } from './i18n.js?v=169';
+import { setSettingsDisabled } from './select.js?v=169';
 
 export function featuresPanel(features = {}) {
-  return `<label class="switch-field"><span><strong>Tool call ID</strong></span><input type="checkbox" role="switch" id="feature-tool-call-id" aria-label="Tool call ID" ${features.toolCallId ? 'checked' : ''}><span class="switch-track" aria-hidden="true"></span></label>`;
+  return `<label class="switch-field"><span><strong data-i18n="工具调用编号">${t("工具调用编号")}</strong></span><input type="checkbox" role="switch" id="feature-tool-call-id" aria-label="${t("工具调用编号")}" data-i18n-aria-label="工具调用编号" ${features.toolCallId ? 'checked' : ''}><span class="switch-track" aria-hidden="true"></span></label>`;
 }
 
 export function bindFeatures(config) {
@@ -12,20 +14,20 @@ export function bindFeatures(config) {
   let touched = false;
   const showError = message => {
     if (!control.isConnected) return;
-    error.textContent = message;
+    setFeedback(error, message);
     error.hidden = !message;
   };
   control.onchange = async () => {
     touched = true;
-    showError('');
     saving = true;
     control.closest('label').dataset.saving = '';
     control.disabled = true;
     try {
       config.features = await api('/features', { method: 'PATCH', body: { toolCallId: control.checked } });
+      showError('');
     } catch (failure) {
       control.checked = Boolean(config.features?.toolCallId);
-      showError(failure.message);
+      showError(failure);
     } finally {
       saving = false;
       control.disabled = false;
@@ -36,12 +38,15 @@ export function bindFeatures(config) {
     if (touched) return;
     config.features = features;
     if (control.isConnected && !saving) control.checked = features.toolCallId;
-  }).catch(failure => { if (!touched) showError(failure.message); });
+  }).catch(failure => { if (!touched) showError(failure); });
 }
 
 export function toolCompactControl(control, settings, unavailable, saving) {
   control.hidden = !settings.toolCallId;
   control.classList.toggle('enabled', Boolean(settings.toolCallCompact));
   control.setAttribute('aria-pressed', String(Boolean(settings.toolCallCompact)));
+  control.setAttribute('aria-checked', String(Boolean(settings.toolCallCompact)));
+  const value = control.querySelector('[data-compact-value]');
+  if (value) value.textContent = settings.toolCallCompact ? t("开启") : t("已关闭");
   setSettingsDisabled(control, unavailable, saving);
 }

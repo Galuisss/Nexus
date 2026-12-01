@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections import defaultdict
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from copy import deepcopy
 from uuid import uuid4
 
@@ -95,6 +95,14 @@ class ToolContext:
                 CREATE TABLE IF NOT EXISTS tool_context_reads (
                     id INTEGER PRIMARY KEY, token TEXT NOT NULL, turn_id TEXT, event TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS upstream_requests (
+                    id INTEGER PRIMARY KEY, started_at REAL NOT NULL,
+                    machine TEXT NOT NULL, thread TEXT, turn_id TEXT,
+                    kind TEXT NOT NULL, model TEXT,
+                    body_bytes INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL,
+                    content_encoding TEXT, status_code INTEGER, error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS upstream_requests_started ON upstream_requests(started_at);
             """)
             self.db.execute(
                 "UPDATE tool_context_compactions SET item=json_set(item,'$.status','interrupted','$.completedAtMs',?) WHERE json_extract(item,'$.status')='inProgress'",
@@ -109,7 +117,7 @@ class ToolContext:
 
     async def update_features(self, values):
         if set(values) != {"toolCallId"} or type(values["toolCallId"]) is not bool:
-            raise NexusError("Tool call ID 必须是开关值")
+            raise NexusError("工具调用编号必须是开关值")
         self.service.store.data["features"] = {
             **self.service.store.data.get("features", {}),
             **values,
@@ -133,7 +141,7 @@ class ToolContext:
                 "SELECT * FROM tool_context_threads WHERE token=?", (token,)
             ).fetchone()
         if not row:
-            raise NexusError("找不到 Tool call 会话", status_code=404)
+            raise NexusError("找不到工具调用记录", status_code=404)
         return dict(row)
 
     def settings(self, machine, thread):
@@ -196,7 +204,7 @@ class ToolContext:
             origin_id = params.get("modelProvider") or effective.get("model_provider") or "openai"
             provider = deepcopy((effective.get("model_providers") or {}).get(origin_id, {}))
             if provider.get("wire_api", "responses") != "responses" or provider.get("aws"):
-                raise NexusError("Tool call ID 需要 Responses 模型接口")
+                raise NexusError("工具调用编号需要 Responses 模型接口")
             upstream = provider.get("base_url")
             if origin_id == "openai":
                 upstream = effective.get("openai_base_url") or upstream
@@ -238,7 +246,7 @@ class ToolContext:
             config["openai_base_url"] = proxy_base
         else:
             config[f"model_providers.{provider_id}.base_url"] = proxy_base
-            config[f"model_providers.{provider_id}.supports_websockets"] = False
+            config[f"model_providers.{provider_id}.supports_websockets"] = True
         result = {
             **params,
             "modelProvider": provider_id,
@@ -256,9 +264,9 @@ class ToolContext:
 
     async def set_compact(self, machine, thread, value):
         if type(value) is not bool:
-            raise NexusError("Tool call compact 必须是开关值")
+            raise NexusError("工具返回压缩必须是开关值")
         if not self.thread(machine, thread):
-            raise NexusError("这个会话没有启用 Tool call ID", status_code=409)
+            raise NexusError("此会话未启用工具调用编号", status_code=409)
         with self.lock, self.db:
             self.db.execute(
                 "UPDATE tool_context_threads SET compact=? WHERE machine=? AND thread=?",
@@ -612,7 +620,74 @@ class ToolContext:
             results.append(result)
         return {**item, "results": results}
 
-    async def compact(self, state, payload, candidates, headers, url, turn_id):
+    @contextmanager
+    def track_request(self, state, turn_id, kind, model, body_bytes, encoded_bytes, encoding=None):
+        with self.lock, self.db:
+            request_id = self.db.execute(
+                """INSERT INTO upstream_requests
+                    (started_at,machine,thread,turn_id,kind,model,body_bytes,encoded_bytes,content_encoding)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    time.time(),
+                    state["machine"],
+                    state["thread"],
+                    turn_id,
+                    kind,
+                    model,
+                    body_bytes,
+                    encoded_bytes,
+                    encoding,
+                ),
+            ).lastrowid
+        result = {"status_code": None, "error": None}
+        try:
+            yield result
+        except BaseException as error:
+            result["error"] = type(error).__name__
+            raise
+        finally:
+            with self.lock, self.db:
+                self.db.execute(
+                    "UPDATE upstream_requests SET status_code=?,error=? WHERE id=?",
+                    (result["status_code"], result["error"], request_id),
+                )
+
+    @asynccontextmanager
+    async def upstream_request(self, state, turn_id, kind, method, url, headers, body, model=None):
+        body_bytes = len(body)
+        if headers.get("content-encoding") == "zstd":
+            body = zstandard.ZstdCompressor(level=3).compress(body)
+        with self.track_request(
+            state, turn_id, kind, model, body_bytes, len(body), headers.get("content-encoding")
+        ) as result:
+            async with self.http.stream(method, url, headers=headers, content=body) as response:
+                result["status_code"] = response.status_code
+                yield response
+
+    async def response_events(self, state, payload, headers, url, turn_id, connection=None):
+        if connection is not None:
+            async with aclosing(
+                connection.stream(state, payload, turn_id, "tool_compaction")
+            ) as events:
+                async for event in events:
+                    yield event
+            return
+        async with self.upstream_request(
+            state,
+            turn_id,
+            "tool_compaction",
+            "POST",
+            url,
+            headers,
+            encode(payload).encode(),
+            payload.get("model"),
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if line.startswith("data: ") and line[6:] != "[DONE]":
+                    yield json.loads(line[6:])
+
+    async def compact(self, state, payload, candidates, headers, url, turn_id, connection=None):
         item = {
             "id": f"tool-compact-{uuid4().hex}",
             "type": "toolCallCompaction",
@@ -640,27 +715,27 @@ class ToolContext:
             "content": [{"type": "input_text", "text": RETENTION_POLICY}],
         }
         query = {**payload, "input": payload["input"] + [policy, control]}
+        query.pop("generate", None)
         parts, tool_calls = [], []
         try:
-            async with self.http.stream(
-                "POST", url, headers=headers, content=encode(query)
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line.startswith("data: ") or line[6:] == "[DONE]":
-                        continue
-                    event = json.loads(line[6:])
-                    if event["type"] == "response.output_text.delta":
-                        parts.append(event["delta"])
-                    elif (
-                        event["type"] == "response.output_item.done"
-                        and event["item"].get("type") in CALLS
-                    ):
-                        tool_calls.append(event["item"])
-                    elif event["type"] == "response.completed":
-                        item["usage"] = event["response"].get("usage", {})
-                    elif event["type"] in {"response.failed", "response.incomplete", "error"}:
-                        raise RuntimeError("Tool call compaction serving failed")
+            async for event in self.response_events(
+                state, query, headers, url, turn_id, connection
+            ):
+                if model := payload.get("model"):
+                    self.service.sessions.remember_prefill_model(
+                        (state["machine"], state["thread"]), model
+                    )
+                if event["type"] == "response.output_text.delta":
+                    parts.append(event["delta"])
+                elif (
+                    event["type"] == "response.output_item.done"
+                    and event["item"].get("type") in CALLS
+                ):
+                    tool_calls.append(event["item"])
+                elif event["type"] == "response.completed":
+                    item["usage"] = event["response"].get("usage", {})
+                elif event["type"] in {"response.failed", "response.incomplete", "error"}:
+                    raise RuntimeError("Tool call compaction serving failed")
             if "usage" not in item or tool_calls:
                 raise RuntimeError("Tool call compaction did not return a completed decision")
             decisions, diagnostics = parse_decisions("".join(parts), item["sources"])
@@ -739,7 +814,19 @@ class ToolContext:
                     pending.cancel()
             await asyncio.gather(task, watcher, return_exceptions=True)
 
-    async def proxy(self, token, path, request):
+    async def upstream_changed(self, state, turn_id, error=None):
+        key = (state["machine"], state["thread"])
+        sessions = self.service.sessions
+        if not turn_id or sessions.active_turns.get(key) != turn_id:
+            return
+        retrying = {"turnId": turn_id, **error} if error else None
+        if sessions.retrying_turns.get(key) == retrying:
+            return
+        params = {"threadId": state["thread"], "turnId": turn_id, "error": error}
+        sessions.apply(state["machine"], "nexus/upstream/changed", params)
+        await self.service.events.publish(state["machine"], "nexus/upstream/changed", params)
+
+    async def proxy_route(self, token, path, request):
         route = self.by_token(token)
         meta = json.loads(route["meta"])
         if not meta.get("upstream"):
@@ -752,11 +839,50 @@ class ToolContext:
         url = meta["upstream"].rstrip("/") + "/" + suffix
         if request.url.query:
             url += "?" + request.url.query
+        return route, meta, suffix, url
+
+    def request_state(self, route, meta, payload):
+        route = self.by_token(route["token"])
+        metadata = payload.get("client_metadata", {})
+        thread = metadata.get("thread_id") or metadata.get("session_id") or route["thread"]
+        turn_id = metadata.get("turn_id") or self.service.sessions.active_turns.get(
+            (route["machine"], thread)
+        )
+        state = route
+        if route["thread"] is None:
+            self.bind(route["token"], thread)
+            state = self.by_token(route["token"])
+        elif thread and thread != route["thread"]:
+            state = self.thread(route["machine"], thread) or self.create(
+                route["machine"], meta, parent=route["token"], thread=thread
+            )
+        return state, turn_id
+
+    def observe_output(self, state, event, turn_id):
+        if event["type"] not in {"response.output_item.added", "response.output_item.done"}:
+            return
+        item = event["item"]
+        if item.get("type") in CALLS:
+            self.register_call(state, item, turn_id)
+        key = item.get("encrypted_content") or item.get("id")
+        if (
+            event["type"] == "response.output_item.done"
+            and key
+            and item.get("type") == "compaction"
+        ):
+            counter = self.by_token(state["token"])["counter"]
+            with self.lock, self.db:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO tool_context_marks VALUES (?,?,?)",
+                    (state["token"], key, counter),
+                )
+
+    async def proxy(self, token, path, request):
+        route, meta, suffix, url = await self.proxy_route(token, path, request)
         headers = {
             k: v
             for k, v in request.headers.items()
-            if k.lower()
-            not in {"host", "content-length", "content-encoding", "connection", "accept-encoding"}
+            if k.lower() not in {"host", "content-length", "connection", "accept-encoding"}
         }
         body = await request.body()
         if request.headers.get("content-encoding") == "zstd":
@@ -766,18 +892,7 @@ class ToolContext:
         state = route
         turn_id = None
         if payload is not None:
-            metadata = payload.get("client_metadata", {})
-            thread = metadata.get("thread_id") or metadata.get("session_id") or route["thread"]
-            turn_id = metadata.get("turn_id") or self.service.sessions.active_turns.get(
-                (route["machine"], thread)
-            )
-            if route["thread"] is None:
-                self.bind(token, thread)
-                state = self.by_token(token)
-            elif thread and thread != route["thread"]:
-                state = self.thread(route["machine"], thread) or self.create(
-                    route["machine"], meta, parent=token, thread=thread
-                )
+            state, turn_id = self.request_state(route, meta, payload)
         if payload is not None and suffix in {"responses", "responses/compact"}:
             async with self.serving_locks[state["token"]]:
                 payload, candidates = self.prepare_input(state, payload, turn_id)
@@ -797,15 +912,42 @@ class ToolContext:
         if await request.is_disconnected():
             return Response(status_code=499)
         cleanup = AsyncExitStack()
+        model_request = suffix in {"responses", "responses/compact"} and payload is not None
         try:
             upstream = await cleanup.enter_async_context(
-                self.http.stream(request.method, url, headers=headers, content=body)
+                self.upstream_request(
+                    state,
+                    turn_id,
+                    suffix,
+                    request.method,
+                    url,
+                    headers,
+                    body,
+                    payload.get("model") if payload is not None else None,
+                )
             )
         except httpx.RequestError as error:
             status = 504 if isinstance(error, httpx.TimeoutException) else 502
+            if model_request:
+                await self.upstream_changed(
+                    state, turn_id, {"statusCode": status, "message": type(error).__name__}
+                )
             raise NexusError(
-                f"上游连接失败（{type(error).__name__}）", status_code=status
+                "上游连接失败（{0}）", status_code=status, values=(type(error).__name__,)
             ) from error
+        if model_request:
+            if upstream.status_code >= 500 or upstream.status_code == 429:
+                await self.upstream_changed(
+                    state,
+                    turn_id,
+                    {"statusCode": upstream.status_code, "message": upstream.reason_phrase},
+                )
+            elif upstream.is_success:
+                if model := payload.get("model"):
+                    self.service.sessions.remember_prefill_model(
+                        (state["machine"], state["thread"]), model
+                    )
+                await self.upstream_changed(state, turn_id)
         response_headers = {
             k: v
             for k, v in upstream.headers.items()
@@ -842,26 +984,14 @@ class ToolContext:
                 async for line in upstream.aiter_lines():
                     if line.startswith("data: ") and line[6:] != "[DONE]":
                         event = json.loads(line[6:])
-                        if event["type"] in {
-                            "response.output_item.added",
-                            "response.output_item.done",
-                        }:
-                            item = event["item"]
-                            if item.get("type") in CALLS:
-                                self.register_call(state, item, turn_id)
-                            key = item.get("encrypted_content") or item.get("id")
-                            if (
-                                event["type"] == "response.output_item.done"
-                                and key
-                                and item.get("type") == "compaction"
-                            ):
-                                counter = self.by_token(state["token"])["counter"]
-                                with self.lock, self.db:
-                                    self.db.execute(
-                                        "INSERT OR REPLACE INTO tool_context_marks VALUES (?,?,?)",
-                                        (state["token"], key, counter),
-                                    )
+                        self.observe_output(state, event, turn_id)
                     yield (line + "\n").encode()
+            except httpx.RequestError as error:
+                status = 504 if isinstance(error, httpx.TimeoutException) else 502
+                await self.upstream_changed(
+                    state, turn_id, {"statusCode": status, "message": type(error).__name__}
+                )
+                raise
             finally:
                 await cleanup.aclose()
 

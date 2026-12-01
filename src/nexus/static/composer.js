@@ -1,5 +1,5 @@
-import { t, locale } from './i18n.js?v=158';
-import { h } from './views.js?v=158';
+import { t, locale } from './i18n.js?v=169';
+import { h } from './views.js?v=169';
 
 export function submitOnEnter(event) {
   if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -96,6 +96,38 @@ export function effortOptions(models, currentModel, currentEffort, { includeDefa
   return `${placeholder ? `<option value="">${h(placeholder)}</option>` : ''}${efforts.map(item => `<option value="${h(item.value)}" data-tooltip="${h(item.description)}" ${item.value === currentEffort ? 'selected' : ''}>${h(effortLabel(item.value))}</option>`).join('')}`;
 }
 
+export function agentLimitField(value, id = 'max-subagents') {
+  return `<label class="field"><span data-i18n="最大子代理数">${t("最大子代理数")}</span><input type="number" id="${id}" name="maxSubagents" min="1" step="1" value="${value ?? ''}" placeholder="${t("继承机器配置")}" data-i18n-placeholder="继承机器配置"></label>`;
+}
+
+export function agentLimitLabel(settings) {
+  const control = settings.agentControl;
+  if (control?.phase === 'draining') return `${control.current} → ${control.target} · ${t("收尾")}`;
+  if (control?.phase === 'switching') return t("切换中");
+  return settings.maxSubagents ?? t("默认");
+}
+
+export function bindOptions(menu, button) {
+  menu.addEventListener('beforetoggle', event => {
+    if (event.newState === 'open') menu.style.visibility = 'hidden';
+  });
+  menu.addEventListener('toggle', event => {
+    if (event.newState !== 'open') return;
+    const anchor = button.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(anchor.left, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, anchor.top - menu.offsetHeight - 8)}px`;
+    menu.style.visibility = '';
+  });
+  menu.addEventListener('keydown', event => {
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const choices = [...menu.querySelectorAll('button')].filter(choice => !choice.hidden && !choice.disabled);
+    const current = choices.indexOf(document.activeElement);
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : (current + (event.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length;
+    choices[index]?.focus();
+  });
+}
+
 export function contextInfo(usage) {
   const window = usage?.modelContextWindow;
   const tokens = usage?.last?.totalTokens;
@@ -113,7 +145,7 @@ export function contextContents(usage, compactions = null) {
 }
 
 export const slashCommands = () => [
-  { name: 'goal', label: t("管理 Goal"), icon: 'target' },
+  { name: 'goal', label: t("管理目标"), icon: 'target' },
   { name: 'model', label: t("切换模型"), icon: 'sliders' },
   { name: 'effort', label: t("调整推理强度"), icon: 'brain' },
   { name: 'fast', label: t("切换速度"), icon: 'zap' },

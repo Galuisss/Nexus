@@ -4,6 +4,7 @@ import json
 from difflib import unified_diff
 
 from .errors import NexusError
+from .message_history import rollout_records
 
 
 def field_changes(before: dict, after: dict, prefix: str = "") -> list[dict]:
@@ -77,7 +78,14 @@ async def preview_inputs(service, machine_id: str, thread_id: str) -> list[dict]
         "model_provider": thread.get("modelProvider"),
         "model_reasoning_effort": settings.get("reasoningEffort"),
         "approval_policy": settings.get("approvalPolicy"),
+        "agents.max_concurrent_threads_per_session": settings.get(
+            "effectiveMaxSubagents", settings.get("maxSubagents")
+        ),
     }
+    if overrides["agents.max_concurrent_threads_per_session"] is not None:
+        overrides["features.multi_agent_v2.max_concurrent_threads_per_session"] = (
+            overrides["agents.max_concurrent_threads_per_session"] + 1
+        )
     if context := service.tool_context.thread(machine_id, thread_id):
         overrides["developer_instructions"] = json.loads(context["meta"])["instructions"]
     sandbox = settings.get("sandbox")
@@ -128,7 +136,7 @@ async def developer_inputs(
     histories = []
     while path:
         path, data = await service.message_history.read(machine_id, path, end)
-        records = [json.loads(line) for line in data.splitlines()]
+        records = rollout_records(data)
         histories.append(records)
         boundary = records[0]["payload"].get("history_base")
         if not boundary:

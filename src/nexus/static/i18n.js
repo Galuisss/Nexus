@@ -1,4 +1,4 @@
-import english from './en.js?v=158';
+import { translate } from './copy.js?v=169';
 
 const storageKey = 'nexus-language';
 const supported = ['en', 'zh-CN'];
@@ -10,9 +10,7 @@ export const locale = () => language;
 
 // Chinese source messages also serve as the Simplified Chinese catalog.
 export function t(message, ...values) {
-  const translated = language === 'en' ? english[message] ?? message : message;
-  const text = typeof translated === 'function' ? translated(...values) : translated;
-  return text.replace(/\{(\d+)\}/g, (match, index) => index < values.length ? String(values[index] ?? '') : match);
+  return translate(language, message, ...values);
 }
 
 export function translateDOM(root = document) {
@@ -29,7 +27,7 @@ export function translateDOM(root = document) {
 function applyLanguage() {
   document.documentElement.lang = language;
   const manifest = document.querySelector('link[rel="manifest"]');
-  if (manifest) manifest.href = language === 'en' ? '/manifest.webmanifest' : '/static/manifest.zh-CN.webmanifest?v=158';
+  if (manifest) manifest.href = language === 'en' ? '/manifest.webmanifest' : '/static/manifest.zh-CN.webmanifest?v=169';
   translateDOM();
   delete document.documentElement.dataset.languagePending;
 }

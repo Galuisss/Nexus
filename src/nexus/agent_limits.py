@@ -1,0 +1,817 @@
+"""Per-tree scheduling, interruption, handoff, and native runtime replacement."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from copy import deepcopy
+
+from .developer_inputs import developer_inputs
+from .errors import NexusError
+from .network import REVERSE_PORT
+
+LIMIT_KEY = "agents.max_concurrent_threads_per_session"
+V2_LIMIT_KEY = "features.multi_agent_v2.max_concurrent_threads_per_session"
+logger = logging.getLogger(__name__)
+
+
+def parent_id(thread: dict) -> str | None:
+    source = thread.get("source")
+    return (
+        source.get("subAgent", {}).get("thread_spawn", {}).get("parent_thread_id")
+        if isinstance(source, dict)
+        else None
+    )
+
+
+def configured_limit(config: dict) -> int:
+    v2 = (config.get("features") or {}).get("multi_agent_v2")
+    if isinstance(v2, dict) and v2.get("max_concurrent_threads_per_session") is not None:
+        return max(1, v2["max_concurrent_threads_per_session"] - 1)
+    agents = config.get("agents") or {}
+    return agents.get("max_concurrent_threads_per_session", agents.get("max_threads")) or 3
+
+
+class AgentLimits:
+    def __init__(self, service):
+        self.service = service
+        self.database = service.database
+        self.tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self.flushing: set[tuple[str, str]] = set()
+        self.switching: set[tuple[str, str]] = set()
+        self.parents: dict[tuple[str, str], str] = {}
+        with self.database.lock, self.database.connection as db:
+            db.executescript("""CREATE TABLE IF NOT EXISTS agent_trees (
+                machine_id TEXT, thread_id TEXT, state TEXT NOT NULL,
+                PRIMARY KEY (machine_id, thread_id)
+            );
+            CREATE TABLE IF NOT EXISTS agent_tree_mail (
+                id INTEGER PRIMARY KEY, machine_id TEXT, thread_id TEXT, body TEXT NOT NULL
+            );""")
+            self.trees = {
+                (row["machine_id"], row["thread_id"]): json.loads(row["state"])
+                for row in db.execute("SELECT * FROM agent_trees")
+            }
+        for key, state in self.trees.items():
+            for child in state["members"]:
+                self.parents[(key[0], child)] = key[1]
+
+    @staticmethod
+    def validate(value):
+        if value is not None and (type(value) is not int or value < 1):
+            raise NexusError("最大子代理数须为正整数")
+        return value
+
+    @staticmethod
+    def _runtime_config(config):
+        mutable = {
+            "model",
+            "model_reasoning_effort",
+            "model_reasoning_summary",
+            "service_tier",
+            "approval_policy",
+            "sandbox_mode",
+            "default_permissions",
+            "cwd",
+        }
+        return {
+            key: value
+            for key, value in config.items()
+            if key not in mutable and not key.startswith("sandbox_workspace_write")
+        }
+
+    def _save(self, key, state):
+        self.trees[key] = state
+        with self.database.lock, self.database.connection as db:
+            db.execute(
+                """INSERT INTO agent_trees VALUES (?, ?, ?)
+                ON CONFLICT(machine_id, thread_id) DO UPDATE SET state=excluded.state""",
+                (*key, json.dumps(state, ensure_ascii=False)),
+            )
+
+    @staticmethod
+    def _initial(limit, override, config):
+        return {
+            "current": limit,
+            "target": limit,
+            "override": override,
+            "targetOverride": override,
+            "phase": "normal",
+            "execution": "enabled",
+            "handoffComplete": False,
+            "members": [],
+            "config": config,
+            "error": None,
+            "activeSubagents": 0,
+        }
+
+    def key(self, machine_id, thread_id):
+        return machine_id, self.parents.get((machine_id, thread_id), thread_id)
+
+    def settings(self, machine_id: str, thread_id: str) -> dict:
+        state = self.trees.get(self.key(machine_id, thread_id))
+        if not state:
+            return {"maxSubagents": None, "agentLimitPending": False}
+        return {
+            **(deepcopy(state.get("settings", {})) if state["phase"] == "switching" else {}),
+            "maxSubagents": state["targetOverride"],
+            "effectiveMaxSubagents": state["current"],
+            "activeSubagents": state.get("activeSubagents", 0),
+            "agentLimitPending": state["current"] != state["target"] or state["phase"] != "normal",
+            "agentControl": {
+                "rootThreadId": self.key(machine_id, thread_id)[1],
+                **{
+                    name: deepcopy(state[name])
+                    for name in (
+                        "phase",
+                        "execution",
+                        "current",
+                        "target",
+                        "handoffComplete",
+                        "error",
+                    )
+                },
+            },
+        }
+
+    async def _emit(self, key):
+        for thread_id in [key[1], *self.trees[key]["members"]]:
+            await self.service.events.publish(
+                key[0],
+                "nexus/thread/settings/updated",
+                {"threadId": thread_id, "threadSettings": self.settings(key[0], thread_id)},
+            )
+
+    async def _rpc(self, machine_id, method, params, connection=None):
+        if connection:
+            return await self.service._rpc_connection(machine_id, connection, method, params)
+        return await self.service.rpc(machine_id, method, params)
+
+    async def root_key(self, machine_id, thread_id):
+        key = self.key(machine_id, thread_id)
+        if key in self.trees or key[1] != thread_id:
+            return key
+        thread = (await self.service.rpc(machine_id, "thread/read", {"threadId": thread_id}))[
+            "thread"
+        ]
+        if ancestor := parent_id(thread):
+            key = await self.root_key(machine_id, ancestor)
+            self.parents[(machine_id, thread_id)] = key[1]
+            if key in self.trees and thread_id not in self.trees[key]["members"]:
+                self.trees[key]["members"].append(thread_id)
+                self._save(key, self.trees[key])
+        return key
+
+    def _managed_config(self, machine_id, base, overrides, limit):
+        config = dict(overrides)
+        config[LIMIT_KEY] = limit
+        config[V2_LIMIT_KEY] = limit + 1
+        feature = (base.get("features") or {}).get("multi_agent_v2", False)
+        if isinstance(feature, bool):
+            config.setdefault("features.multi_agent_v2.enabled", feature)
+        config["thread_unload_delay_secs"] = 0
+        machine = self.service.machine(machine_id)
+        url = (
+            f"http://127.0.0.1:{REVERSE_PORT}"
+            if machine.get("transport") == "ssh"
+            else self.service.nexus_url
+        )
+        config["mcp_servers.nexus.url"] = f"{url}/mcp"
+        config["mcp_servers.nexus.enabled"] = True
+        for event in ("PreToolUse", "UserPromptSubmit", "PostToolUse", "SubagentStart"):
+            field = f"hooks.{event}"
+            groups = deepcopy(config.get(field, (base.get("hooks") or {}).get(event, [])))
+            groups = [
+                group
+                for group in groups
+                if not any(
+                    hook.get("server") == "nexus" and hook.get("tool") == "agent_control_hook"
+                    for hook in group.get("hooks", [])
+                )
+            ]
+            inputs = {"machine_id": machine_id, "thread_id": "${session_id}", "event": event}
+            if event in {"PreToolUse", "PostToolUse"}:
+                inputs.update(tool_name="${tool_name}", tool_input="${tool_input}")
+            groups.append(
+                {
+                    "hooks": [
+                        {
+                            "type": "mcp_tool",
+                            "server": "nexus",
+                            "tool": "agent_control_hook",
+                            "input": inputs,
+                            "timeout": 15,
+                        }
+                    ]
+                }
+            )
+            if event == "PostToolUse":
+                groups[-1]["matcher"] = ".*(spawn_agent|followup_task|send_message)$"
+            config[field] = groups
+        return config
+
+    async def prepare(self, machine_id: str, method: str, params: dict, connection=None) -> dict:
+        if method in {"turn/start", "turn/steer"}:
+            state = self.trees.get(self.key(machine_id, params["threadId"]))
+            if state and (state["execution"] != "enabled" or state["phase"] == "switching"):
+                raise NexusError("代理树已暂停或正在切换子代理上限", status_code=409)
+        if method not in {"thread/start", "thread/resume", "thread/fork"}:
+            return params
+        if params.get("ephemeral"):
+            return params
+        params = dict(params)
+        config = dict(params.get("config") or {})
+        if method == "thread/resume":
+            key = self.key(machine_id, params["threadId"])
+            state = self.trees.get(key)
+            if not state or key[1] != params["threadId"]:
+                return params
+            params["config"] = {**self._runtime_config(state["config"]), **config}
+            return params
+        base = (
+            await self._rpc(
+                machine_id,
+                "config/read",
+                {"cwd": params["cwd"]} if params.get("cwd") else {},
+                connection,
+            )
+        )["config"]
+        value = self.validate(params.pop("maxSubagents", None))
+        if value is None:
+            value = config.get(LIMIT_KEY)
+        if value is None and method == "thread/fork":
+            source = self.trees.get(self.key(machine_id, params["threadId"]))
+            value = source["current"] if source else None
+        limit = value or configured_limit(base)
+        params["config"] = self._managed_config(machine_id, base, config, limit)
+        return params
+
+    def remember_result(self, machine_id: str, method: str, params: dict, result: dict) -> None:
+        if method in {"thread/start", "thread/fork"} and not params.get("ephemeral"):
+            config = params.get("config") or {}
+            limit = config.get(LIMIT_KEY)
+            if limit is not None:
+                key = (machine_id, result["thread"]["id"])
+                inherited = self.trees.get(self.key(machine_id, params.get("threadId")))
+                override = inherited["override"] if inherited and method == "thread/fork" else limit
+                self._save(key, self._initial(limit, override, self._runtime_config(config)))
+
+    def creation_override(self, machine_id, thread_id, value):
+        key = (machine_id, thread_id)
+        state = self.trees.get(key)
+        if state:
+            state["override"] = state["targetOverride"] = value
+            self._save(key, state)
+
+    async def activate_hooks(self, machine_id, thread_id):
+        if self.service.demo:
+            return
+        key = (machine_id, thread_id)
+        state = self.trees.get(key)
+        if not state:
+            return
+        config = deepcopy(state["config"])
+        if await self._approve_hooks(key, config):
+            state["config"] = config
+            self._save(key, state)
+            await self._switch(key, await self.loaded_tree(key))
+
+    async def _approve_hooks(self, key, config):
+        result = await self.service.rpc(key[0], "hooks/list", {"threadId": key[1]})
+        approvals = dict(config.get("hooks.state", {}))
+        changed = False
+        for group in result["data"]:
+            for hook in group["hooks"]:
+                if (
+                    hook.get("source") == "sessionFlags"
+                    and hook.get("server") == "nexus"
+                    and hook.get("tool") == "agent_control_hook"
+                ):
+                    approvals[hook["key"]] = {"enabled": True, "trusted_hash": hook["currentHash"]}
+                    changed = changed or hook["trustStatus"] != "trusted" or not hook["enabled"]
+        if changed:
+            config["hooks.state"] = approvals
+        return changed
+
+    async def ensure(self, machine_id, thread_id):
+        key = await self.root_key(machine_id, thread_id)
+        if key not in self.trees:
+            thread = (await self.service.read_thread(*key))["thread"]
+            base = (await self.service.rpc(machine_id, "config/read", {"cwd": thread["cwd"]}))[
+                "config"
+            ]
+            limit = configured_limit(base)
+            if not self.service.demo:
+                saved = await developer_inputs(self.service, *key)
+                slots = [
+                    int(match)
+                    for message in saved["runtimeMessages"]
+                    for match in re.findall(
+                        r"There are (\d+) available concurrency slots", message["text"]
+                    )
+                ]
+                if slots:
+                    limit = slots[-1] - 1
+            self._save(
+                key, self._initial(limit, None, self._managed_config(machine_id, base, {}, limit))
+            )
+        return key, self.trees[key]
+
+    async def _loaded_ids(self, machine_id):
+        ids, cursor = [], None
+        while True:
+            params = {"cursor": cursor} if cursor else {}
+            page = await self.service.rpc(machine_id, "thread/loaded/list", params)
+            ids.extend(page["data"])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        return ids
+
+    async def loaded_tree(self, key):
+        ids = await self._loaded_ids(key[0])
+        threads = await asyncio.gather(
+            *(self.service.rpc(key[0], "thread/read", {"threadId": thread_id}) for thread_id in ids)
+        )
+        by_id = {item["thread"]["id"]: item["thread"] for item in threads}
+        members = {key[1]}
+        while (
+            children := {tid for tid, thread in by_id.items() if parent_id(thread) in members}
+            - members
+        ):
+            members.update(children)
+        state = self.trees[key]
+        added = members - {key[1]} - set(state["members"])
+        if added:
+            state["members"].extend(sorted(added))
+            self._save(key, state)
+        for child in state["members"]:
+            self.parents[(key[0], child)] = key[1]
+        return {tid: by_id[tid] for tid in members if tid in by_id}
+
+    @staticmethod
+    def _idle(threads):
+        return all(
+            thread.get("status", {}).get("type") in {"idle", "notLoaded"}
+            for thread in threads.values()
+        )
+
+    async def set_limit(self, machine_id, thread_id, value):
+        self.validate(value)
+        key, state = await self.ensure(machine_id, thread_id)
+        if key[1] != thread_id:
+            raise NexusError("请在主代理会话设置子代理上限", status_code=409)
+        if state["phase"] == "switching":
+            raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
+        async with self.service.turn_locks[key]:
+            if value is None:
+                thread = (await self.service.read_thread(*key))["thread"]
+                base = (await self.service.rpc(machine_id, "config/read", {"cwd": thread["cwd"]}))[
+                    "config"
+                ]
+                target = configured_limit(base)
+            else:
+                target = value
+            if state["phase"] == "switching":
+                raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
+            threads = await self.loaded_tree(key)
+            state.update(target=target, targetOverride=value, error=None)
+            state["phase"] = "draining" if target < state["current"] else "normal"
+            state["handoffComplete"] = not state["members"]
+            if target == state["current"]:
+                state["override"] = value
+            self._save(key, state)
+            if not self.service.demo and (
+                target > state["current"] or target < state["current"] and state["handoffComplete"]
+            ):
+                await self._hold_goal(key, state)
+            elif target == state["current"]:
+                await self._release_goal(key, state)
+            await self._emit(key)
+            if threads:
+                await self._inject(key)
+            self.schedule(key)
+
+    def context(self, state):
+        text = f"Nexus agent tree: execution={state['execution']}; phase={state['phase']}; current subagent limit={state['current']}; requested limit={state['target']}. "
+        if state["phase"] == "draining":
+            text += "While draining, do not create new agents. Existing agents may continue or resume within the current limit to finish work and prepare handoff documents. When handoff is complete, the root must call complete_agent_handoff with its machine and thread IDs, then finish its turn so the tree can reload. Agent identities and history are retained."
+        elif state["execution"] != "enabled":
+            text += "The agent tree is paused. Keep queued messages and wait for the user to resume the root."
+        else:
+            text += "Normal scheduling is enabled within the current limit. A requested increase becomes available after the idle-tree switch."
+        return text
+
+    async def _inject(self, key):
+        await self.service.rpc(
+            key[0],
+            "thread/inject_items",
+            {
+                "threadId": key[1],
+                "items": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": self.context(self.trees[key])}],
+                    }
+                ],
+            },
+        )
+
+    async def complete(self, machine_id, thread_id):
+        key, state = await self.ensure(machine_id, thread_id)
+        if key[1] != thread_id:
+            raise NexusError("交接完成须由主代理提交", status_code=409)
+        if state["phase"] != "draining":
+            raise NexusError("当前没有待完成的子代理上限交接", status_code=409)
+        if not self.service.demo:
+            await self._hold_goal(key, state)
+        state["handoffComplete"] = True
+        self._save(key, state)
+        await self._emit(key)
+        self.schedule(key)
+        return self.settings(*key)
+
+    async def hook(self, machine_id, thread_id, event, tool_name="", tool_input=None):
+        key, state = await self.ensure(machine_id, thread_id)
+        if event == "PostToolUse":
+            await self._activity(key, await self.loaded_tree(key))
+            self.schedule(key)
+            return {}
+        blocked = state["execution"] != "enabled" or state["phase"] == "switching"
+        reason = "代理树已暂停或正在切换子代理上限"
+        if state["phase"] == "draining" and tool_name.endswith(
+            ("spawn_agent", "create_thread", "fork_thread", "spawn_agents_on_csv")
+        ):
+            blocked, reason = (
+                True,
+                "正在收尾交接，请使用现有代理，完成后调用 complete_agent_handoff",
+            )
+        if blocked:
+            if event in {"UserPromptSubmit", "SubagentStart"}:
+                return {"continue": False, "stopReason": reason}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+        if state["phase"] == "draining" or event == "UserPromptSubmit":
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": self.context(state),
+                }
+            }
+        return {}
+
+    async def pause(self, machine_id, thread_id, turn_id=None):
+        key, state = await self.ensure(machine_id, thread_id)
+        if thread_id != key[1]:
+            threads = await self.loaded_tree(key)
+            scope = {thread_id}
+            while (
+                children := {tid for tid, thread in threads.items() if parent_id(thread) in scope}
+                - scope
+            ):
+                scope.update(children)
+            for tid in scope:
+                if active := await self.service.active_turn_id(machine_id, tid):
+                    await self.service.rpc(
+                        machine_id, "turn/interrupt", {"threadId": tid, "turnId": active}
+                    )
+            return {}
+        if state["phase"] == "switching":
+            state["execution"] = "paused"
+            self._save(key, state)
+            await self._emit(key)
+            return {"agentControl": self.settings(*key)["agentControl"]}
+        state.update(execution="stopping", error=None)
+        self._save(key, state)
+        await self._emit(key)
+        goal = (await self.service.read_goal(*key)).get("goal")
+        if goal and goal["status"] == "active":
+            state["resumeGoal"] = True
+            self._save(key, state)
+            await self.service.rpc(
+                key[0],
+                "thread/goal/set",
+                {"threadId": key[1], "status": "paused", "origin": "user"},
+            )
+        while True:
+            threads = await self.loaded_tree(key)
+            running = [
+                tid
+                for tid, thread in threads.items()
+                if thread.get("status", {}).get("type") == "active"
+            ]
+            if not running:
+                break
+            for tid in sorted(running, key=lambda tid: tid != key[1]):
+                active = await self.service.active_turn_id(key[0], tid)
+                if active:
+                    try:
+                        await self.service.rpc(
+                            key[0], "turn/interrupt", {"threadId": tid, "turnId": active}
+                        )
+                    except NexusError as error:
+                        if "no active turn" not in error.message:
+                            raise
+            await asyncio.sleep(0.05)
+        state["execution"] = "paused"
+        self._save(key, state)
+        await self._emit(key)
+        self.schedule(key)
+        return {"agentControl": self.settings(*key)["agentControl"]}
+
+    async def gate_message(self, machine_id, thread_id, body):
+        key = self.key(machine_id, thread_id)
+        state = self.trees.get(key)
+        if not state:
+            return False
+        human = body.get("actor", "human") == "human"
+        if human and thread_id != key[1] and state["execution"] != "enabled":
+            raise NexusError("请先恢复主代理", status_code=409)
+        if human and thread_id == key[1] and state["execution"] != "enabled":
+            if state["execution"] == "stopping":
+                raise NexusError("代理树仍在停止中", status_code=409)
+            state["execution"] = "enabled"
+            self._save(key, state)
+            await self._emit(key)
+        if state["phase"] == "switching" or state["execution"] != "enabled":
+            with self.database.lock, self.database.connection as db:
+                db.execute(
+                    "INSERT INTO agent_tree_mail(machine_id,thread_id,body) VALUES (?,?,?)",
+                    (machine_id, thread_id, json.dumps(body)),
+                )
+            return True
+        return False
+
+    def suppressed(self, machine_id, thread_id):
+        state = self.trees.get(self.key(machine_id, thread_id))
+        return bool(state and state["phase"] == "switching")
+
+    def native_event(self, machine_id, method, params):
+        thread_id = params.get("threadId") or params.get("thread", {}).get("id")
+        key = self.key(machine_id, thread_id)
+        if method == "thread/goal/cleared":
+            self.goal_changed(machine_id, thread_id)
+        if key in self.trees and method in {
+            "turn/completed",
+            "thread/closed",
+            "thread/status/changed",
+        }:
+            self.schedule(key)
+        if method == "turn/started" and not self.suppressed(machine_id, thread_id):
+            self.flush(machine_id, thread_id)
+            state = self.trees.get(key)
+            if (
+                state
+                and key[1] == thread_id
+                and state["execution"] == "enabled"
+                and state.pop("resumeGoal", False)
+            ):
+                self._save(key, state)
+                task = asyncio.create_task(
+                    self.service.rpc(
+                        machine_id,
+                        "thread/goal/set",
+                        {"threadId": thread_id, "status": "active", "origin": "user"},
+                    )
+                )
+                self.service.observer_tasks.add(task)
+                task.add_done_callback(self.service.observer_tasks.discard)
+
+    def connected(self, machine_id):
+        for key, state in self.trees.items():
+            if key[0] != machine_id:
+                continue
+            if state["execution"] == "stopping":
+                task = asyncio.create_task(self.pause(*key))
+                self.service.observer_tasks.add(task)
+                task.add_done_callback(self.service.observer_tasks.discard)
+            else:
+                self.schedule(key)
+
+    def schedule(self, key):
+        state = self.trees[key]
+        ready = state["current"] != state["target"] and (
+            state["phase"] != "draining" or state["handoffComplete"]
+        )
+        if (
+            self.service.closing
+            or (
+                not self.service.demo
+                and self.service.runtime.status.get(key[0], {}).get("status") != "connected"
+            )
+            or key in self.switching
+            or (not ready and state["phase"] != "switching" and not state.get("activeSubagents"))
+        ):
+            return
+        if key not in self.tasks or self.tasks[key].done():
+            self.tasks[key] = asyncio.create_task(self._run(key), name=f"agent-limit-{key[1]}")
+
+    async def _run(self, key):
+        try:
+            while not self.service.closing:
+                state = self.trees.get(key)
+                if not state:
+                    return
+                async with self.service.turn_locks[key]:
+                    threads = await self.loaded_tree(key)
+                    await self._activity(key, threads)
+                    pending = state["current"] != state["target"] or state["phase"] == "switching"
+                    ready = state["phase"] != "draining" or state["handoffComplete"]
+                    if pending and ready and self._idle(threads):
+                        await self._switch(key, threads)
+                        return
+                    if (not pending or not ready) and not state.get("activeSubagents"):
+                        return
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.exception("Could not switch agent tree %s/%s", *key)
+            if key in self.trees:
+                self.trees[key]["error"] = str(error)
+                self._save(key, self.trees[key])
+                await self._emit(key)
+
+    async def _wait_unloaded(self, key, ids):
+        while True:
+            loaded = await self._loaded_ids(key[0])
+            if not set(loaded).intersection(ids):
+                return
+            await asyncio.sleep(0.1)
+
+    async def _activity(self, key, threads):
+        state = self.trees[key]
+        count = sum(
+            tid != key[1] and thread.get("status", {}).get("type") == "active"
+            for tid, thread in threads.items()
+        )
+        if state.get("activeSubagents", 0) != count:
+            state["activeSubagents"] = count
+            self._save(key, state)
+            await self._emit(key)
+
+    async def _switch(self, key, threads):
+        self.switching.add(key)
+        try:
+            await self._replace_runtime(key, threads)
+        finally:
+            self.switching.discard(key)
+
+    async def _replace_runtime(self, key, threads):
+        state = self.trees[key]
+        settings = deepcopy(
+            self.service.sessions.thread_settings.get(key) or state.get("settings", {})
+        )
+        state["settings"] = settings
+        state.update(phase="switching", error=None)
+        self._save(key, state)
+        await self._emit(key)
+        if not self.service.demo and key[1] in threads:
+            await self._hold_goal(key, state)
+        fresh = self.service.sessions.fresh_threads.get(key)
+        empty = fresh is not None and not fresh["turns"]
+        if not self.service.demo:
+            if (
+                key in self.service.sessions.fresh_threads
+                and not self.service.sessions.fresh_threads[key]["turns"]
+            ):
+                await self._inject(key)
+            children = set(threads) - {key[1]}
+            for child in children:
+                await self.service.rpc(
+                    key[0], "thread/resume", {"threadId": child, "excludeTurns": True}
+                )
+                await self.service.rpc(key[0], "thread/unsubscribe", {"threadId": child})
+            await self._wait_unloaded(key, children)
+            if key[1] in threads:
+                await self.service.rpc(key[0], "thread/unsubscribe", {"threadId": key[1]})
+                await self._wait_unloaded(key, {key[1]})
+        config = {**state["config"], LIMIT_KEY: state["target"], V2_LIMIT_KEY: state["target"] + 1}
+        await self.service.rpc(
+            key[0], "thread/resume", {"threadId": key[1], "excludeTurns": True, "config": config}
+        )
+        if not self.service.demo and await self._approve_hooks(key, config):
+            await self.service.rpc(key[0], "thread/unsubscribe", {"threadId": key[1]})
+            await self._wait_unloaded(key, {key[1]})
+            await self.service.rpc(
+                key[0],
+                "thread/resume",
+                {"threadId": key[1], "excludeTurns": True, "config": config},
+            )
+        restored = {
+            name: settings[name]
+            for name in ("model", "serviceTier", "approvalPolicy", "collaborationMode", "summary")
+            if name in settings
+        }
+        if "reasoningEffort" in settings:
+            restored["effort"] = settings["reasoningEffort"]
+        if "sandbox" in settings:
+            restored["sandboxPolicy"] = settings["sandbox"]
+        if restored:
+            await self.service.rpc(
+                key[0], "thread/settings/update", {"threadId": key[1], **restored}
+            )
+        state.update(
+            current=state["target"],
+            override=state["targetOverride"],
+            phase="normal",
+            handoffComplete=False,
+            config=config,
+        )
+        self._save(key, state)
+        if empty:
+            self.service.sessions.fresh_threads[key] = {
+                **deepcopy(self.service.sessions.thread_details[key]),
+                "turns": [],
+            }
+        await self._emit(key)
+        await self._release_goal(key, state)
+        if state["execution"] == "enabled":
+            self.flush(*key)
+
+    async def _hold_goal(self, key, state):
+        goal = (await self.service.read_goal(*key)).get("goal")
+        if goal and goal["status"] == "active":
+            state["switchGoal"] = True
+            self._save(key, state)
+            await self.service.rpc(
+                key[0],
+                "thread/goal/set",
+                {"threadId": key[1], "status": "paused", "origin": "automatic"},
+            )
+
+    async def _release_goal(self, key, state):
+        if state.pop("switchGoal", False):
+            if state["execution"] == "enabled":
+                await self.service.rpc(
+                    key[0],
+                    "thread/goal/set",
+                    {"threadId": key[1], "status": "active", "origin": "automatic"},
+                )
+            else:
+                state["resumeGoal"] = True
+            self._save(key, state)
+
+    def goal_changed(self, machine_id, thread_id):
+        key = self.key(machine_id, thread_id)
+        if key[1] == thread_id and (state := self.trees.get(key)):
+            state.pop("switchGoal", None)
+            state.pop("resumeGoal", None)
+            self._save(key, state)
+
+    def flush(self, machine_id, thread_id):
+        key = (machine_id, thread_id)
+        if key not in self.flushing and self.key(*key) in self.trees:
+            self.flushing.add(key)
+            task = asyncio.create_task(self._flush(key))
+            self.service.observer_tasks.add(task)
+            task.add_done_callback(self.service.observer_tasks.discard)
+
+    async def _flush(self, key):
+        try:
+            while True:
+                state = self.trees.get(self.key(*key))
+                if not state or state["execution"] != "enabled" or state["phase"] == "switching":
+                    return
+                with self.database.lock:
+                    row = self.database.connection.execute(
+                        "SELECT * FROM agent_tree_mail WHERE machine_id=? AND thread_id=? ORDER BY id LIMIT 1",
+                        key,
+                    ).fetchone()
+                if not row:
+                    return
+                await self.service.send_message(*key, json.loads(row["body"]))
+                with self.database.lock, self.database.connection as db:
+                    db.execute("DELETE FROM agent_tree_mail WHERE id=?", (row["id"],))
+        except Exception:
+            logger.exception("Could not deliver queued agent messages to %s/%s", *key)
+        finally:
+            self.flushing.discard(key)
+
+    def forget(self, machine_id, thread_id):
+        key = (machine_id, thread_id)
+        task = self.tasks.pop(key, None)
+        if task:
+            task.cancel()
+        with self.database.lock, self.database.connection as db:
+            db.execute("DELETE FROM agent_trees WHERE machine_id=? AND thread_id=?", key)
+            db.execute("DELETE FROM agent_tree_mail WHERE machine_id=? AND thread_id=?", key)
+        self.trees.pop(key, None)
+        self.parents = {
+            child: root
+            for child, root in self.parents.items()
+            if child != key and (child[0], root) != key
+        }
+
+    async def close(self):
+        for task in self.tasks.values():
+            task.cancel()
+        await asyncio.gather(*self.tasks.values(), return_exceptions=True)

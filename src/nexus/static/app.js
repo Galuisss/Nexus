@@ -1,28 +1,29 @@
-import { t, locale, setLanguage } from './i18n.js?v=158';
-import { api, query, threadPath, openEvents } from './api.js?v=158';
-import { icon, hydrateIcons } from './icons.js?v=158';
-import * as view from './views.js?v=158';
-import { ConversationRenderer } from './conversation.js?v=158';
-import { ConversationController } from './conversation-controller.js?v=158';
-import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=158';
-import * as composer from './composer.js?v=158';
-import { GoalPanel } from './goals.js?v=158';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=158';
-import { featuresPanel, bindFeatures, toolCompactControl } from './features.js?v=158';
-import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js?v=158';
-import { FileBrowser } from './file-browser.js?v=158';
-import { setupFileDownloads } from './files.js?v=158';
-import { TerminalBrowser } from './terminals.js?v=158';
-import { GroupChat } from './groups.js?v=158';
-import * as throughput from './throughput.js?v=158';
-import { RightPanel, setupPaneResizing } from './layout.js?v=158';
-import { setupMachineFilter } from './machine-filter.js?v=158';
-import { SidePanel } from './side.js?v=158';
-import { DeveloperPanel } from './developer.js?v=158';
-import { ContextPanel } from './context.js?v=158';
-import { AccountLimits } from './accounts.js?v=158';
-import { setupTextContextMenu, showContextMenu, copyText } from './context-menu.js?v=158';
-import './tooltip.js?v=158';
+import { activityLabel as describeActivity, conversationFeedback, errorText, errorDetail, setFeedback } from './feedback.js?v=169';
+import { t, locale, setLanguage } from './i18n.js?v=169';
+import { api, query, threadPath, openEvents } from './api.js?v=169';
+import { icon, hydrateIcons } from './icons.js?v=169';
+import * as view from './views.js?v=169';
+import { ConversationRenderer } from './conversation.js?v=169';
+import { ConversationController } from './conversation-controller.js?v=169';
+import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=169';
+import * as composer from './composer.js?v=169';
+import { GoalPanel } from './goals.js?v=169';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=169';
+import { featuresPanel, bindFeatures, toolCompactControl } from './features.js?v=169';
+import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js?v=169';
+import { FileBrowser } from './file-browser.js?v=169';
+import { setupFileDownloads } from './files.js?v=169';
+import { TerminalBrowser } from './terminals.js?v=169';
+import { GroupChat } from './groups.js?v=169';
+import * as throughput from './throughput.js?v=169';
+import { RightPanel, setupPaneResizing } from './layout.js?v=169';
+import { setupMachineFilter } from './machine-filter.js?v=169';
+import { SidePanel } from './side.js?v=169';
+import { DeveloperPanel } from './developer.js?v=169';
+import { ContextPanel } from './context.js?v=169';
+import { AccountLimits } from './accounts.js?v=169';
+import { setupTextContextMenu, showContextMenu, copyText } from './context-menu.js?v=169';
+import './tooltip.js?v=169';
 
 const $ = id => document.getElementById(id);
 const state = {
@@ -52,7 +53,7 @@ const listedThread = thread => thread.threadSource !== 'nexus-side' && !thread.s
 const currentProject = () => view.projectFromFilter(state.filter);
 const listProject = () => state.search.trim() && state.searchMode === 'id' ? null : currentProject();
 const asThread = thread => ({ ...thread, machineId: thread.machineId || state.selected?.machineId, machineName: thread.machineName || machine(thread.machineId || state.selected?.machineId)?.name });
-const run = fn => (...args) => Promise.resolve(fn(...args)).catch(error => toast(error.message, true));
+const run = fn => (...args) => Promise.resolve(fn(...args)).catch(error => toast(error, true));
 setupFileDownloads(toast);
 let listRefreshTimer;
 let searchTimer;
@@ -67,7 +68,7 @@ const conversation = new ConversationController({
       const parentId = result.thread.sideConversation.parentThreadId;
       selectThread(machineId, parentId).then(() => {
         if (selectedKey() === `${machineId}/${parentId}`) return sidePanel.select(threadId);
-      }).catch(error => showThreadError(error.message));
+      }).catch(error => showThreadError(error));
       return;
     }
     applySessionState(result);
@@ -80,7 +81,7 @@ const conversation = new ConversationController({
     renderList();
     if (initial && state.tasksOpen) refreshTasks().catch(() => {});
   },
-  onError: error => showThreadError(error.message),
+  onError: error => showThreadError(error),
 });
 const actions = new ConversationActions({
   conversation, state, input: $('message-input'), transcript: $('conversation'),
@@ -102,7 +103,7 @@ const sidePanel = new SidePanel({
   rightPanel,
   onViewChange: syncViewedThreads,
   toast, models: () => state.currentModels, threads: () => state.threads,
-  connection: id => !state.online ? t("服务重连中") : machine(id)?.status === 'reconnecting' ? t("机器重连中") : '',
+  connection: id => ({ online: state.online, machine: machine(id) }),
   openThread: selectThread,
   openImage: src => openModal({ title: t("图片"), body: `<img class="image-preview" src="${view.h(src)}" alt="${t("用户图片")}" data-i18n-alt="用户图片">`, footer: false }),
   refreshRequests, openModal, closeModal,
@@ -256,7 +257,7 @@ window.addEventListener('nexus:languagechange', () => {
     $('test-notification').textContent = $('test-notification').disabled ? notificationMessages().pending : t('测试通知');
     const install = $('modal-body').querySelector('[data-install-app]');
     install.lastChild.textContent = installLabel();
-    refreshNotificationSettings().catch(error => toast(error.message, true));
+    refreshNotificationSettings().catch(error => toast(error, true));
   }
 });
 try { state.collapsedMachines = new Set(JSON.parse(localStorage.getItem('nexus-collapsed-machines') || '[]')); } catch { /* Use expanded machines. */ }
@@ -274,7 +275,8 @@ function raiseToasts() {
 function toast(message, error = false, action = null) {
   const node = document.createElement('div');
   node.className = `toast ${error ? 'error' : ''}`;
-  node.innerHTML = `${icon(error ? 'circle-alert' : 'check')}<span>${view.h(message)}</span>`;
+  node.innerHTML = `${icon(error ? 'circle-alert' : 'check')}<span></span>`;
+  setFeedback(node.querySelector('span'), message);
   const region = $('toast-region');
   const dismiss = () => {
     node.remove();
@@ -284,7 +286,7 @@ function toast(message, error = false, action = null) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'toast-action';
-    button.textContent = action.label;
+    setFeedback(button, action.label);
     button.addEventListener('click', run(async () => {
       button.disabled = true;
       try { await action.onClick(); dismiss(); }
@@ -299,7 +301,8 @@ function toast(message, error = false, action = null) {
 
 function showThreadError(message = '') {
   $('thread-error').hidden = !message;
-  $('thread-error').innerHTML = message ? `${icon('circle-alert')}<span>${view.h(message)}</span>` : '';
+  if (!$('thread-error').firstChild) $('thread-error').innerHTML = `${icon('circle-alert')}<span></span>`;
+  setFeedback($('thread-error').querySelector('span'), message);
 }
 
 function hideNavigation() {
@@ -413,15 +416,18 @@ function renderList() {
     scroller.innerHTML = pending && !threads.length ? `<div class="list-placeholder">${state.list.syncing ? t("正在同步搜索索引…") : t("正在读取会话…")}</div>` : view.groupedSessionList(groups, state.selected, state.requests, more, state.list.loadingMore);
   }
   scroller.scrollTop = scrollTop;
-  $('list-errors').innerHTML = state.errors.filter(error => !error.machineId || (project ? error.machineId === project.machineId : machineFilter.includes(error.machineId))).map(error => `<div class="list-error">${error.machineId ? `${view.h(machine(error.machineId)?.name || error.machineId)} · ` : ''}${view.h(error.message)}</div>`).join('');
+  $('list-errors').innerHTML = state.errors.filter(error => !error.machineId || (project ? error.machineId === project.machineId : machineFilter.includes(error.machineId))).map(error => `<div class="list-error">${error.machineId ? `${view.h(machine(error.machineId)?.name || error.machineId)} · ` : ''}${view.h(errorText(error.detail || error))}</div>`).join('');
   renderNavigation();
 }
 
 function refreshComposer() {
-  const running = view.isRunning(state.detail) || conversation.turns.some(turn => ['inProgress', 'active'].includes(turn.status));
-  goalPanel.render({ running, disabled: conversation.loading || state.sending || Boolean(state.editing?.saving) });
+  const control = state.settings.agentControl;
+  const paused = control?.execution === 'paused';
+  const stopping = control?.execution === 'stopping';
+  const running = !paused && (stopping || state.settings.activeSubagents > 0 || view.isRunning(state.detail) || conversation.turns.some(turn => ['inProgress', 'active'].includes(turn.status)));
+  goalPanel.render({ running, disabled: conversation.loading || state.sending || Boolean(state.editing?.saving) || stopping || control?.phase === 'switching' });
   const goalControls = conversation.goal && conversation.goal.status !== 'complete';
-  const resumable = !goalControls && !running && conversation.turns.at(-1)?.status === 'interrupted';
+  const resumable = paused || (!goalControls && !running && conversation.turns.at(-1)?.status === 'interrupted');
   const attachments = state.attachments.get(selectedKey()) || [];
   const skills = state.skillInputs.get(selectedKey()) || [];
   $('new-thread-action').hidden = conversation.loading || !state.detail?.cwd
@@ -433,14 +439,18 @@ function refreshComposer() {
   }
   $('interrupt-button').hidden = !running;
   $('working-interrupt').hidden = !running;
+  $('interrupt-button').disabled = stopping;
+  $('working-interrupt').disabled = stopping;
   for (const id of ['resume-button', 'working-resume']) {
     $(id).hidden = !resumable;
-    $(id).disabled = state.sending || state.editing?.saving || conversation.loading;
+    $(id).disabled = state.sending || state.editing?.saving || conversation.loading || (paused && control.rootThreadId !== state.selected?.threadId);
   }
   $('working-state').hidden = (!running && !resumable) || conversation.loading;
   $('working-state').classList.toggle('resumable', resumable);
+  $('working-state').classList.toggle('retrying', Boolean(conversation.retrying));
   $('conversation').querySelectorAll('[data-question-item]').forEach(form => setQuestionBusy(form, state.sending || state.editing?.saving));
   $('activity-label').textContent = activityLabel();
+  $('activity-label').title = errorDetail(conversation.retrying);
   refreshTurnTimer();
   $('attachment-chips').hidden = !attachments.length && !skills.length;
   $('attachment-chips').innerHTML = attachments.map((attachment, index) => `<div class="attachment-chip">${attachment.preview ? `<button type="button" class="attachment-preview" data-preview-attachment="${index}" aria-label="${t("预览 {0}", view.h(attachment.name))}"><img src="${view.h(attachment.preview)}" alt="${view.h(attachment.name)}"></button>` : icon('file-code')}<span data-tooltip="${view.h(attachment.name)}">${view.h(view.basename(attachment.name))}</span><button type="button" data-remove-attachment="${index}" aria-label="${t("移除附件")}" data-i18n-aria-label="移除附件">${icon('x')}</button></div>`).join('')
@@ -449,21 +459,12 @@ function refreshComposer() {
 }
 
 function activityLabel() {
-  if (conversation.retryingTurnId) return t("重连中");
-  if (state.detail?.status?.activeFlags?.includes('waitingOnApproval')) return t("等待审批");
-  if (state.detail?.status?.activeFlags?.includes('waitingOnUserInput')) return t("等待回答");
-  const turn = [...conversation.turns].reverse().find(turn => ['inProgress', 'active'].includes(turn.status));
-  const item = [...(turn?.items || [])].reverse().find(item => item._active ?? (item.status === 'inProgress' || view.isCompactionRunning(item, true)));
-  if (!item) return t("思考中");
-  if (item.type === 'reasoning') return t("思考中");
-  if (item.type === 'agentMessage') return t("正在回复");
-  if (item.type === 'contextCompaction') return t("正在压缩");
-  if (item.type === 'toolCallCompaction') return t("正在压缩 Tool call");
-  if (item.type === 'commandExecution') return item.command ? t("执行 {0}", item.command) : t("执行命令");
-  if (item.type === 'fileChange') return t("修改文件");
-  if (item.type === 'webSearch') return item.query ? t("搜索 {0}", item.query) : t("搜索网页");
-  if (item.type === 'collabAgentToolCall') return ({ wait: t('正在等待子代理'), spawnAgent: t('正在启动子代理'), resumeAgent: t('正在恢复子代理'), sendInput: t('正在向子代理发送输入'), closeAgent: t('正在关闭子代理') }[item.tool] || t('正在与子代理协作'));
-  return item.progressMessage || `${item.server ? `${item.server} · ` : ''}${item.tool || item.name || t("执行工具")}`;
+  return describeActivity(conversationContext());
+}
+
+function conversationContext() {
+  return { thread: state.detail, turns: conversation.turns, retrying: conversation.retrying,
+    settings: state.settings, online: state.online, machine: machine(state.selected?.machineId) };
 }
 
 function refreshTurnTimer() {
@@ -495,6 +496,10 @@ function renderSessionControls() {
   composer.renderSpeedControl($('composer-fast'), state.currentModels, model, state.settings.serviceTier);
   setSettingsDisabled($('composer-fast'), false, state.settingsSaving);
   toolCompactControl($('composer-tool-compact'), state.settings, conversation.loading || !state.selected, state.settingsSaving);
+  $('composer-agent-limit-value').textContent = composer.agentLimitLabel(state.settings);
+  $('composer-handoff').hidden = state.settings.agentControl?.phase !== 'draining';
+  setSettingsDisabled($('composer-handoff'), Boolean(state.settings.agentControl?.handoffComplete) || Boolean(state.detail?.source?.subAgent), state.settingsSaving);
+  setSettingsDisabled($('composer-agent-limit'), conversation.loading || !state.selected || Boolean(state.detail?.source?.subAgent), state.settingsSaving);
   const permissions = { never: t("直接执行"), 'on-request': t("按需审批"), untrusted: t("不信任") };
   const permissionLabel = permissions[state.settings.approvalPolicy] || t("权限");
   if ($('permission-label').textContent !== permissionLabel) $('permission-label').textContent = permissionLabel;
@@ -549,9 +554,10 @@ function renderHeader() {
   if (state.section === 'sessions') document.title = `${view.titleOf(thread)} · Nexus`;
   $('thread-compactions').hidden = conversation.compactions === null;
   $('thread-compactions').textContent = conversation.compactions === null ? '' : t("已压缩 {0} 次", conversation.compactions.size);
-  const connection = machine(state.selected.machineId)?.status;
-  $('thread-status').textContent = !state.online ? t("服务重连中") : connection === 'reconnecting' ? t("机器重连中") : state.selected.archived ? t("已归档") : view.statusLabel(thread);
-  $('thread-status').className = `status-label ${view.isWaiting(thread) ? 'waiting' : view.isRunning(thread) ? 'running' : ''}`;
+  const feedback = conversationFeedback(conversationContext());
+  $('thread-status').textContent = feedback.label;
+  $('thread-status').title = errorDetail(conversation.retrying);
+  $('thread-status').className = `status-label ${feedback.phase}`;
   $('archive-action').innerHTML = `${icon('archive')}<span>${state.selected.archived ? t("取消归档") : t("归档会话")}</span>`;
 }
 
@@ -594,7 +600,8 @@ function renderTasks() {
     button.classList.toggle('active', state.tasksOpen);
     button.setAttribute('aria-expanded', String(state.tasksOpen));
   });
-  $('task-list').innerHTML = state.tasksLoading ? '<div class="task-empty"><span class="spinner"></span></div>' : state.tasksError ? `<div class="task-empty">${view.h(state.tasksError)}</div>` : view.backgroundTasks(state.tasks);
+  $('task-list').setAttribute('aria-busy', String(state.tasksLoading));
+  $('task-list').innerHTML = state.tasksError ? `<div class="task-empty">${view.h(errorText(state.tasksError))}</div>` : state.tasksLoading && !state.tasks.length ? '<div class="task-empty"><span class="spinner"></span></div>' : view.backgroundTasks(state.tasks);
   $('clean-tasks').disabled = state.tasksLoading || !state.tasks.length;
   $('toggle-tasks').dataset.tooltip = state.tasks.length ? t("后台任务 · {0}", state.tasks.length) : t("后台任务");
 }
@@ -695,7 +702,7 @@ async function refreshThreads() {
     ];
     await Promise.all(jobs.map(async (job, index) => {
       try { await job; }
-      catch (error) { errors.push({ machineId: sources[index - 1]?.machineId || '', message: error.message }); }
+      catch (error) { errors.push({ machineId: sources[index - 1]?.machineId || '', message: error.message, detail: error }); }
       if (list !== state.list) return;
       state.errors = [...new Map(errors.map(error => [`${error.machineId}:${error.message}`, error])).values()];
       renderList();
@@ -752,14 +759,14 @@ async function refreshRequests() {
 }
 
 async function refreshAll() {
-  await refreshMachines().catch(error => toast(error.message, true));
+  await refreshMachines().catch(error => toast(error, true));
   const results = await Promise.allSettled([refreshThreads(), refreshRequests(), terminalBrowser.refresh()]);
-  results.forEach(result => { if (result.status === 'rejected') toast(result.reason.message, true); });
+  results.forEach(result => { if (result.status === 'rejected') toast(result.reason, true); });
 }
 
 function scheduleListRefresh() {
   clearTimeout(listRefreshTimer);
-  listRefreshTimer = setTimeout(() => refreshThreads().catch(error => toast(error.message, true)), 350);
+  listRefreshTimer = setTimeout(() => refreshThreads().catch(error => toast(error, true)), 350);
 }
 
 async function loadMoreThreads(group = 'recent') {
@@ -777,7 +784,7 @@ async function loadMoreThreads(group = 'recent') {
     const results = await Promise.allSettled(sources.map(source => project ? sourcePage(source, source.cursor, 50) : fillSource(source, list, state.recentLimit + 10)));
     if (list !== state.list) return;
     for (const [index, outcome] of results.entries()) {
-      if (outcome.status === 'rejected') { toast(outcome.reason.message, true); continue; }
+      if (outcome.status === 'rejected') { toast(outcome.reason, true); continue; }
       if (!project) continue;
       const source = sources[index];
       source.data = mergeThreads(source.data, outcome.value.data);
@@ -824,7 +831,7 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   closeSelectMenu();
   const selection = conversation.select({ machineId, threadId });
   state.selected = { machineId, threadId, archived };
-  sidePanel.setParent({ machineId, threadId }).catch(error => sidePanel.error(error.message));
+  sidePanel.setParent({ machineId, threadId }).catch(error => sidePanel.error(error));
   developerPanel.select({ machineId, threadId });
   contextPanel.select({ machineId, threadId });
   state.editing = null;
@@ -852,7 +859,7 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   try {
     await conversation.refresh();
   } catch (error) {
-    if (selection === conversation.selection) showThreadError(error.message);
+    if (selection === conversation.selection) showThreadError(error);
   }
 }
 
@@ -924,17 +931,17 @@ async function sendMessage(event) {
     const [, name, args = ''] = text.match(/^\/([a-z-]+)(?:\s+([\s\S]*))?$/i);
     const command = composer.slashCommands().find(command => command.name === name.toLowerCase());
     if (command) return executeSlash(command.name, args);
-    toast(t("未知命令 /{0}", name), true);
+    toast({ messageTemplate: "未知命令 /{0}", messageValues: [name] }, true);
     return;
   }
   const selection = conversation.selection;
   try { await actions.send(); }
-  catch (error) { if (selection === conversation.selection) showThreadError(error.message); }
+  catch (error) { if (selection === conversation.selection) showThreadError(error); }
 }
 
 async function interruptTurn() {
   await actions.interrupt();
-  toast(t("已请求中断"));
+  toast("已请求中断");
   scheduleListRefresh();
 }
 
@@ -957,7 +964,7 @@ async function forkThread(lastTurnId, lastItemId) {
   const ref = { ...state.selected };
   const body = lastItemId ? { turnId: lastTurnId, lastItemId } : { lastTurnId };
   const result = await api(`${endpoint()}/fork`, { method: 'POST', body, timeout: 60_000 });
-  toast(t("已创建分叉会话"));
+  toast("已创建分叉会话");
   await selectThread(ref.machineId, result.thread.id, { archived: false });
   scheduleListRefresh();
 }
@@ -966,13 +973,12 @@ async function refreshTasks() {
   if (!state.selected) return;
   const key = selectedKey();
   state.tasksLoading = true;
-  state.tasksError = '';
   renderTasks();
   try {
     const result = await api(`${endpoint()}/background-tasks`);
-    if (key === selectedKey()) state.tasks = result.data;
+    if (key === selectedKey()) { state.tasks = result.data; state.tasksError = ''; }
   } catch (error) {
-    state.tasksError = error.message;
+    if (key === selectedKey()) state.tasksError = error;
     throw error;
   } finally { state.tasksLoading = false; renderTasks(); }
 }
@@ -980,13 +986,13 @@ async function refreshTasks() {
 async function stopTask(processId) {
   await api(`${endpoint()}/background-tasks/${encodeURIComponent(processId)}/terminate`, { method: 'POST', body: {} });
   await refreshTasks();
-  toast(t("后台任务已停止"));
+  toast("后台任务已停止");
 }
 
 async function cleanTasks() {
   await api(`${endpoint()}/background-tasks/clean`, { method: 'POST', body: {} });
   await refreshTasks();
-  toast(t("已请求停止全部后台任务"));
+  toast("已请求停止全部后台任务");
 }
 
 function openModal({ title, body, submitLabel = t('保存'), onSubmit, afterRender, footer = true }) {
@@ -1027,9 +1033,9 @@ function machineForm(machineInfo) {
       const result = await api(editing ? `/machines/${encodeURIComponent(info.id)}` : '/machines', { method: editing ? 'PATCH' : 'POST', body });
       closeModal();
       await refreshMachines();
-      toast(editing ? t("机器配置已保存") : t("机器已添加，正在连接"));
+      toast(editing ? "机器配置已保存" : "机器已添加，正在连接");
       try { await api(`/machines/${encodeURIComponent(result.id || result.machine?.id)}/connect`, { method: 'POST', body: {}, timeout: 60_000 }); }
-      catch (error) { toast(error.message, true); }
+      catch (error) { toast(error, true); }
       await refreshAll();
     },
   });
@@ -1102,7 +1108,7 @@ function settingsModal(tab = 'appearance') {
           localStorage.setItem('nexus-terminal-theme', event.target.value);
         };
       }
-      if (tab === 'appearance') refreshNotificationSettings().catch(error => toast(error.message, true));
+      if (tab === 'appearance') refreshNotificationSettings().catch(error => toast(error, true));
       if (tab === 'features') bindFeatures(state.config);
     },
   });
@@ -1126,7 +1132,7 @@ function addProjectModal(machineId) {
     $('modal-submit').textContent = t("创建并加入");
     $('modal-error').classList.add('neutral');
     $('modal-error').setAttribute('role', 'status');
-    $('modal-error').textContent = t("目录不存在，是否创建？");
+    setFeedback($('modal-error'), '目录不存在，是否创建？');
     $('modal-error').hidden = false;
   };
   const browse = async path => {
@@ -1156,7 +1162,7 @@ function addProjectModal(machineId) {
         offerCreation(path);
         return;
       }
-      $('modal-error').textContent = error.message;
+      setFeedback($('modal-error'), error);
       $('modal-error').hidden = false;
     }
   };
@@ -1202,7 +1208,7 @@ async function removeProject(button) {
   try {
     await api(path, { method: 'DELETE', body: { cwd } });
     await refreshMachines();
-    toast(t("已移出追踪：{0}", view.basename(cwd)), false, {
+    toast({ messageTemplate: "已移出追踪：{0}", messageValues: [view.basename(cwd)] }, false, {
       label: t("撤销"),
       onClick: async () => {
         await api(path, { method: 'POST', body: { cwd } });
@@ -1237,7 +1243,7 @@ async function newThreadModal({ machineId, cwd } = {}) {
   const initialCwd = cwd ?? (project?.machineId === initialMachine.id ? project.cwd : initialMachine.projects?.[0] || '');
   openModal({
     title: t("新会话"), submitLabel: t("创建会话"),
-    body: `<label class="field"><span data-i18n="执行机器">${t("执行机器")}</span><select name="machineId" id="new-machine">${state.machines.map(machine => `<option value="${view.h(machine.id)}" ${machine.id === initialMachine.id ? 'selected' : ''}>${view.h(machine.name)}${machine.status === 'connected' ? '' : t(" · 未连接")}</option>`).join('')}</select></label><label class="field"><span data-i18n="工作目录">${t("工作目录")}</span><input name="cwd" id="new-cwd" value="${view.h(initialCwd)}" list="project-paths" placeholder="${t("执行机器上的项目目录")}" data-i18n-placeholder="执行机器上的项目目录"><datalist id="project-paths">${(initialMachine.projects || []).map(path => `<option value="${view.h(path)}">`).join('')}</datalist></label><label class="field"><span data-i18n="模型">${t("模型")}</span><select name="model" id="new-model"><option value="" data-i18n="默认">${t("默认")}</option></select></label><label class="field"><span data-i18n="推理强度">${t("推理强度")}</span><select name="effort" id="new-effort"><option value="" data-i18n="默认">${t("默认")}</option></select></label>${composer.ultraField('new-ultra')}<details class="advanced-fields"><summary data-i18n="权限设置">${t("权限设置")}</summary><label class="field"><span data-i18n="文件访问">${t("文件访问")}</span><select name="sandbox"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="read-only" data-i18n="只读">${t("只读")}</option><option value="workspace-write" data-i18n="工作目录可写">${t("工作目录可写")}</option><option value="danger-full-access" data-i18n="完整访问">${t("完整访问")}</option></select></label><label class="field"><span data-i18n="执行审批">${t("执行审批")}</span><select name="approvalPolicy"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="on-request" data-i18n="按需请求">${t("按需请求")}</option><option value="never" data-i18n="直接执行">${t("直接执行")}</option></select></label></details>`,
+    body: `<label class="field"><span data-i18n="执行机器">${t("执行机器")}</span><select name="machineId" id="new-machine">${state.machines.map(machine => `<option value="${view.h(machine.id)}" ${machine.id === initialMachine.id ? 'selected' : ''}>${view.h(machine.name)}${machine.status === 'connected' ? '' : t(" · 未连接")}</option>`).join('')}</select></label><label class="field"><span data-i18n="工作目录">${t("工作目录")}</span><input name="cwd" id="new-cwd" value="${view.h(initialCwd)}" list="project-paths" placeholder="${t("执行机器上的项目目录")}" data-i18n-placeholder="执行机器上的项目目录"><datalist id="project-paths">${(initialMachine.projects || []).map(path => `<option value="${view.h(path)}">`).join('')}</datalist></label><label class="field"><span data-i18n="模型">${t("模型")}</span><select name="model" id="new-model"><option value="" data-i18n="默认">${t("默认")}</option></select></label><label class="field"><span data-i18n="推理强度">${t("推理强度")}</span><select name="effort" id="new-effort"><option value="" data-i18n="默认">${t("默认")}</option></select></label>${composer.ultraField('new-ultra')}${composer.agentLimitField(null, 'new-max-subagents')}<details class="advanced-fields"><summary data-i18n="权限设置">${t("权限设置")}</summary><label class="field"><span data-i18n="文件访问">${t("文件访问")}</span><select name="sandbox"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="read-only" data-i18n="只读">${t("只读")}</option><option value="workspace-write" data-i18n="工作目录可写">${t("工作目录可写")}</option><option value="danger-full-access" data-i18n="完整访问">${t("完整访问")}</option></select></label><label class="field"><span data-i18n="执行审批">${t("执行审批")}</span><select name="approvalPolicy"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="on-request" data-i18n="按需请求">${t("按需请求")}</option><option value="never" data-i18n="直接执行">${t("直接执行")}</option></select></label></details>`,
     afterRender: () => {
       const machineSelect = $('new-machine');
       const defaultsRequest = api('/session-defaults');
@@ -1268,7 +1274,7 @@ async function newThreadModal({ machineId, cwd } = {}) {
           fillEfforts();
         } catch (error) {
           if (!machineSelect.isConnected || !$('modal').open || machineSelect.value !== id) return;
-          $('modal-error').textContent = error.message;
+          setFeedback($('modal-error'), error);
           $('modal-error').hidden = false;
         }
       };
@@ -1289,6 +1295,7 @@ async function newThreadModal({ machineId, cwd } = {}) {
       delete values.machineId;
       delete values.ultra;
       Object.keys(values).forEach(key => { if (!values[key]) delete values[key]; });
+      if (values.maxSubagents) values.maxSubagents = Number(values.maxSubagents);
       values.saveDefaults = Object.keys(values).filter(key => ['model', 'effort'].includes(key));
       const result = await api(`/machines/${encodeURIComponent(id)}/threads`, { method: 'POST', body: values });
       closeModal();
@@ -1355,7 +1362,21 @@ async function modelModal(effortOnly = false) {
   });
 }
 
+function agentLimitModal() {
+  $('composer-options-menu').hidePopover();
+  openModal({
+    title: t("最大子代理数"),
+    body: composer.agentLimitField(state.settings.maxSubagents),
+    onSubmit: async form => {
+      const value = form.get('maxSubagents');
+      await patchSettings({ maxSubagents: value ? Number(value) : null });
+      closeModal();
+    },
+  });
+}
+
 function permissionsModal() {
+  $('composer-options-menu').hidePopover();
   const policy = state.settings.approvalPolicy;
   const sandbox = state.settings.sandbox;
   const sandboxMode = typeof sandbox === 'string' ? sandbox : ({ readOnly: 'read-only', workspaceWrite: 'workspace-write', dangerFullAccess: 'danger-full-access' }[sandbox?.type]);
@@ -1562,7 +1583,7 @@ function handleEvent(event) {
   const restarted = state.eventEpoch && event.epoch !== state.eventEpoch;
   state.eventEpoch = event.epoch;
   if (method === 'nexus/resync' || restarted) {
-    if (groupChat.visible) groupChat.refresh().catch(error => groupChat.listError(error.message));
+    if (groupChat.visible) groupChat.refresh().catch(error => groupChat.listError(error));
     refreshAll();
     return;
   }
@@ -1578,7 +1599,7 @@ function handleEvent(event) {
     refreshMachines().then(() => {
       if (p.machine?.id === state.selected?.machineId) {
         renderHeader();
-        if (p.machine.status === 'connected' && previousStatus !== 'connected') conversation.refresh({ reload: true }).catch(error => showThreadError(error.message));
+        if (p.machine.status === 'connected' && previousStatus !== 'connected') conversation.refresh({ reload: true }).catch(error => showThreadError(error));
         if (p.machine.status === 'connected' && previousStatus !== 'connected') sidePanel.run(() => sidePanel.refresh({ reload: true }))();
       }
     }).catch(() => {});
@@ -1614,7 +1635,7 @@ function handleThreadEvent(event, turnChanged) {
   const method = event.method;
   if (method === 'thread/started') {
     applySessionState({ thread: p.thread });
-  } else if (method === 'thread/settings/updated') {
+  } else if (method === 'thread/settings/updated' || method === 'nexus/thread/settings/updated') {
     applySessionState({ settings: p.threadSettings || p.settings || p });
     scheduleConversation();
   } else if (method === 'thread/tokenUsage/updated') {
@@ -1639,9 +1660,10 @@ function handleThreadEvent(event, turnChanged) {
     }
     if (state.tasksOpen && method === 'item/completed' && p.item.type === 'commandExecution') refreshTasks().catch(() => {});
     scheduleConversation();
-  } else if (method === 'error') {
-    if (!p.willRetry) showThreadError(p.error?.message || p.message || t("执行出错"));
+  } else if (method === 'error' || method === 'nexus/upstream/changed') {
+    if (method === 'error' && !p.willRetry) showThreadError(p.error || p);
     refreshComposer();
+    renderHeader();
   }
   else if (method === 'thread/archived' || method === 'thread/unarchived') applyArchived(event.machineId, p.threadId, method === 'thread/archived');
   else if (method === 'thread/name/updated') { state.detail.name = p.threadName || p.name; renderHeader(); }
@@ -1711,7 +1733,7 @@ async function setThreadArchived(machineId, threadId, archived) {
   if (result.deleted) applyDeleted(machineId, threadId);
   else applyArchived(machineId, threadId, archived);
   await refreshThreads();
-  toast(result.deleted ? t("空会话已删除") : archived ? t("会话已归档") : t("已取消归档"));
+  toast(result.deleted ? "空会话已删除" : archived ? "会话已归档" : "已取消归档");
 }
 
 async function threadAction(action, button) {
@@ -1735,7 +1757,7 @@ async function threadAction(action, button) {
   if (action === 'copy-id' || action === 'copy-short-id') {
     const id = state.selected.threadId;
     await copyText(action === 'copy-short-id' ? id.slice(-6).toLowerCase() : id);
-    toast(t("会话 ID 已复制"));
+    toast("会话 ID 已复制");
     return;
   }
   if (action === 'developer-inputs') { developerPanel.show(!developerPanel.opened); return; }
@@ -1756,7 +1778,7 @@ function changeSearch() {
   state.recentLimit = 10;
   renderList();
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => refreshThreads().catch(error => toast(error.message, true)), 250);
+  searchTimer = setTimeout(() => refreshThreads().catch(error => toast(error, true)), 250);
 }
 $('session-search').addEventListener('input', changeSearch);
 $('search-mode').addEventListener('change', changeSearch);
@@ -1775,11 +1797,11 @@ document.querySelector('.sidebar').addEventListener('contextmenu', event => {
     ['terminal', t("打开终端"), run(() => terminalBrowser.create(machineId, cwd))],
     ['copy', t("复制项目名称"), run(async () => {
       await copyText(view.basename(cwd));
-      toast(t("项目名称已复制"));
+      toast("项目名称已复制");
     })],
     ['copy', t("复制项目路径"), run(async () => {
       await copyText(cwd);
-      toast(t("项目路径已复制"));
+      toast("项目路径已复制");
     })],
   ]);
 });
@@ -1866,6 +1888,9 @@ $('composer-effort').addEventListener('change', run(setEffort));
 $('composer-ultra').addEventListener('click', run(toggleUltra));
 $('composer-fast').addEventListener('click', run(toggleFast));
 $('composer-tool-compact').addEventListener('click', run(() => patchSettings({ toolCallCompact: !state.settings.toolCallCompact })));
+$('composer-agent-limit').addEventListener('click', agentLimitModal);
+$('composer-handoff').addEventListener('click', run(() => patchSettings({ completeHandoff: true })));
+composer.bindOptions($('composer-options-menu'), $('composer-options'));
 for (const id of ['interrupt-button', 'working-interrupt']) $(id).addEventListener('click', run(interruptTurn));
 for (const id of ['resume-button', 'working-resume']) $(id).addEventListener('click', run(resumeTurn));
 $('close-tasks').addEventListener('click', () => { state.tasksOpen = false; renderTasks(); });
@@ -1895,13 +1920,13 @@ $('conversation').addEventListener('click', run(async event => {
     const turn = conversation.visibleTurns.find(turn => turn.id === copyMessage.closest('[data-turn-id]').dataset.turnId);
     const item = turn.items.find(item => item.id === copyMessage.dataset.copyMessage);
     await navigator.clipboard.writeText(view.itemText(item));
-    return toast(t("消息已复制"));
+    return toast("消息已复制");
   }
   const copy = event.target.closest('[data-copy-turn]');
   if (copy) {
     const turn = conversation.turns.find(turn => turn.id === copy.dataset.copyTurn);
     await navigator.clipboard.writeText(turn.items.filter(item => item.type === 'agentMessage').map(view.itemText).join('\n\n'));
-    toast(t("本轮回复已复制"));
+    toast("本轮回复已复制");
   }
 }));
 $('conversation').addEventListener('submit', run(event => event.target.matches('[data-question-form]') ? answerQuestions(event) : saveEditedMessage(event)));
@@ -1984,14 +2009,14 @@ $('modal-form').addEventListener('submit', async event => {
     const complete = await state.modalHandler(new FormData(event.target));
     if (complete !== false) $('modal-error').hidden = true;
   }
-  catch (error) { $('modal-error').textContent = error.message; $('modal-error').hidden = false; }
+  catch (error) { setFeedback($('modal-error'), error); $('modal-error').hidden = false; }
   finally { submit.disabled = false; submit.removeAttribute('aria-busy'); }
 });
 $('modal-body').addEventListener('click', run(async event => {
   if (event.target.closest('#toggle-notifications')) {
     const button = $('toggle-notifications');
     button.disabled = true;
-    try { toast(await toggleNotifications() ? t("完成通知已开启") : t("完成通知已关闭")); }
+    try { toast(await toggleNotifications() ? "完成通知已开启" : "完成通知已关闭"); }
     finally { await refreshNotificationSettings(); }
     return;
   }
@@ -2035,13 +2060,13 @@ $('modal-body').addEventListener('click', run(async event => {
     await api(`/machines/${encodeURIComponent(remove.dataset.machineDelete)}`, { method: 'DELETE' });
     if (state.selected?.machineId === remove.dataset.machineDelete) clearSelection();
     await refreshAll();
-    toast(t("机器配置已移除"));
+    toast("机器配置已移除");
   }
 }));
 $('theme-toggle').addEventListener('click', () => {
   const theme = document.documentElement.dataset.theme;
   setTheme(theme === 'dark' ? 'light' : theme === 'light' ? 'system' : 'dark');
-  toast({ light: t("浅色外观"), dark: t("深色外观"), system: t("跟随系统外观") }[document.documentElement.dataset.theme]);
+  toast({ light: "浅色外观", dark: "深色外观", system: "跟随系统外观" }[document.documentElement.dataset.theme]);
 });
 $('open-nav').addEventListener('click', showNavigation);
 $('close-nav').addEventListener('click', hideNavigation);
@@ -2079,7 +2104,7 @@ window.addEventListener('online', reconnectClient);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && events) {
     if (!state.online) reconnectClient();
-    else syncClient().catch(error => showThreadError(error.message));
+    else syncClient().catch(error => showThreadError(error));
   }
 });
 window.addEventListener('beforeunload', () => { sidePanel.saveDraft(); events?.close(); clearInterval(turnTimer); });
@@ -2121,7 +2146,7 @@ function connectEvents() {
   events = openEvents(handleEvent, online => {
     const reconnecting = !state.online;
     setConnection(online);
-    if (online && reconnecting) syncClient().catch(error => showThreadError(error.message));
+    if (online && reconnecting) syncClient().catch(error => showThreadError(error));
   });
   syncViewedThreads();
 }
@@ -2186,5 +2211,5 @@ boot().then(() => {
 }).catch(error => {
   if (!state.config.app) setConnection(false);
   $('session-loading').hidden = true;
-  $('session-list').innerHTML = `<div class="list-empty">${icon('circle-alert')}<div>${view.h(error.message)}</div><button class="button subtle" onclick="location.reload()" data-i18n="重新连接">${t("重新连接")}</button></div>`;
+  $('session-list').innerHTML = `<div class="list-empty">${icon('circle-alert')}<div>${view.h(errorText(error.detail || error))}</div><button class="button subtle" onclick="location.reload()" data-i18n="重新连接">${t("重新连接")}</button></div>`;
 });

@@ -1,5 +1,7 @@
-import { t } from './i18n.js?v=158';
-import { fileUrl, filePreviewUrl } from './files.js?v=158';
+import { errorText } from './feedback.js?v=169';
+import { t } from './i18n.js?v=169';
+import { responseError } from './api.js?v=169';
+import { fileUrl, filePreviewUrl } from './files.js?v=169';
 
 const frames = new WeakMap();
 const theme = () => getComputedStyle(document.documentElement).colorScheme === 'dark' ? 'dark' : 'light';
@@ -9,18 +11,15 @@ let runtime;
 
 async function readText(url) {
   const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  if (!response.ok) {
-    const detail = response.headers.get('Content-Type')?.includes('application/json') ? await response.json() : null;
-    throw new Error(detail?.error?.message || t("加载失败（HTTP {0}）", response.status));
-  }
+  if (!response.ok) throw await responseError(response);
   return response.text();
 }
 
 function loadRuntime() {
   return runtime ||= Promise.all([
-    readText('/static/vendor/visualize-template.html?v=158'),
-    readText('/static/vendor/visualize-calendar.js?v=158'),
-    readText('/static/vendor/lucide.js?v=158'),
+    readText('/static/vendor/visualize-template.html?v=169'),
+    readText('/static/vendor/visualize-calendar.js?v=169'),
+    readText('/static/vendor/lucide.js?v=169'),
   ]).then(([template, calendar, icons]) => [
     template.replace('<!--__NEXUS_VISUALIZATION_ICONS__-->', () => `<script>${icons}</script>`), calendar,
   ]).catch(error => { runtime = null; throw error; });
@@ -128,7 +127,7 @@ export function mountVisualizations(container, { machineId } = {}) {
         const retry = document.createElement('button');
         retry.className = 'button subtle';
         retry.textContent = t("加载失败，重试");
-        retry.dataset.tooltip = error.message;
+        retry.dataset.tooltip = errorText(error);
         retry.addEventListener('click', load);
         const file = document.createElement('a');
         file.href = filePreviewUrl(machineId, path);

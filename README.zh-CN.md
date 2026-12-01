@@ -32,7 +32,7 @@
 
 ## 快速开始
 
-控制机需要 Unix 环境（Linux 或 macOS）、Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。Windows 用户请在 WSL 中运行 Nexus。执行机器需要 Codex CLI 0.169.0+ 并配置 OAuth。
+控制机需要 Unix 环境（Linux 或 macOS）、Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。交互终端还需要 Node.js 22+。Windows 用户请在 WSL 中运行 Nexus。执行机器需要 Codex CLI 0.169.0+ 并配置 OAuth。
 
 ```bash
 uv sync

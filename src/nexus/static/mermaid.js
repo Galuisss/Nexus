@@ -5,7 +5,7 @@ const themes = new WeakMap();
 const theme = () => getComputedStyle(document.documentElement).colorScheme === 'dark' ? 'dark' : 'default';
 
 function loadRuntime() {
-  return runtime ||= import('./vendor/mermaid.js?v=158').then(module => module.default).catch(error => {
+  return runtime ||= import('./vendor/mermaid.js?v=169').then(module => module.default).catch(error => {
     runtime = null;
     throw error;
   });

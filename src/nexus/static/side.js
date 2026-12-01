@@ -1,20 +1,21 @@
-import { t, locale } from './i18n.js?v=158';
-import { api, threadPath } from './api.js?v=158';
-import { icon } from './icons.js?v=158';
-import { ConversationRenderer } from './conversation.js?v=158';
-import { ConversationController } from './conversation-controller.js?v=158';
-import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=158';
-import * as view from './views.js?v=158';
-import * as composer from './composer.js?v=158';
-import { GoalPanel } from './goals.js?v=158';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=158';
-import { toolCompactControl } from './features.js?v=158';
+import { conversationFeedback, activityLabel, errorDetail, setFeedback } from './feedback.js?v=169';
+import { t, locale } from './i18n.js?v=169';
+import { api, threadPath, ApiError } from './api.js?v=169';
+import { icon } from './icons.js?v=169';
+import { ConversationRenderer } from './conversation.js?v=169';
+import { ConversationController } from './conversation-controller.js?v=169';
+import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=169';
+import * as view from './views.js?v=169';
+import * as composer from './composer.js?v=169';
+import { GoalPanel } from './goals.js?v=169';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=169';
+import { toolCompactControl } from './features.js?v=169';
 
 const $ = id => document.getElementById(`side-${id}`);
 
 export class SidePanel {
   constructor({ toast, models, threads, connection, openThread, openImage, refreshRequests, rightPanel, openModal, closeModal, onViewChange }) {
-    Object.assign(this, { toast, models, threads, connection, openThread, openImage, refreshRequests, rightPanel, onViewChange });
+    Object.assign(this, { toast, models, threads, connection, openThread, openImage, refreshRequests, rightPanel, openModal, closeModal, onViewChange });
     rightPanel.register('side', $('pane'), () => this.show(false));
     this.renderer = new ConversationRenderer($('conversation'));
     this.contextRenderer = new ConversationRenderer($('context'));
@@ -29,7 +30,7 @@ export class SidePanel {
       },
       onEvent: (event, turnChanged) => this.applyEvent(event, turnChanged),
       onChange: ({ initial }) => this.render(initial),
-      onError: error => this.error(error.message),
+      onError: error => this.error(error),
     });
     this.sharedContext = [];
     this.goalPanel = new GoalPanel({
@@ -52,11 +53,11 @@ export class SidePanel {
 
   get path() { return threadPath(this.parent.machineId, this.id); }
   get key() { return this.parent && `${this.parent.machineId}/${this.parent.threadId}`; }
-  get running() { return view.isRunning(this.thread) || this.conversation.turns.some(view.isTurnRunning); }
+  get running() { return this.settings?.agentControl?.execution !== 'paused' && (this.settings?.agentControl?.execution === 'stopping' || this.settings?.activeSubagents > 0 || view.isRunning(this.thread) || this.conversation.turns.some(view.isTurnRunning)); }
   get storageKey() { return `nexus-side-panel:${this.key}`; }
   draftKey(id = this.id) { return draftStorageKey(`${this.parent.machineId}/${id}`); }
-  error(message = '') { $('error').hidden = !message; $('error').textContent = message; }
-  run(fn) { return (...args) => Promise.resolve(fn(...args)).catch(error => this.error(error.message)); }
+  error(message = '') { $('error').hidden = !message; setFeedback($('error'), message); }
+  run(fn) { return (...args) => Promise.resolve(fn(...args)).catch(error => this.error(error)); }
 
   saveDraft() {
     this.actions.saveDraft();
@@ -130,7 +131,7 @@ export class SidePanel {
       localStorage.removeItem(draftKey);
       this.attachments.delete(attachmentKey);
       if (key === this.key) await this.remove(id);
-      this.toast(t("侧聊已删除"));
+      this.toast("侧聊已删除");
     } finally {
       if (this.deleting === id) this.deleting = null;
       this.render();
@@ -216,7 +217,7 @@ export class SidePanel {
           refresh.then(() => {
             if (submission.selection === this.conversation.selection && this.opened) $('input').focus();
           }).catch(error => {
-            if (submission.selection === this.conversation.selection) this.error(error.message);
+            if (submission.selection === this.conversation.selection) this.error(error);
           });
         }
         try {
@@ -224,7 +225,7 @@ export class SidePanel {
           submission.turnId = result.turnId || result.turn?.id;
           await this.actions.committed(submission, result);
         } catch (error) {
-          submission.item = { ...submission.item, _sendError: error.message };
+          submission.item = { ...submission.item, _sendError: error };
           if (submission.selection === this.conversation.selection) this.render();
           throw error;
         }
@@ -235,7 +236,7 @@ export class SidePanel {
       if (this.opening === opening) $('input').focus();
       return true;
     } catch (error) {
-      if (this.opening === opening) this.error(error.message);
+      if (this.opening === opening) this.error(error);
       throw error;
     } finally { if (this.opening === opening) { this.creating = false; this.render(); } }
   }
@@ -272,7 +273,7 @@ export class SidePanel {
       if (!this.ids.includes(id)) this.ids.push(id);
       this.names.set(id, result.thread.name);
       await this.select(id);
-      this.toast(t("已创建分叉侧聊"));
+      this.toast("已创建分叉侧聊");
     } finally {
       if (key === this.key) { this.creating = false; this.render(); }
     }
@@ -307,7 +308,7 @@ export class SidePanel {
   applyEvent(event, turnChanged) {
     const p = event.params || {};
     const method = event.method;
-    if (method === 'thread/settings/updated') {
+    if (method === 'thread/settings/updated' || method === 'nexus/thread/settings/updated') {
       const settings = { ...p.threadSettings, ...p.settings };
       if ('effort' in settings) settings.reasoningEffort = settings.effort;
       this.settings = { ...this.settings, ...settings };
@@ -317,7 +318,7 @@ export class SidePanel {
     else if (method === 'thread/status/changed' && this.thread) this.thread.status = p.status;
     else if (method === 'thread/name/updated') this.names.set(this.id, p.threadName || p.name);
     else if (method === 'error') {
-      if (!p.willRetry) this.error(p.error?.message || p.message || t("执行出错"));
+      if (!p.willRetry) this.error(p.error || p);
     }
     else if (turnChanged) {
       this.renderer.invalidate(p.turnId || p.turn?.id, p.itemId || p.item?.id);
@@ -362,9 +363,10 @@ export class SidePanel {
     $('loading').hidden = Boolean(turns.length) || (!this.conversation.loading && !this.creating);
     this.goalPanel.render({ running: this.running, disabled: !this.id || this.conversation.loading || this.sending || Boolean(this.deleting) });
     $('older').hidden = !this.conversation.cursor || this.conversation.loading;
-    const connected = this.connection(this.parent?.machineId);
-    $('status').textContent = connected || (this.thread ? view.statusLabel(this.thread) : '');
-    $('status').className = `status-label ${this.running ? 'running' : ''}`;
+    const feedback = conversationFeedback(this.feedbackContext());
+    $('status').textContent = this.thread ? feedback.label : '';
+    $('status').title = errorDetail(this.conversation.retrying);
+    $('status').className = `status-label ${feedback.phase}`;
     $('new').disabled = this.creating || this.sending || Boolean(this.deleting);
     $('delete').disabled = !this.id || this.conversation.loading || this.creating || this.sending || this.uploadingFiles || Boolean(this.deleting) || this.editing?.saving;
     $('input').disabled = !this.id || this.conversation.loading || Boolean(this.deleting);
@@ -374,7 +376,7 @@ export class SidePanel {
     $('interrupt').hidden = !this.running;
     $('interrupt').disabled = Boolean(this.deleting);
     const goalControls = this.conversation.goal && this.conversation.goal.status !== 'complete';
-    const resumable = !goalControls && !this.running && this.conversation.turns.at(-1)?.status === 'interrupted';
+    const resumable = this.settings?.agentControl?.execution === 'paused' || (!goalControls && !this.running && this.conversation.turns.at(-1)?.status === 'interrupted');
     $('working-interrupt').hidden = !this.running;
     $('working-interrupt').disabled = Boolean(this.deleting);
     for (const id of ['resume', 'working-resume']) {
@@ -383,6 +385,7 @@ export class SidePanel {
     }
     $('working').hidden = (!this.running && !resumable) || this.conversation.loading;
     $('working').classList.toggle('resumable', resumable);
+    $('working').classList.toggle('retrying', Boolean(this.conversation.retrying));
     this.tick();
     this.renderControls();
     this.renderRequests();
@@ -397,8 +400,13 @@ export class SidePanel {
     const turn = [...this.conversation.turns].reverse().find(view.isTurnRunning);
     const duration = turn && view.turnDuration(turn);
     $('duration').textContent = duration == null ? '' : view.formatDuration(duration);
-    const item = [...(turn?.items || [])].reverse().find(item => item._active ?? (item.status === 'inProgress' || view.isCompactionRunning(item, true)));
-    $('activity').textContent = this.conversation.retryingTurnId ? t("重连中") : this.thread && view.isWaiting(this.thread) ? view.statusLabel(this.thread) : item?.type === 'contextCompaction' ? t("正在压缩") : item?.type === 'toolCallCompaction' ? t("正在压缩 Tool call") : item?.type === 'agentMessage' ? t("正在回复") : item?.type === 'commandExecution' ? t("执行命令") : item?.progressMessage || t("思考中");
+    $('activity').textContent = activityLabel(this.feedbackContext());
+    $('activity').title = errorDetail(this.conversation.retrying);
+  }
+
+  feedbackContext() {
+    return { thread: this.thread, turns: this.conversation.turns, retrying: this.conversation.retrying,
+      settings: this.settings, ...this.connection(this.parent?.machineId) };
   }
 
   renderControls() {
@@ -415,6 +423,10 @@ export class SidePanel {
     composer.renderSpeedControl($('fast'), models, settings.model, settings.serviceTier);
     setSettingsDisabled($('fast'), !this.id || Boolean(this.deleting), this.settingsSaving);
     toolCompactControl($('tool-compact'), settings, !this.id || Boolean(this.deleting), this.settingsSaving);
+    $('agent-limit-value').textContent = composer.agentLimitLabel(settings);
+    $('handoff').hidden = settings.agentControl?.phase !== 'draining';
+    setSettingsDisabled($('handoff'), Boolean(settings.agentControl?.handoffComplete), this.settingsSaving);
+    setSettingsDisabled($('agent-limit'), !this.id || Boolean(this.deleting), this.settingsSaving);
     const contextSignature = JSON.stringify([locale(), this.tokenUsage]);
     if (contextSignature !== this.contextSignature) {
       this.contextSignature = contextSignature;
@@ -430,7 +442,7 @@ export class SidePanel {
 
   async send(options) {
     if (this.creating || this.deleting) return;
-    if (/^\/(?:side|btw)(?:\s|$)/i.test($('input').value.trim())) throw new Error(t("请从主会话创建侧聊"));
+    if (/^\/(?:side|btw)(?:\s|$)/i.test($('input').value.trim())) throw new ApiError("请从主会话创建侧聊", 400);
     return this.actions.send(options);
   }
 
@@ -491,6 +503,19 @@ export class SidePanel {
     $('effort').addEventListener('change', this.run(() => this.patch({ effort: $('effort').value })));
     $('fast').addEventListener('click', this.run(() => this.patch({ serviceTier: composer.nextSpeedTier(this.models(), this.settings.model, this.settings.serviceTier) })));
     $('tool-compact').addEventListener('click', this.run(() => this.patch({ toolCallCompact: !this.settings.toolCallCompact })));
+    $('handoff').addEventListener('click', this.run(() => this.patch({ completeHandoff: true })));
+    composer.bindOptions($('options-menu'), $('options'));
+    $('agent-limit').addEventListener('click', () => {
+      $('options-menu').hidePopover();
+      this.openModal({
+        title: t("最大子代理数"), body: composer.agentLimitField(this.settings.maxSubagents, 'side-max-subagents'),
+        onSubmit: async form => {
+          const value = form.get('maxSubagents');
+          await this.patch({ maxSubagents: value ? Number(value) : null });
+          this.closeModal();
+        },
+      });
+    });
     for (const id of ['interrupt', 'working-interrupt']) $(id).addEventListener('click', this.run(() => this.actions.interrupt()));
     for (const id of ['resume', 'working-resume']) $(id).addEventListener('click', this.run(() => this.resumeTurn()));
     $('conversation').addEventListener('click', this.run(async event => {
@@ -515,13 +540,13 @@ export class SidePanel {
         const turn = this.conversation.visibleTurns.find(turn => turn.id === copyMessage.closest('[data-turn-id]').dataset.turnId);
         const item = turn.items.find(item => item.id === copyMessage.dataset.copyMessage);
         await navigator.clipboard.writeText(view.itemText(item));
-        return this.toast(t("消息已复制"));
+        return this.toast("消息已复制");
       }
       const copy = event.target.closest('[data-copy-turn]');
       if (copy) {
         const turn = this.conversation.turns.find(turn => turn.id === copy.dataset.copyTurn);
         await navigator.clipboard.writeText(turn.items.filter(item => item.type === 'agentMessage').map(view.itemText).join('\n\n'));
-        return this.toast(t("本轮回复已复制"));
+        return this.toast("本轮回复已复制");
       }
       if (event.target.closest('[data-cancel-edit]')) return this.actions.cancelEdit();
       const edit = event.target.closest('[data-edit-message]');

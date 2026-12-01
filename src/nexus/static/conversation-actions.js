@@ -1,7 +1,7 @@
-import { t } from './i18n.js?v=158';
-import { api } from './api.js?v=158';
-import { fileAttachment, uploadFiles } from './files.js?v=158';
-import { isRunning, isTurnRunning, itemText, messageDelivery, messageOrigin, requestCards } from './views.js?v=158';
+import { t } from './i18n.js?v=169';
+import { api } from './api.js?v=169';
+import { fileAttachment, uploadFiles } from './files.js?v=169';
+import { isRunning, isTurnRunning, itemText, messageDelivery, messageOrigin, requestCards } from './views.js?v=169';
 
 export const draftStorageKey = key => `nexus-draft:${key}`;
 
@@ -157,7 +157,7 @@ export class ConversationActions {
         await this.committed(submission, result);
         return result;
       } catch (error) {
-        submission.item = { ...submission.item, _sendError: error.message };
+        submission.item = { ...submission.item, _sendError: error };
         throw error;
       }
     });
@@ -170,9 +170,10 @@ export class ConversationActions {
 
   async resume() {
     const turn = this.conversation.turns.at(-1);
-    if (!this.key || this.state.sending || this.state.editing?.saving || this.conversation.loading || turn?.status !== 'interrupted') return;
+    const paused = this.state.settings?.agentControl?.execution === 'paused';
+    if (!this.key || this.state.sending || this.state.editing?.saving || this.conversation.loading || (!paused && turn?.status !== 'interrupted')) return;
     return this.submitting(async context => {
-      const result = await api(`${context.path}/resume`, { method: 'POST', body: { turnId: turn.id } });
+      const result = await api(`${context.path}${paused ? '/agent-control/resume' : '/resume'}`, { method: 'POST', body: paused ? {} : { turnId: turn.id } });
       await this.committed(context, result);
     });
   }
@@ -219,7 +220,7 @@ export class ConversationActions {
     } catch (error) {
       editing.regenerating = false;
       editing.wholeTurn = false;
-      editing.error = error.message;
+      editing.error = error;
       if (error.detail?.data?.reverted) editing.recovery = error.detail.data;
     } finally {
       editing.saving = false;

@@ -53,14 +53,15 @@ class AccountLimits:
             self.identities[machine_id] = identity
             return identity, None
         except NexusError as error:
-            return self.identities.get(machine_id, {}), str(error)
+            return self.identities.get(machine_id, {}), error.detail()
 
     async def _limits(self, account):
         previous = self.usage.get(account["id"], {})
         account.update(usage=previous.get("usage"), updatedAt=previous.get("updatedAt"))
-        account["error"] = next(
-            (machine["error"] for machine in account["machines"] if machine.get("error")),
-            "机器未连接",
+        failure = next((machine for machine in account["machines"] if machine.get("error")), None)
+        account.update(
+            error=failure["error"] if failure else "机器未连接",
+            errorDetail=failure.get("errorDetail") if failure else None,
         )
         for machine in account["machines"]:
             if machine["status"] != "connected" or machine.get("error"):
@@ -74,7 +75,7 @@ class AccountLimits:
                 ):
                     self.invalidate(machine["id"], identity=True)
                     raise NexusError("账号已切换，请刷新")
-                account.update(usage=result, updatedAt=now(), error=None)
+                account.update(usage=result, updatedAt=now(), error=None, errorDetail=None)
                 self.usage[account["id"]] = {
                     "usage": account["usage"],
                     "updatedAt": account["updatedAt"],
@@ -82,6 +83,7 @@ class AccountLimits:
                 return
             except NexusError as error:
                 account["error"] = str(error)
+                account["errorDetail"] = error.detail()
 
     async def read(self, *, refresh=False):
         async with self.lock:
@@ -93,7 +95,8 @@ class AccountLimits:
             accounts, others = {}, []
             for machine, (identity, error) in zip(machines, identities):
                 member = {key: machine[key] for key in ("id", "name", "status")}
-                member["error"] = error
+                member["error"] = error["message"] if error else machine.get("error")
+                member["errorDetail"] = error or machine.get("errorDetail")
                 if identity.get("authType") != "chatgpt":
                     others.append(
                         {**member, **identity, "authType": identity.get("authType", "unavailable")}

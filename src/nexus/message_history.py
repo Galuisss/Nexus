@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -13,6 +14,19 @@ from pathlib import PurePosixPath
 import zstandard
 
 from .errors import NexusError
+
+logger = logging.getLogger(__name__)
+
+
+def rollout_records(data: bytes) -> list[dict]:
+    """Read surviving records after an interrupted JSONL write."""
+    records = []
+    for number, line in enumerate(data.splitlines(), 1):
+        try:
+            records.append(json.loads(line))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            logger.warning("Skipping invalid rollout record at line %d: %s", number, exc)
+    return records
 
 
 @dataclass
@@ -129,7 +143,7 @@ class MessageHistory:
         path, end, suffix = thread["path"], None, []
         while True:
             path, data = await self.read(machine_id, path, end)
-            records = [json.loads(line) for line in data.splitlines()]
+            records = rollout_records(data)
             records.extend(suffix)
             start = next(
                 (

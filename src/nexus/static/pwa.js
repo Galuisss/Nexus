@@ -1,25 +1,26 @@
-import { t, locale } from './i18n.js?v=158';
-import { api } from './api.js?v=158';
+import { t, locale } from './i18n.js?v=169';
+import { api, ApiError } from './api.js?v=169';
 
 let installPrompt;
 
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
 export const installLabel = () => standalone() ? t("已安装 Nexus") : t("安装 Nexus");
 
-export function notificationMessages() {
-  return standalone() ? {
-    pending: t("等待 Nexus 接收…"),
-    received: t("Nexus 已收到测试推送"),
-    permission: t("请在通知设置中允许 Nexus 发送通知"),
-    timeout: t("推送服务已接收，但 Nexus 尚未确认收到。请检查网络连接后重试"),
-    displayError: t("Nexus 已收到推送，但请求显示通知失败"),
+export function notificationMessages(localized = true) {
+  const messages = standalone() ? {
+    pending: "等待 Nexus 接收…",
+    received: "Nexus 已收到测试推送",
+    permission: "请在通知设置中允许 Nexus 发送通知",
+    timeout: "推送服务已接收，但 Nexus 尚未确认收到。请检查网络连接后重试",
+    displayError: "Nexus 已收到推送，通知显示失败",
   } : {
-    pending: t("等待浏览器接收…"),
-    received: t("浏览器已收到测试推送"),
-    permission: t("请在浏览器设置中允许 Nexus 发送通知"),
-    timeout: t("推送服务已接收，但浏览器尚未确认收到。请检查浏览器与推送服务的网络连接后重试"),
-    displayError: t("浏览器已收到推送，但请求显示通知失败"),
+    pending: "等待浏览器接收…",
+    received: "浏览器已收到测试推送",
+    permission: "请在浏览器设置中允许 Nexus 发送通知",
+    timeout: "推送服务已接收，但浏览器尚未确认收到。请检查浏览器与推送服务的网络连接后重试",
+    displayError: "浏览器已收到推送，通知显示失败",
   };
+  return localized ? Object.fromEntries(Object.entries(messages).map(([key, value]) => [key, t(value)])) : messages;
 }
 
 export function setupPWA() {
@@ -34,7 +35,7 @@ export function setupPWA() {
     });
     window.addEventListener('nexus:languagechange', syncLanguage);
     navigator.serviceWorker.addEventListener('controllerchange', syncLanguage);
-    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then(registration => {
+    navigator.serviceWorker.register('/sw.js', { type: 'module', updateViaCache: 'none' }).then(registration => {
       syncLanguage();
       if (registration.active) return registration.update();
     }).catch(error => console.error('Nexus service worker:', error));
@@ -66,7 +67,7 @@ export async function installApp(openModal) {
 export async function notificationStatus() {
   if (!window.isSecureContext) return { label: t("通知需要 HTTPS"), disabled: true };
   if (!('PushManager' in window) || !('Notification' in window)) {
-    return { label: t("请在支持通知的 PWA 中打开"), disabled: true };
+    return { label: t("此浏览器不支持推送通知"), disabled: true };
   }
   if (Notification.permission === 'denied') return { label: t("通知权限已关闭"), disabled: true };
   const registration = await navigator.serviceWorker.ready;
@@ -77,7 +78,7 @@ export async function notificationStatus() {
 
 export async function toggleNotifications() {
   if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') {
-    throw new Error(notificationMessages().permission);
+    throw new ApiError(notificationMessages(false).permission, 403);
   }
   const registration = await navigator.serviceWorker.ready;
   const current = await registration.pushManager.getSubscription();
@@ -112,11 +113,11 @@ export async function restoreNotifications() {
 }
 
 export async function testNotification() {
-  const messages = notificationMessages();
-  if (Notification.permission !== 'granted') throw new Error(messages.permission);
+  const messages = notificationMessages(false);
+  if (Notification.permission !== 'granted') throw new ApiError(messages.permission, 403);
   const registration = await navigator.serviceWorker.ready;
   const subscription = await registration.pushManager.getSubscription();
-  if (!subscription) throw new Error(t("此设备的通知订阅已失效，请重新开启完成通知"));
+  if (!subscription) throw new ApiError("此设备的通知订阅已失效，请重新开启完成通知", 400);
   const testId = crypto.randomUUID();
   let onReceipt;
   let timer;
@@ -132,8 +133,8 @@ export async function testNotification() {
       receipt,
       new Promise(resolve => { timer = setTimeout(() => resolve(null), 15000); }),
     ]);
-    if (!result) throw new Error(messages.timeout);
-    if (result.error) throw new Error(`${messages.displayError}: ${result.error}`);
+    if (!result) throw new ApiError(messages.timeout, 504);
+    if (result.error) throw new ApiError(messages.displayError, 500, { message: messages.displayError, additionalDetails: result.error });
   } finally {
     clearTimeout(timer);
     navigator.serviceWorker.removeEventListener('message', onReceipt);

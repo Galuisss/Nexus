@@ -11,10 +11,12 @@ from collections import defaultdict
 from contextlib import aclosing, contextmanager
 from copy import deepcopy
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
 from .accounts import AccountLimits
+from .agent_limits import AgentLimits
 from .commands import CommandExecutor
 from .connections import MachineConnections
 from .context_records import ContextRecords
@@ -25,6 +27,7 @@ from .files import FileTransfers
 from .history_watch import HistoryWatch
 from .message_history import MessageHistory
 from .messaging import AgentMessaging, bot_id
+from .prefill_models import saved_prefill_model
 from .push import PushNotifications
 from .records import MessageRecords
 from .runtime import RuntimeConnection
@@ -83,14 +86,15 @@ class SessionService:
         self.search_sync = SearchSync(self, self.search_index)
         self.push = PushNotifications(self.store)
         self.events = EventBroker()
-        self.sessions = SessionState()
+        self.sessions = SessionState(self.database)
+        self.agent_limits = AgentLimits(self)
         self.tool_context = ToolContext(self)
         self.accounts = AccountLimits(self)
         self.runtime = MachineConnections(self)
         self.history_watch = HistoryWatch(self)
         self.files = FileTransfers(self.machine, self.rpc)
         self.commands = CommandExecutor(self.machine)
-        self.terminals = Terminals(self.machine, self.files, self.events)
+        self.terminals = Terminals(self.machine, self.files, self.events, self.store.directory)
         self.message_history = MessageHistory(self)
         self.messaging = AgentMessaging(self)
         self.listed_threads: dict[str, dict] = {}
@@ -139,6 +143,7 @@ class SessionService:
 
     async def close(self) -> None:
         self.closing = True
+        await self.agent_limits.close()
         await self.terminals.close()
         await self.history_watch.close()
         await self.search_sync.close()
@@ -166,6 +171,8 @@ class SessionService:
 
     def _enqueue(self, kind: str, machine_id: str, source: RuntimeConnection, payload: Any) -> None:
         if not self.closing:
+            if kind == "notification":
+                payload = (*payload, monotonic())
             self.loop.call_soon_threadsafe(
                 self.incoming.put_nowait, (kind, machine_id, source, payload)
             )
@@ -179,13 +186,14 @@ class SessionService:
                 continue
             try:
                 if kind == "notification":
-                    await self._notification(machine_id, payload[0], payload[1])
+                    await self._notification(machine_id, *payload)
                 elif kind == "request":
                     await self._server_request(machine_id, payload)
                 elif kind == "disconnected":
                     await self.runtime.disconnected(machine_id, source, payload)
                 elif kind == "result":
                     method, params, result, snapshot, future = payload
+                    self.agent_limits.remember_result(machine_id, method, params, result)
                     self.sessions.apply_result(machine_id, method, params, result)
                     if snapshot:
                         result = await self._snapshot_result(machine_id, params["threadId"], result)
@@ -206,6 +214,8 @@ class SessionService:
         *,
         snapshot: bool = False,
     ) -> dict:
+        params = await self.agent_limits.prepare(machine_id, method, params, connection)
+        params = await self._session_model_params(machine_id, method, params, connection)
         params, tool_token = await self.tool_context.configure(machine_id, method, params)
         future = asyncio.get_running_loop().create_future()
         try:
@@ -222,6 +232,18 @@ class SessionService:
             result = await future
             if tool_token:
                 self.tool_context.bind(tool_token, result["thread"]["id"])
+            if method in {"thread/start", "thread/fork"} and not params.get("ephemeral"):
+                created_id = result["thread"]["id"]
+                created_turns = result["thread"].get("turns", [])
+                await self.agent_limits.activate_hooks(machine_id, created_id)
+                result["thread"] = {
+                    **deepcopy(self.sessions.thread_details[(machine_id, created_id)]),
+                    "turns": created_turns,
+                }
+                if method == "thread/start":
+                    self.sessions.fresh_threads[(machine_id, created_id)] = deepcopy(
+                        result["thread"]
+                    )
             return result
         except BaseException:
             if tool_token:
@@ -230,6 +252,64 @@ class SessionService:
         finally:
             future.cancel()
 
+    async def _session_model_params(
+        self,
+        machine_id: str,
+        method: str,
+        params: dict,
+        connection: RuntimeConnection | None = None,
+    ) -> dict:
+        if method not in {"thread/resume", "thread/fork"}:
+            return params
+        if params.get("model") or (params.get("config") or {}).get("model"):
+            return params
+        key = (machine_id, params["threadId"])
+        model = self.sessions.last_models.get(key)
+        attaching = method == "thread/resume" and key not in self.sessions.observed_threads
+        if not model or attaching:
+            thread = self.sessions.thread_details.get(key)
+            if not thread or attaching:
+                source = (
+                    await self._rpc_connection(
+                        machine_id, connection, "thread/read", {"threadId": key[1]}
+                    )
+                    if connection
+                    else await self.rpc(machine_id, "thread/read", {"threadId": key[1]})
+                )
+                thread = source["thread"]
+            if not model:
+                model = await saved_prefill_model(self, machine_id, thread)
+                if model:
+                    self.sessions.remember_prefill_model(key, model)
+            if (
+                attaching
+                and model
+                and thread.get("model") != model
+                and thread.get("status", {}).get("type") in {"idle", "active", "systemError"}
+            ):
+                # Warm resumes ignore model overrides. Restore the default
+                # before subscribing and returning the first snapshot.
+                settings = {"threadId": key[1], "model": model}
+                if connection:
+                    await self._rpc_connection(
+                        machine_id, connection, "thread/settings/update", settings
+                    )
+                else:
+                    await self.rpc(machine_id, "thread/settings/update", settings)
+        return {**params, "model": model} if model else params
+
+    async def _remember_prefill_model(self, machine_id: str, thread_id: str) -> None:
+        try:
+            thread = self.sessions.thread_details.get((machine_id, thread_id))
+            if not thread:
+                thread = (await self.rpc(machine_id, "thread/read", {"threadId": thread_id}))[
+                    "thread"
+                ]
+            if model := await saved_prefill_model(self, machine_id, thread):
+                self.sessions.remember_prefill_model((machine_id, thread_id), model)
+        except Exception:
+            logger.exception("Could not read prefill model for %s/%s", machine_id, thread_id)
+
     def health(self) -> dict:
         running = bool(self.worker and not self.worker.done() and not self.closing)
         return {
@@ -237,7 +317,20 @@ class SessionService:
             "eventWorker": "running" if running else "stopped",
         }
 
-    async def _notification(self, machine_id: str, method: str, params: dict) -> None:
+    async def _notification(
+        self, machine_id: str, method: str, params: dict, received_at: float | None = None
+    ) -> None:
+        received_at = monotonic() if received_at is None else received_at
+        self.agent_limits.native_event(machine_id, method, params)
+        control_thread = params.get("threadId") or params.get("thread", {}).get("id")
+        if self.agent_limits.suppressed(machine_id, control_thread) and method in {
+            "thread/started",
+            "thread/closed",
+            "thread/status/changed",
+        }:
+            if method == "thread/closed":
+                self.sessions.observed_threads.discard((machine_id, control_thread))
+            return
         if method in {"account/updated", "account/login/completed", "account/rateLimits/updated"}:
             self.accounts.invalidate(machine_id, identity=method != "account/rateLimits/updated")
         if method == "fs/changed" and self.history_watch.changed(machine_id, params):
@@ -265,31 +358,39 @@ class SessionService:
             self.sessions.apply(machine_id, method, params)
             return
         if (
+            method == "item/agentMessage/delta"
+            and params.get("delta")
+            and self.sessions.thread_settings.get(key, {}).get("summary") == "none"
+        ):
+            message_key = (machine_id, thread_id, params["itemId"])
+            if message_key in self.sessions.message_timings:
+                timing = self.sessions.message_timings[message_key]
+                self.sessions.message_timings[message_key] = (
+                    timing[0] if timing else received_at,
+                    received_at,
+                )
+        if (
             method in {"item/started", "item/completed"}
             and params["item"]["type"] == "agentMessage"
             and self.sessions.thread_settings.get(key, {}).get("summary") == "none"
         ):
             item_id = params["item"]["id"]
             message_key = (machine_id, thread_id, item_id)
-            if method == "item/started" and params.get("startedAtMs") is not None:
-                self.sessions.message_starts[message_key] = params["startedAtMs"]
+            if method == "item/started":
+                self.sessions.message_timings[message_key] = None
             elif method == "item/completed":
-                started = self.sessions.message_starts.pop(message_key, None)
-                completed = params.get("completedAtMs")
+                timing = self.sessions.message_timings.pop(message_key, None)
+                # Completion can arrive after the model resumes hidden reasoning.
+                duration_ms = round((timing[1] - timing[0]) * 1000) if timing else 0
                 tokens = params.get("contentTokenCount")
-                if (
-                    started is not None
-                    and completed is not None
-                    and completed > started
-                    and tokens is not None
-                ):
+                if duration_ms >= 500 and tokens is not None:
                     metric = await asyncio.to_thread(
                         self.records.record_throughput,
                         machine_id,
                         thread_id,
                         item_id,
                         tokens,
-                        completed - started,
+                        duration_ms,
                     )
                 else:
                     metric = (
@@ -303,19 +404,25 @@ class SessionService:
             "thread/deleted",
             "thread/reverted",
         }:
-            self.sessions.message_starts = {
-                message: start
-                for message, start in self.sessions.message_starts.items()
+            self.sessions.message_timings = {
+                message: timing
+                for message, timing in self.sessions.message_timings.items()
                 if message[:2] != key
             }
         self.sessions.apply(machine_id, method, params)
+        if method == "thread/tokenUsage/updated" and not self.tool_context.thread(
+            machine_id, thread_id
+        ):
+            task = asyncio.create_task(self._remember_prefill_model(machine_id, thread_id))
+            self.observer_tasks.add(task)
+            task.add_done_callback(self.observer_tasks.discard)
         if (
             method == "thread/settings/updated"
             and params["threadSettings"].get("summary") != "none"
         ):
-            self.sessions.message_starts = {
-                message: start
-                for message, start in self.sessions.message_starts.items()
+            self.sessions.message_timings = {
+                message: timing
+                for message, timing in self.sessions.message_timings.items()
                 if message[:2] != key
             }
         if (
@@ -565,10 +672,15 @@ class SessionService:
         except NexusError as exc:
             if exc.code == -32603 and re.search(r"\(os error 2\)$", exc.message):
                 raise NexusError(
-                    f"项目目录不存在：{directory}", code="directory_not_found", status_code=404
+                    "项目目录不存在：{0}",
+                    code="directory_not_found",
+                    status_code=404,
+                    values=(str(directory),),
                 ) from exc
             if exc.code == -32603 and re.search(r"\(os error 20\)$", exc.message):
-                raise NexusError(f"项目路径不是文件夹：{directory}", code="not_directory") from exc
+                raise NexusError(
+                    "项目路径不是文件夹：{0}", code="not_directory", values=(str(directory),)
+                ) from exc
             raise
         entries = [
             {"name": entry["fileName"], "path": str(directory / entry["fileName"])}
@@ -667,6 +779,7 @@ class SessionService:
         await self.message_history.ready(machine_id, thread_id)
         if (
             key in self.sessions.observed_threads
+            or self.agent_limits.suppressed(machine_id, thread_id)
             or self.runtime.connections.get(machine_id) is not connection
         ):
             return
@@ -821,6 +934,7 @@ class SessionService:
         return await self.runtime.disconnect(machine_id)
 
     async def _forget_thread(self, machine_id: str, thread_id: str) -> None:
+        self.agent_limits.forget(machine_id, thread_id)
         self.sides.forget(machine_id, thread_id)
         self.search_sync.forget(machine_id, thread_id)
         await asyncio.to_thread(self.search_index.remove, machine_id, thread_id)
@@ -842,10 +956,13 @@ class SessionService:
                 task.cancel()
         try:
             if self.demo_network:
+                params = await self.agent_limits.prepare(machine_id, method, params)
+                params = await self._session_model_params(machine_id, method, params)
                 params, tool_token = await self.tool_context.configure(machine_id, method, params)
                 result = await self.demo_network.rpc(machine_id, method, params)
                 if tool_token:
                     self.tool_context.bind(tool_token, result["thread"]["id"])
+                self.agent_limits.remember_result(machine_id, method, params, result)
                 self.sessions.apply_result(machine_id, method, params, result)
             else:
                 result = await self._rpc_connection(
@@ -1014,12 +1131,17 @@ class SessionService:
 
     async def read_thread(self, machine_id: str, thread_id: str) -> dict:
         try:
-            result = await self.rpc(machine_id, "thread/read", {"threadId": thread_id})
+            switching = self.agent_limits.suppressed(machine_id, thread_id)
+            cached = self.sessions.thread_details.get((machine_id, thread_id))
+            if switching and cached:
+                result = {"thread": deepcopy(cached)}
+            else:
+                result = await self.rpc(machine_id, "thread/read", {"threadId": thread_id})
             result["thread"]["botId"] = bot_id(result["thread"]["id"])
             if side := self.sides.metadata(machine_id, thread_id):
                 result["thread"]["sideConversation"] = side
                 return result
-            if await self._can_list_thread(machine_id, result["thread"]):
+            if switching or await self._can_list_thread(machine_id, result["thread"]):
                 return result
         except NexusError as exc:
             if not _unmaterialized_history(exc):
@@ -1208,7 +1330,15 @@ class SessionService:
         data, errors, cursors = [], [], {}
         for machine, result in zip(machines, results):
             if isinstance(result, Exception):
-                errors.append({"machineId": machine["id"], "message": str(result)})
+                errors.append(
+                    {
+                        "machineId": machine["id"],
+                        "message": str(result),
+                        "detail": result.detail()
+                        if isinstance(result, NexusError)
+                        else {"message": str(result)},
+                    }
+                )
             else:
                 data.extend(result["data"])
                 if result.get("nextCursor"):
@@ -1397,6 +1527,7 @@ class SessionService:
         # Opening a conversation explicitly attaches this connection once.
         if (
             not summary["thread"].get("archived")
+            and not self.agent_limits.suppressed(machine_id, thread_id)
             and (machine_id, thread_id) not in self.sessions.observed_threads
             and (machine_id, thread_id) not in self.sessions.fresh_threads
         ):
@@ -1444,6 +1575,7 @@ class SessionService:
         await self.sides.ensure_context(machine_id, thread_id, result["thread"])
         if (
             not result["thread"].get("archived")
+            and not self.agent_limits.suppressed(machine_id, thread_id)
             and key not in self.sessions.observed_threads
             and key not in self.sessions.fresh_threads
         ):
@@ -1452,6 +1584,7 @@ class SessionService:
             )
         if (
             not result["thread"].get("archived")
+            and not self.agent_limits.suppressed(machine_id, thread_id)
             and key not in self.sessions.fresh_threads
             and (
                 key not in self.sessions.compactions_loaded
@@ -1478,7 +1611,7 @@ class SessionService:
         thread["turns"] = []
         if thread.get("ephemeral"):
             self.sessions.goal_support[key] = False
-        else:
+        elif not self.agent_limits.suppressed(machine_id, thread_id):
             await self.read_goal(machine_id, thread_id)
         if side := self.sides.metadata(machine_id, thread_id):
             thread["sideConversation"] = side
@@ -1490,8 +1623,10 @@ class SessionService:
                 "serviceTier": None,
                 **deepcopy(self.sessions.thread_settings.get(key, {})),
                 **self.tool_context.settings(machine_id, thread_id),
+                **self.agent_limits.settings(machine_id, thread_id),
             },
             "tokenUsage": deepcopy(self.sessions.token_usage.get(key)),
+            "retrying": deepcopy(self.sessions.retrying_turns.get(key)),
             "goal": deepcopy(self.sessions.goals.get(key)),
             "goalSupported": self.sessions.goal_support.get(key, True),
             "compactionIds": sorted(self.sessions.compaction_ids.get(key, set())),
@@ -1505,8 +1640,10 @@ class SessionService:
             "settings": {
                 **deepcopy(self.sessions.thread_settings.get(key, {})),
                 **self.tool_context.settings(machine_id, thread_id),
+                **self.agent_limits.settings(machine_id, thread_id),
             },
             "tokenUsage": deepcopy(self.sessions.token_usage.get(key)),
+            "retrying": deepcopy(self.sessions.retrying_turns.get(key)),
             "goal": deepcopy(self.sessions.goals.get(key)),
             "goalSupported": self.sessions.goal_support.get(key, True),
             "compactionIds": sorted(self.sessions.compaction_ids.get(key, set())),
@@ -1527,7 +1664,7 @@ class SessionService:
         fresh = self.sessions.fresh_threads.get((machine_id, thread_id))
         if fresh and not fresh.get("turns"):
             return await self._snapshot_result(machine_id, thread_id, {"data": []})
-        if state["thread"].get("archived"):
+        if state["thread"].get("archived") or self.agent_limits.suppressed(machine_id, thread_id):
             method = "thread/turns/list"
             params = {
                 "threadId": thread_id,
@@ -1645,10 +1782,22 @@ class SessionService:
         settings: dict,
         save_defaults: list[str] | None = None,
     ) -> dict:
+        if self.agent_limits.suppressed(machine_id, thread_id):
+            raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
         previous = await self.thread_state(machine_id, thread_id)
         settings = dict(settings)
+        if "maxSubagents" in settings:
+            await self.agent_limits.set_limit(machine_id, thread_id, settings.pop("maxSubagents"))
+            if not settings:
+                state = await self.thread_state(machine_id, thread_id)
+                return {**state, "appliesTo": "whenIdle"}
+        if settings.pop("completeHandoff", False):
+            await self.agent_limits.complete(machine_id, thread_id)
+            if not settings:
+                state = await self.thread_state(machine_id, thread_id)
+                return {**state, "appliesTo": "whenIdle"}
         if "toolCallId" in settings:
-            raise NexusError("Tool call ID 在会话创建时确定", status_code=409)
+            raise NexusError("工具调用编号在会话创建时确定", status_code=409)
         if "toolCallCompact" in settings:
             tool_settings = await self.tool_context.set_compact(
                 machine_id, thread_id, settings.pop("toolCallCompact")
@@ -1717,7 +1866,13 @@ class SessionService:
             return {"goal": None, "supported": False}
 
     async def update_goal(self, machine_id: str, thread_id: str, body: dict) -> dict:
+        if body.get("status") == "active" and body.get("origin", "user") == "user":
+            if self.agent_limits.suppressed(machine_id, thread_id):
+                raise NexusError("子代理上限正在切换，请完成后再恢复", status_code=409)
+            await self.agent_limits.gate_message(machine_id, thread_id, {"actor": "human"})
         async with self.turn_locks[(machine_id, thread_id)]:
+            if "status" in body:
+                self.agent_limits.goal_changed(machine_id, thread_id)
             state = await self.thread_state(machine_id, thread_id)
             if state["thread"].get("archived"):
                 await self.rpc(machine_id, "thread/unarchive", {"threadId": thread_id})
@@ -1733,6 +1888,7 @@ class SessionService:
 
     async def stop_goal(self, machine_id: str, thread_id: str, origin: str = "user") -> dict:
         async with self.turn_locks[(machine_id, thread_id)]:
+            self.agent_limits.goal_changed(machine_id, thread_id)
             result = await self.rpc(
                 machine_id,
                 "thread/goal/set",
@@ -1764,6 +1920,8 @@ class SessionService:
         return None
 
     async def send_message(self, machine_id: str, thread_id: str, body: dict) -> dict:
+        if await self.agent_limits.gate_message(machine_id, thread_id, body):
+            return {"mode": "queued", "queued": True}
         async with self.turn_locks[(machine_id, thread_id)]:
             return await self._send_message(machine_id, thread_id, body)
 
@@ -2027,6 +2185,8 @@ class SessionService:
     async def _send_message(
         self, machine_id: str, thread_id: str, body: dict, *, steer: bool = True
     ) -> dict:
+        if await self.agent_limits.gate_message(machine_id, thread_id, body):
+            return {"mode": "queued", "queued": True}
         if (machine_id, thread_id) not in self.sessions.observed_threads and (
             machine_id,
             thread_id,
@@ -2119,12 +2279,7 @@ class SessionService:
         return {"turnId": turn_id, "mode": mode}
 
     async def interrupt(self, machine_id: str, thread_id: str, turn_id: str | None = None) -> dict:
-        turn_id = turn_id or await self.active_turn_id(machine_id, thread_id)
-        if not turn_id:
-            raise NexusError("当前会话没有正在执行的轮次", status_code=409)
-        return await self.rpc(
-            machine_id, "turn/interrupt", {"threadId": thread_id, "turnId": turn_id}
-        )
+        return await self.agent_limits.pause(machine_id, thread_id, turn_id)
 
     async def get_requests(
         self, machine_id: str | None = None, thread_id: str | None = None

@@ -26,6 +26,25 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         await self.service.close()
         self.directory.cleanup()
 
+    async def test_switching_tree_returns_cached_state_without_resubscribing(self):
+        key = ("local", "switching-thread")
+        state = self.service.agent_limits._initial(3, 3, {})
+        state.update(target=1, targetOverride=1, phase="switching")
+        self.service.agent_limits._save(key, state)
+        self.service.sessions.thread_details[key] = {
+            "id": key[1],
+            "cwd": "/project",
+            "status": {"type": "idle"},
+        }
+        self.service.sessions.thread_settings[key] = {"model": "saved-model", "summary": "auto"}
+        with patch.object(self.service, "rpc", new=AsyncMock()) as rpc:
+            result = await self.service.thread_state(*key)
+        rpc.assert_not_called()
+        self.assertEqual(result["thread"]["id"], key[1])
+        self.assertEqual(result["settings"]["model"], "saved-model")
+        self.assertEqual(result["settings"]["agentControl"]["phase"], "switching")
+        self.assertEqual(result["settings"]["effectiveMaxSubagents"], 3)
+
     async def consumed(self, source):
         self.service._enqueue("notification", "local", source, ("check/end", {}))
         async with asyncio.timeout(2):
@@ -82,6 +101,36 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         state.apply("local", "thread/goal/cleared", {"threadId": "thread"})
         self.assertIsNone(state.goals[("local", "thread")])
         self.assertEqual(snapshot["goal"]["tokensUsed"], 5553)
+
+    async def test_retry_snapshot_survives_tool_output_and_clears_on_recovery(self):
+        state = self.service.sessions
+        state.thread_details[("local", "thread")] = {"id": "thread", "status": {"type": "active"}}
+        failure = {"threadId": "thread", "turnId": "turn", "error": {"statusCode": 504}}
+        await self.service._notification("local", "nexus/upstream/changed", failure)
+        await self.service._notification(
+            "local", "error", {"threadId": "thread", "turnId": "turn", "willRetry": True}
+        )
+        await self.service._notification(
+            "local",
+            "item/commandExecution/outputDelta",
+            {"threadId": "thread", "turnId": "turn", "itemId": "cmd", "delta": "output"},
+        )
+        snapshot = await self.service._snapshot_result("local", "thread", {"data": []})
+        self.assertEqual(snapshot["retrying"], {"turnId": "turn", "statusCode": 504})
+        await self.service._notification(
+            "local", "nexus/upstream/changed", {**failure, "error": None}
+        )
+        recovered = await self.service._snapshot_result("local", "thread", {"data": []})
+        self.assertIsNone(recovered["retrying"])
+        self.assertEqual(snapshot["retrying"]["statusCode"], 504)
+        for method, params in (
+            ("thread/status/changed", {"status": {"type": "idle"}}),
+            ("thread/closed", {}),
+            ("item/agentMessage/delta", {"turnId": "turn", "itemId": "reply", "delta": "text"}),
+        ):
+            state.apply("local", "nexus/upstream/changed", failure)
+            state.apply("local", method, {"threadId": "thread", **params})
+            self.assertNotIn(("local", "thread"), state.retrying_turns)
 
     async def test_machine_metadata_and_equivalent_settings_preserve_connection(self):
         service = self.service
@@ -294,6 +343,39 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("local", service.runtime.reconnect_tasks)
             self.assertNotIn("local", service.runtime.wanted)
             self.assertEqual(service.runtime.status["local"]["status"], "disconnected")
+
+    async def test_pending_agent_switch_recovers_after_machine_connection_is_ready(self):
+        service = self.service
+        key = ("local", "thread")
+        state = service.agent_limits._initial(3, 3, {})
+        state.update(target=5, targetOverride=5, phase="switching")
+        service.agent_limits._save(key, state)
+        connection = SimpleNamespace(
+            connect=AsyncMock(), close=AsyncMock(), version="0.172.0", hidden_threads=set()
+        )
+
+        async def loaded_tree(key):
+            self.assertIs(service.runtime.connection(key[0]), connection)
+            return {}
+
+        async def rpc(*args):
+            service.agent_limits.native_event(
+                "local", "thread/status/changed", {"threadId": key[1]}
+            )
+            await asyncio.sleep(0)
+            return {"data": []}
+
+        with (
+            patch("nexus.connections.RuntimeConnection", return_value=connection),
+            patch.object(service, "_rpc_connection", side_effect=rpc),
+            patch.object(service, "_start_project_index"),
+            patch.object(service.search_sync, "wake"),
+            patch.object(service.agent_limits, "loaded_tree", side_effect=loaded_tree),
+            patch.object(service.agent_limits, "_switch") as switch,
+        ):
+            await service.connect_machine("local")
+            await service.agent_limits.tasks[key]
+            switch.assert_awaited_once_with(key, {})
 
     async def test_recovery_subscribes_only_active_waiting_and_viewed_sessions(self):
         service = self.service
@@ -844,8 +926,13 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             "thread": {"id": "thread", "cwd": "/project"},
             "initialTurnsPage": {"data": [], "nextCursor": None},
         }
+        service.sessions.remember_thread("local", result["thread"])
 
         async def rpc(method, params, *, on_response):
+            if method == "thread/read":
+                summary = {"thread": dict(result["thread"])}
+                on_response(summary)
+                return summary
             service._enqueue(
                 "notification",
                 "local",
@@ -874,6 +961,80 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(snapshot["eventCursor"]["id"], deltas[0]["id"])
         self.assertGreater(deltas[1]["id"], snapshot["eventCursor"]["id"])
+
+    async def test_initial_attach_restores_prefill_model_from_warm_runtime(self):
+        service = self.service
+        service.sessions.remember_prefill_model(("local", "thread"), "prefilled-model")
+        current = "selected-model"
+        calls = []
+
+        async def rpc(method, params, *, on_response):
+            nonlocal current
+            calls.append(method)
+            if method == "thread/settings/update":
+                current = params["model"]
+                result = {}
+            else:
+                result = {
+                    "model": current,
+                    "thread": {
+                        "id": "thread",
+                        "cwd": "/project",
+                        "model": current,
+                        "status": {"type": "idle"},
+                    },
+                }
+            on_response(result)
+            return result
+
+        source = SimpleNamespace(rpc=rpc, close=AsyncMock())
+        service.runtime.connections["local"] = source
+        result = await service._rpc_connection(
+            "local", source, "thread/resume", {"threadId": "thread"}
+        )
+        self.assertEqual(result["model"], "prefilled-model")
+        self.assertEqual(calls, ["thread/read", "thread/settings/update", "thread/resume"])
+        current = "selected-model"
+        result = await service._rpc_connection(
+            "local", source, "thread/resume", {"threadId": "thread"}
+        )
+        self.assertEqual(result["model"], "selected-model")
+        self.assertEqual(service.sessions.last_models[("local", "thread")], "prefilled-model")
+
+    async def test_cold_resume_refreshes_cached_runtime_status_before_restoring_model(self):
+        service = self.service
+        key = ("local", "thread")
+        service.sessions.remember_prefill_model(key, "prefilled-model")
+        service.sessions.remember_thread(
+            "local",
+            {"id": "thread", "model": "selected-model", "status": {"type": "idle"}},
+        )
+        calls = []
+
+        async def rpc(method, params, *, on_response):
+            calls.append(method)
+            if method == "thread/settings/update":
+                raise NexusError("thread not found: thread", code=-32600)
+            loaded = method == "thread/resume"
+            result = {
+                "model": params.get("model", "selected-model"),
+                "thread": {
+                    "id": "thread",
+                    "model": params.get("model", "selected-model"),
+                    "status": {"type": "idle" if loaded else "notLoaded"},
+                },
+            }
+            on_response(result)
+            return result
+
+        source = SimpleNamespace(rpc=rpc, close=AsyncMock())
+        service.runtime.connections["local"] = source
+        result = await service._rpc_connection(
+            "local", source, "thread/resume", {"threadId": "thread"}
+        )
+        self.assertEqual(result["model"], "prefilled-model")
+        self.assertEqual(calls, ["thread/read", "thread/resume"])
+        self.assertIn(key, service.sessions.observed_threads)
 
     async def test_old_epoch_triggers_resync_even_when_sequence_overlaps(self):
         await self.service.events.publish("local", "first", {})

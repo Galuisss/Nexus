@@ -2,7 +2,7 @@
 
 ## Startup and access
 
-The control machine needs Python 3.11+ and [uv](https://docs.astral.sh/uv/). Execution machines need Codex CLI 0.169.0+ with OAuth configured.
+The control machine needs Python 3.11+ and [uv](https://docs.astral.sh/uv/). Interactive terminals also need Node.js 22+; xterm/headless and SerializeAddon are bundled. Execution machines need Codex CLI 0.169.0+ with OAuth configured.
 
 ```bash
 uv sync
@@ -58,15 +58,23 @@ Enable completion notifications in **Settings → General**, then send a test no
 
 **Settings → Features → Tool call ID** is off by default. Its value is captured when creating a conversation and retained across resume and reconnection. Enabled conversations label tool returns with sequential call IDs and provide `read_original` for archived evidence. Forks and side conversations inherit the IDs present at their context boundary and continue from the next number.
 
-Enabled conversations have a **Tool call compact** toggle in the composer. It starts off; new conversations use the last selected setting. Each conversation retains its own setting. Changes apply to subsequent returns, while an ongoing compact completes. Compaction considers original text of at least 2,048 tokens and keeps only useful facts from that return. Failed or token-growing projections keep the original. The transcript distinguishes compacted, kept original, failed fallback and token-growth fallback, with elapsed and final duration; keep and fallback outcomes display the original once.
+Enabled conversations have a **Tool call compact** toggle in the composer’s **More conversation settings** menu. It starts off; new conversations use the last selected setting. Each conversation retains its own setting. Changes apply to subsequent returns, while an ongoing compact completes. Compaction considers original text of at least 2,048 tokens and keeps only useful facts from that return. Failed or token-growing projections keep the original. The transcript distinguishes compacted, kept original, failed fallback and token-growth fallback, with elapsed and final duration; keep and fallback outcomes display the original once.
+
+The model proxy supports native Responses WebSockets and sends incremental input with `previous_response_id`. Tool-compaction queries reuse the socket; history edits and context projections establish a fresh full-input baseline. HTTP requests retain incoming zstd encoding after rewriting. Request sizes persist in `<data-dir>/search.sqlite` (`upstream_requests`), attributed to machine, conversation, turn, model and request kind. Records contain transmitted body sizes before and after encoding, status and transport errors. `responses.websocket` and `tool_compaction.websocket` measure actual JSON frames, including continuation IDs and incremental input. `tool_compaction` identifies HTTP queries used to compact tool output. These sizes cover request bodies; transport framing and TLS overhead are additional.
+
+```bash
+uv run python scripts/request-traffic.py --data-dir .nexus --minutes 20
+uv run python scripts/request-traffic.py --data-dir .nexus --thread THREAD_ID --by-turn --json
+```
 
 ## Everyday use
 
 - Language: choose **English** or **简体中文** in **Settings → General → Language**. The choice is saved in this browser and takes effect immediately.
 - Account limits: open **Account limits** at the bottom of the sidebar to view each OAuth account's five-hour and weekly quotas, reset times, and reset-credit count and expiration dates. Cards list associated machines; other authentication methods appear separately.
-- Sessions: search, archive, edit history, fork, and regenerate. Messages sent during a run steer the active turn. Stop the current turn and background tasks separately.
+- Sessions: search, archive, edit history, fork, and regenerate. Each session and its new side chats default to its latest prefill model, retained across restarts. Messages sent during a run steer the active turn. Stop the current turn and background tasks separately.
+- Agent trees: **More conversation settings** contains the subagent limit, execution permissions, and Tool call compact. Set the limit when creating a session or edit it later. Reductions retain the old capacity while existing agents prepare handoff; the root confirms completion through `complete_agent_handoff`, or the owner selects **Complete handoff**. Once the tree is idle, Nexus replaces its runtimes with the new capacity. Interrupt stops the entire tree; Resume starts only the root. Side chats have independent controls.
 - Side chats: use `/side question` or `/btw question` to start from the current context while the main session keeps running.
-- Files and terminals: browse, edit, and download files; open interactive terminals from projects or sessions.
+- Files and terminals: browse, edit, and download files; open interactive terminals from projects or sessions. Terminal output is recorded in full in `<data-dir>/terminals/`. Use the terminal header's history action to browse older output by page, then return to the live terminal. Recordings survive service restarts; deleting a terminal removes its recording.
 - Group chats: add sessions to a group to coordinate agents. Explicit agent group sends appear in the group timeline.
 
 See the [UI specification](ui-spec.md) for detailed interaction behavior.

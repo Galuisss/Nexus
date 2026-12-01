@@ -469,9 +469,17 @@ class DemoNetwork:
                     "timeUsedSeconds": 0,
                     "createdAt": timestamp(),
                 }
-            goal.update({key: params[key] for key in ("objective", "status", "tokenBudget") if key in params})
+            goal.update(
+                {
+                    key: params[key]
+                    for key in ("objective", "status", "tokenBudget")
+                    if key in params
+                }
+            )
             goal["updatedAt"] = timestamp()
-            await self.emit(machine_id, "thread/goal/updated", {"threadId": thread_id, "goal": deepcopy(goal)})
+            await self.emit(
+                machine_id, "thread/goal/updated", {"threadId": thread_id, "goal": deepcopy(goal)}
+            )
             if goal["status"] == "active" and (machine_id, thread_id) not in self.running:
                 await self.rpc(machine_id, "turn/start", {"threadId": thread_id, "input": []})
             return {"goal": deepcopy(goal)}
@@ -715,8 +723,9 @@ class DemoNetwork:
             turn = thread["turns"][-1]
             if params["expectedTurnId"] != turn["id"]:
                 raise NexusError(
-                    f"expected active turn id `{params['expectedTurnId']}` but found `{turn['id']}`",
+                    "expected active turn id `{0}` but found `{1}`",
                     code=-32600,
+                    values=(params["expectedTurnId"], turn["id"]),
                 )
             text = await self._append_input(machine_id, thread, turn, params)
             self.steers.setdefault((machine_id, thread_id), []).append(text)
@@ -757,7 +766,7 @@ class DemoNetwork:
             self.terminals[(machine_id, thread_id)] = []
             await self.emit(machine_id, "nexus/background-tasks/updated", {"threadId": thread_id})
             return {}
-        raise NexusError(f"演示模式未实现 {method}", code=-32601)
+        raise NexusError("演示模式未实现 {0}", code=-32601, values=(method,))
 
     async def _append_input(self, machine_id: str, thread: dict, turn: dict, params: dict) -> str:
         if not params.get("input"):

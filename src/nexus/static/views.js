@@ -1,8 +1,9 @@
-import { t, locale } from './i18n.js?v=158';
-import { markdown } from './markdown.js?v=158';
-import { icon } from './icons.js?v=158';
-import * as throughput from './throughput.js?v=158';
-import { fileUrl } from './files.js?v=158';
+import { conversationStatus, machineLabel, outcomeLabel, errorText, errorDetail } from './feedback.js?v=169';
+import { t, locale } from './i18n.js?v=169';
+import { markdown } from './markdown.js?v=169';
+import { icon } from './icons.js?v=169';
+import * as throughput from './throughput.js?v=169';
+import { fileUrl } from './files.js?v=169';
 
 export const h = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 export { markdown };
@@ -16,7 +17,7 @@ export const threadKey = thread => `${thread.machineId}/${thread.id}`;
 export const statusType = thread => typeof thread?.status === 'string' ? thread.status : thread?.status?.type || 'notLoaded';
 export const isRunning = thread => statusType(thread) === 'active';
 export const isWaiting = thread => Boolean(thread?.status?.activeFlags?.some(flag => ['waitingOnApproval', 'waitingOnUserInput'].includes(flag)));
-export const statusLabel = thread => isWaiting(thread) ? t("等待回应") : ({ active: t("正在运行"), idle: t("就绪"), notLoaded: t("已保存"), systemError: t("执行出错") }[statusType(thread)] || statusType(thread));
+export const statusLabel = thread => conversationStatus({ thread });
 export const isTurnRunning = turn => ['inProgress', 'active', 'running'].includes(turn.status);
 export const isCompactionRunning = (item, turnRunning) => ['contextCompaction', 'toolCallCompaction'].includes(item.type)
   && item.completedAtMs == null && (item._active ?? turnRunning);
@@ -59,7 +60,7 @@ export const threadTime = thread => {
 export const byRecent = (a, b) => threadTime(b) - threadTime(a);
 export function sessionSections(threads, requests = []) {
   const groups = [
-    { key: 'waiting', label: t("等待回应"), threads: [] },
+    { key: 'waiting', label: t("等待操作"), threads: [] },
     { key: 'working', label: t("正在工作"), threads: [] },
     { key: 'other', label: t("其他"), threads: [] },
   ];
@@ -187,7 +188,7 @@ function copiedRecipients(delivery) {
 function toolItem(item, title, glyph, content, { cards = false, status = '' } = {}) {
   const running = item._active ?? ['inProgress', 'running'].includes(item.status);
   const failed = ['failed', 'declined', 'cancelled'].includes(item.status);
-  const label = failed ? t("未完成") : running ? '' : item.status === 'completed' ? t("已完成") : '';
+  const label = running ? '' : item.status ? outcomeLabel(item.status) : '';
   const indicator = label ? `<span class="tool-state tool-state-dot" role="img" aria-label="${label}" data-tooltip="${label}"></span>` : running ? `<span class="tool-state" data-i18n="运行中">${t("运行中")}</span>` : '';
   return `<details class="tool-item ${failed ? 'failed' : ''}" data-item-id="${h(item.id)}"><summary>${icon('chevron-right', 'tool-chevron')}${running ? '<span class="spinner"></span>' : icon(glyph, 'tool-icon')}<span class="tool-title">${h(title)}</span>${status || indicator}</summary><div class="tool-content${cards ? ' tool-cards' : ''}">${content}</div></details>`;
 }
@@ -220,8 +221,9 @@ function compactionStatus(item, running, outcome) {
   const duration = item.startedAtMs == null || end == null ? null : Math.max(0, end - item.startedAtMs);
   const timer = duration == null ? '' : `<span class="compaction-duration"${running ? ` data-started-at="${item.startedAtMs}"` : ''}>· ${formatDuration(duration)}</span>`;
   const label = running ? t("压缩中")
-    : outcome === 'fallback_growth' ? t("变多回退")
-    : outcome === 'fallback_failed' || ['failed', 'interrupted'].includes(item.status) ? t("失败回退")
+    : outcome === 'fallback_growth' ? t("压缩后更长，保留原文")
+    : item.status === 'interrupted' ? t("压缩已中断，保留原文")
+    : outcome === 'fallback_failed' || item.status === 'failed' ? t("压缩失败，保留原文")
     : outcome === 'keep' ? t("保留原文") : t("已压缩");
   return `<span class="tool-compaction-status" role="status"><span>${label}</span>${timer}</span>`;
 }
@@ -263,9 +265,9 @@ function collabItem(item, agents) {
     case 'listAgents':
       return '';
     case 'spawnAgent':
-      return running ? '' : agentActivity(item, first ? t('已创建子代理 {0}', first) : t('创建子代理失败'), { details: prompt });
+      return running ? '' : agentActivity(item, !failed && first ? t('已创建子代理 {0}', first) : t('创建子代理失败'), { details: prompt });
     case 'sendInput':
-      return running ? '' : agentActivity(item, t('已向 {0} 发送输入', first), { details: prompt });
+      return running ? '' : agentActivity(item, failed ? t('向 {0} 发送输入失败', first) : t('已向 {0} 发送输入', first), { details: prompt });
     case 'resumeAgent':
       return agentActivity(item, failed ? t('恢复 {0} 失败', first) : running ? t('正在恢复 {0}', first) : t('已恢复 {0}', first), { running });
     case 'closeAgent':
@@ -278,12 +280,11 @@ function collabItem(item, agents) {
       }
       const states = item.agentsStates || {};
       const entries = [...new Set([...ids, ...Object.keys(states)])].filter(id => states[id]);
-      const labels = { pendingInit: t('等待初始化'), running: t('运行中'), interrupted: t('已中断'), completed: t('已完成'), errored: t('执行出错'), shutdown: t('已关停'), notFound: t('未找到') };
       const details = entries.map(id => {
         const state = states[id];
         const message = state.message?.replace(/\s+/g, ' ').trim();
         const preview = message ? `${message.slice(0, 240)}${message.length > 240 ? '…' : ''}` : '';
-        return `<div class="subagent-result">${agentLink(id, agents)}<span class="agent-state ${h(state.status)}">${h(labels[state.status] || state.status)}</span>${preview ? `<span class="agent-preview">${h(preview)}</span>` : ''}</div>`;
+        return `<div class="subagent-result">${agentLink(id, agents)}<span class="agent-state ${h(state.status)}">${h(outcomeLabel(state.status))}</span>${preview ? `<span class="agent-preview">${h(preview)}</span>` : ''}</div>`;
       }).join('') || t('尚无子代理完成');
       return agentActivity(item, failed ? t('等待已中断') : t('等待结束'), { glyph: failed ? 'circle-alert' : 'check', details });
     }
@@ -293,7 +294,7 @@ function collabItem(item, agents) {
 }
 
 export function messageEditor(editing, running = false) {
-  return `<form class="message-editor" data-edit-form><textarea class="message-edit-input" data-item-id="${h(editing.itemId)}" aria-label="${t("编辑消息")}" rows="3" ${editing.saving ? 'disabled' : ''} data-i18n-aria-label="编辑消息">${h(editing.text)}</textarea>${editing.error ? `<div class="message-edit-error" role="alert">${h(editing.error)}</div>` : ''}<div class="message-edit-actions"><button class="button subtle" type="button" data-cancel-edit ${editing.saving ? 'disabled' : ''} data-i18n="取消">${t("取消")}</button><button class="button primary" type="submit" ${editing.saving || (!editing.text.trim() && !editing.hasAttachments) || (editing.recovery && running) ? 'disabled' : ''}>${editing.saving ? t("正在重新发送…") : running ? t("停止并重新发送") : t("重新发送")}</button></div></form>`;
+  return `<form class="message-editor" data-edit-form><textarea class="message-edit-input" data-item-id="${h(editing.itemId)}" aria-label="${t("编辑消息")}" rows="3" ${editing.saving ? 'disabled' : ''} data-i18n-aria-label="编辑消息">${h(editing.text)}</textarea>${editing.error ? `<div class="message-edit-error" role="alert">${h(errorText(editing.error))}</div>` : ''}<div class="message-edit-actions"><button class="button subtle" type="button" data-cancel-edit ${editing.saving ? 'disabled' : ''} data-i18n="取消">${t("取消")}</button><button class="button primary" type="submit" ${editing.saving || (!editing.text.trim() && !editing.hasAttachments) || (editing.recovery && running) ? 'disabled' : ''}>${editing.saving ? t("正在重新发送…") : running ? t("停止并重新发送") : t("重新发送")}</button></div></form>`;
 }
 
 function userContent(item, machineId, imageVersion) {
@@ -328,7 +329,7 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
       const header = incoming ? incomingHeader(item, delivery) : null;
       const sentAt = item.startedAtMs ?? item.completedAtMs;
       const timestamp = sentAt == null ? '' : `<time class="message-time" datetime="${new Date(sentAt).toISOString()}" data-tooltip="${t("发送时间")}" data-i18n-data-tooltip="发送时间">${formatDateTime(sentAt / 1000)}</time>`;
-      const retry = item._sendError ? `<button class="icon-button small message-send-error" data-retry-message="${h(item.id)}" data-tooltip="${t("发送失败：{0}。点击重新发送", h(item._sendError))}" aria-label="${t("发送失败，重新发送")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-aria-label="发送失败，重新发送">${icon('circle-alert')}</button>` : '';
+      const retry = item._sendError ? `<button class="icon-button small message-send-error" data-retry-message="${h(item.id)}" data-tooltip="${t("发送失败：{0}。点击重新发送", h(errorText(item._sendError)))}" aria-label="${t("发送失败，重新发送")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-aria-label="发送失败，重新发送">${icon('circle-alert')}</button>` : '';
       const content = editing?.itemId === item.id && !editing.regenerating ? messageEditor(editing, running) : `<div class="user-bubble">${userContent(item, machineId, imageVersion)}</div>${copiedRecipients(delivery)}${readOnly ? '' : `<div class="message-actions${item._sendError ? ' has-send-error' : ''}">${timestamp}<button class="icon-button small" data-copy-message="${h(item.id)}" data-tooltip="${t("复制消息")}" aria-label="${t("复制消息")}" data-i18n-data-tooltip="复制消息" data-i18n-aria-label="复制消息">${icon('copy')}</button>${retry || `<button class="icon-button small" data-edit-message="${h(item.id)}" data-tooltip="${t("编辑消息")}" aria-label="${t("编辑消息")}" ${busy || editing?.saving || item._local ? 'disabled' : ''} data-i18n-data-tooltip="编辑消息" data-i18n-aria-label="编辑消息">${icon('pencil')}</button>`}</div>`}`;
       const label = !incoming && name ? `<div class="message-source">${icon('link')}${h(name)}</div>` : '';
       return `<div class="message user-message${incoming ? ' incoming-message' : ''}" data-message-id="${h(item.id)}"${readOnly ? '' : ' tabindex="0"'}>${header ? `${header.avatar}<div class="incoming-message-content">${header.meta}${content}</div>` : label + content}</div>`;
@@ -370,8 +371,7 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
     case 'executionPlan':
       return toolItem(item, t("执行计划"), 'file-code', `<div class="execution-plan">${item.explanation ? `<p>${h(item.explanation)}</p>` : ''}${(item.plan || []).map(step => `<div class="plan-step ${h(step.status)}">${step.status === 'completed' ? icon('check') : step.status === 'inProgress' ? '<span class="spinner"></span>' : ''}<span>${h(step.step)}</span></div>`).join('')}</div>`);
     case 'subAgentActivity': {
-      const labels = { started: t('已启动'), interacted: t('已交互'), interrupted: t('已中断'), completed: t('已完成') };
-      return agentActivity(item, `${h(labels[item.kind] || item.kind)} ${agentLink(item.agentThreadId, agents, item.agentPath)}`, { glyph: item.kind === 'completed' ? 'check' : 'git-fork' });
+      return agentActivity(item, `${h(outcomeLabel(item.kind))} ${agentLink(item.agentThreadId, agents, item.agentPath)}`, { glyph: item.kind === 'completed' ? 'check' : 'git-fork' });
     }
     case 'collabAgentToolCall':
       return collabItem(item, agents);
@@ -390,7 +390,7 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
       return `<div class="context-compaction" role="status">${running ? '<span class="spinner"></span>' : icon('check')}<span>${running ? t("正在压缩") : t("压缩完成")}</span>${timer}</div>`;
     }
     default:
-      return toolItem(item, item.type || t("会话记录"), 'file-code', `<pre>${h(JSON.stringify(item, null, 2))}</pre>`);
+      return toolItem(item, t("会话记录"), 'file-code', `<pre>${h(JSON.stringify(item, null, 2))}</pre>`);
   }
 }
 
@@ -403,8 +403,8 @@ export function turnFooter(turn, { busy = false, editing, settings } = {}) {
   const hasReply = turn.items.some(item => item.type === 'agentMessage');
   const regeneratable = hasReply || turn.items.some(item => item.type === 'userMessage');
   const menu = `<details class="action-menu turn-menu"><summary class="icon-button" aria-label="${t("本轮操作")}" data-tooltip="${t("本轮操作")}" data-i18n-aria-label="本轮操作" data-i18n-data-tooltip="本轮操作">${icon('ellipsis')}</summary><div class="menu-popup"><button data-copy-turn="${h(turn.id)}" ${hasReply ? '' : 'disabled'}>${icon('copy')}<span data-i18n="复制本轮全部回复">${t("复制本轮全部回复")}</span></button><button data-regenerate-turn="${h(turn.id)}" ${busy || editing || !regeneratable ? 'disabled' : ''}>${icon('refresh')}<span data-i18n="从本轮开头重新生成">${t("从本轮开头重新生成")}</span></button>${hasReply ? '' : `<button data-fork-turn="${h(turn.id)}" ${busy || editing?.saving ? 'disabled' : ''}>${icon('git-fork')}<span data-i18n="从本轮末尾分叉">${t("从本轮末尾分叉")}</span></button>`}</div></details>`;
-  const outcome = { completed: '', interrupted: t("已中断"), failed: t("执行未完成") }[turn.status] || '';
-  return `${turn.error ? `<div class="turn-error">${h(turn.error.message || turn.error)}</div>` : ''}${complete ? `<footer class="turn-footer" aria-label="${t("本轮统计和操作")}" data-i18n-aria-label="本轮统计和操作"><div class="turn-meta">${duration == null ? '' : `<span class="turn-duration" data-tooltip="${t("本轮用时")}" data-i18n-data-tooltip="本轮用时">${t("用时 {0}", formatDuration(duration))}</span>`}${metric ? `<span class="turn-tps" data-tooltip="${t("本轮已测回复平均速度{0}", metric.estimated ? t("（估算）") : '')}">${throughput.format(metric)}</span>` : ''}${completedAt}</div>${outcome ? `<span class="turn-outcome">${h(outcome)}</span>` : ''}${menu}</footer>` : ''}`;
+  const outcome = ['interrupted', 'failed'].includes(turn.status) ? outcomeLabel(turn.status) : '';
+  return `${turn.error ? `<div class="turn-error" title="${h(errorDetail(turn.error))}">${h(errorText(turn.error))}</div>` : ''}${complete ? `<footer class="turn-footer" aria-label="${t("本轮统计和操作")}" data-i18n-aria-label="本轮统计和操作"><div class="turn-meta">${duration == null ? '' : `<span class="turn-duration" data-tooltip="${t("本轮用时")}" data-i18n-data-tooltip="本轮用时">${t("用时 {0}", formatDuration(duration))}</span>`}${metric ? `<span class="turn-tps" data-tooltip="${t("本轮已测回复平均速度{0}", metric.estimated ? t("（估算）") : '')}">${throughput.format(metric)}</span>` : ''}${completedAt}</div>${outcome ? `<span class="turn-outcome">${h(outcome)}</span>` : ''}${menu}</footer>` : ''}`;
 }
 
 export function backgroundTasks(tasks) {
@@ -477,10 +477,9 @@ export function requestCards(requests) {
 
 export function machineCards(machines, pending = new Set()) {
   if (!machines.length) return `<p class="settings-note" data-i18n="暂无机器">${t("暂无机器")}</p>`;
-  const labels = { connected: t("已连接"), disconnected: t("未连接"), connecting: t("连接中"), reconnecting: t("正在重连"), error: t("连接出错") };
   return machines.map(machine => {
     const connecting = ['connected', 'connecting', 'reconnecting'].includes(machine.status);
     const disabled = pending.has(machine.id) ? 'disabled' : '';
-    return `<article class="machine-card"><div class="machine-card-heading">${icon(machine.transport === 'ssh' ? 'server' : 'monitor')}<strong>${h(machine.name)}</strong><span class="machine-card-status"><i class="status-dot ${h(machine.status)}"></i>${h(labels[machine.status] || machine.status)}</span></div><div class="machine-card-meta">${h(machine.transport === 'ssh' ? `${machine.user ? `${machine.user}@` : ''}${machine.host}${machine.port && machine.port !== 22 ? `:${machine.port}` : ''}` : t("本机"))}${machine.version ? ` · Codex ${h(machine.version)}` : ''}</div><div class="machine-card-actions"><button type="button" class="button subtle" data-machine-action="${connecting ? 'disconnect' : 'connect'}" data-machine-id="${h(machine.id)}" ${disabled}>${connecting ? t("断开连接") : t("连接")}</button><button type="button" class="button subtle" data-machine-action="reconnect" data-machine-id="${h(machine.id)}" ${disabled} data-i18n="重新连接">${t("重新连接")}</button><button type="button" class="button subtle" data-machine-find="${h(machine.id)}" data-i18n="查找会话">${t("查找会话")}</button><button type="button" class="button subtle" data-machine-edit="${h(machine.id)}" data-i18n="编辑">${t("编辑")}</button><button type="button" class="icon-button" data-machine-delete="${h(machine.id)}" aria-label="${t("移除 {0}", h(machine.name))}" data-tooltip="${t("移除机器配置")}" data-i18n-data-tooltip="移除机器配置">${icon('trash')}</button></div>${machine.error ? `<div class="machine-error">${h(machine.error)}</div>` : ''}</article>`;
+    return `<article class="machine-card"><div class="machine-card-heading">${icon(machine.transport === 'ssh' ? 'server' : 'monitor')}<strong>${h(machine.name)}</strong><span class="machine-card-status"><i class="status-dot ${h(machine.status)}"></i>${h(machineLabel(machine))}</span></div><div class="machine-card-meta">${h(machine.transport === 'ssh' ? `${machine.user ? `${machine.user}@` : ''}${machine.host}${machine.port && machine.port !== 22 ? `:${machine.port}` : ''}` : t("本机"))}${machine.version ? ` · Codex ${h(machine.version)}` : ''}</div><div class="machine-card-actions"><button type="button" class="button subtle" data-machine-action="${connecting ? 'disconnect' : 'connect'}" data-machine-id="${h(machine.id)}" ${disabled}>${connecting ? t("断开连接") : t("连接")}</button><button type="button" class="button subtle" data-machine-action="reconnect" data-machine-id="${h(machine.id)}" ${disabled} data-i18n="重新连接">${t("重新连接")}</button><button type="button" class="button subtle" data-machine-find="${h(machine.id)}" data-i18n="查找会话">${t("查找会话")}</button><button type="button" class="button subtle" data-machine-edit="${h(machine.id)}" data-i18n="编辑">${t("编辑")}</button><button type="button" class="icon-button" data-machine-delete="${h(machine.id)}" aria-label="${t("移除 {0}", h(machine.name))}" data-tooltip="${t("移除机器配置")}" data-i18n-data-tooltip="移除机器配置">${icon('trash')}</button></div>${machine.error ? `<div class="machine-error">${h(errorText(machine.errorDetail || machine.error))}</div>` : ''}</article>`;
   }).join('');
 }

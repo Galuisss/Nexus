@@ -1,6 +1,7 @@
-import { t, locale } from './i18n.js?v=158';
-import { api, threadPath } from './api.js?v=158';
-import { h } from './views.js?v=158';
+import { setFeedback } from './feedback.js?v=169';
+import { t, locale } from './i18n.js?v=169';
+import { api, threadPath } from './api.js?v=169';
+import { h } from './views.js?v=169';
 
 const $ = id => document.getElementById(`context-${id}`);
 const number = value => value == null ? '—' : value.toLocaleString(locale());
@@ -97,7 +98,7 @@ export class ContextPanel {
       $('export').disabled = false;
     } catch (error) {
       if (generation === this.generation) {
-        $('error').textContent = error.message;
+        setFeedback($('error'), error);
         $('error').hidden = false;
       }
     } finally {
@@ -200,7 +201,7 @@ export class ContextPanel {
     link.download = `context-${this.selection.threadId}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    this.toast(t("上下文数据已导出"));
+    this.toast("上下文数据已导出");
   }
 
   handleEvent(event) {

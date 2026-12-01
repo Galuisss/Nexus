@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote
 
@@ -376,7 +377,8 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         Start or resume a goal only when the user requests it. Agent mutations use automatic origin.
         """
         return await api.request(
-            "PUT", f"{_thread_path(machine_id, thread_id)}/goal",
+            "PUT",
+            f"{_thread_path(machine_id, thread_id)}/goal",
             json={**settings, "origin": "automatic"},
         )
 
@@ -384,7 +386,8 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
     async def resume_goal(machine_id: str, thread_id: str) -> dict[str, Any]:
         """Resume the native goal and its automatic continuation, on explicit user request."""
         return await api.request(
-            "POST", f"{_thread_path(machine_id, thread_id)}/goal/resume",
+            "POST",
+            f"{_thread_path(machine_id, thread_id)}/goal/resume",
             json={"origin": "automatic"},
         )
 
@@ -392,7 +395,8 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
     async def stop_goal(machine_id: str, thread_id: str) -> dict[str, Any]:
         """Pause the goal and interrupt the current turn, retaining the objective and usage."""
         return await api.request(
-            "POST", f"{_thread_path(machine_id, thread_id)}/goal/stop",
+            "POST",
+            f"{_thread_path(machine_id, thread_id)}/goal/stop",
             json={"origin": "automatic"},
         )
 
@@ -400,7 +404,8 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
     async def clear_goal(machine_id: str, thread_id: str) -> dict[str, Any]:
         """Remove a native goal on explicit user request; the current turn continues."""
         return await api.request(
-            "DELETE", f"{_thread_path(machine_id, thread_id)}/goal",
+            "DELETE",
+            f"{_thread_path(machine_id, thread_id)}/goal",
             json={"origin": "automatic"},
         )
 
@@ -408,6 +413,37 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
     async def get_thread_state(machine_id: str, thread_id: str) -> dict[str, Any]:
         """Read native model, reasoning effort, permissions, mode, and context token usage."""
         return await api.request("GET", f"{_thread_path(machine_id, thread_id)}/state")
+
+    @server.tool()
+    async def complete_agent_handoff(
+        machine_id: str, thread_id: str, ctx: Context
+    ) -> dict[str, Any]:
+        """Confirm that the root and its existing subagents have completed handoff for a pending lower limit.
+
+        Call from the root after handoff documents are ready, then finish the root turn.
+        Nexus waits for the entire tree to become idle before replacing its runtime.
+        """
+        if _caller_thread(ctx) != thread_id:
+            raise ToolError("交接完成须由主代理提交")
+        return await api.request(
+            "POST", f"{_thread_path(machine_id, thread_id)}/agent-control/handoff"
+        )
+
+    @server.tool()
+    async def agent_control_hook(
+        machine_id: str,
+        thread_id: str,
+        event: str,
+        tool_name: str = "",
+        tool_input: dict[str, Any] | None = None,
+    ) -> str:
+        """Internal Codex lifecycle hook for this conversation's agent-tree scheduling."""
+        result = await api.request(
+            "POST",
+            f"{_thread_path(machine_id, thread_id)}/agent-control/hook",
+            json={"event": event, "toolName": tool_name, "toolInput": tool_input},
+        )
+        return json.dumps(result, ensure_ascii=False)
 
     @server.tool()
     async def update_thread_settings(
@@ -448,6 +484,7 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         sandbox: str | None = None,
         effort: str | None = None,
         approval_policy: str | dict[str, Any] | None = None,
+        max_subagents: int | None = None,
     ) -> dict[str, Any]:
         """Create a Codex conversation in a directory. Omitted settings inherit shared Nexus and remote defaults."""
         return await api.request(
@@ -459,6 +496,7 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
                 sandbox=sandbox,
                 effort=effort,
                 approvalPolicy=approval_policy,
+                maxSubagents=max_subagents,
             ),
         )
 

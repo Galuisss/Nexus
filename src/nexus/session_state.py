@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+from .database import Database
+
 
 def is_subagent(thread: dict) -> bool:
     return isinstance(thread.get("source"), dict) and "subAgent" in thread["source"]
@@ -16,10 +18,23 @@ def thread_time(thread: dict, sort_key: str = "recency_at") -> int:
 
 
 class SessionState:
-    def __init__(self):
+    def __init__(self, database: Database | None = None):
+        self.database = database
+        self.last_models: dict[tuple[str, str], str] = {}
+        if database:
+            with database.lock, database.connection as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS thread_models (
+                    machine_id TEXT, thread_id TEXT, model TEXT NOT NULL,
+                    PRIMARY KEY (machine_id, thread_id)
+                )""")
+                self.last_models = {
+                    (row["machine_id"], row["thread_id"]): row["model"]
+                    for row in db.execute("SELECT * FROM thread_models")
+                }
         self.active_turns: dict[tuple[str, str], str] = {}
         self.observed_threads: set[tuple[str, str]] = set()
         self.recovering_turns: dict[tuple[str, str], str] = {}
+        self.retrying_turns: dict[tuple[str, str], dict] = {}
         self.thread_details: dict[tuple[str, str], dict] = {}
         self.fresh_threads: dict[tuple[str, str], dict] = {}
         self.thread_settings: dict[tuple[str, str], dict] = {}
@@ -28,12 +43,53 @@ class SessionState:
         self.goal_support: dict[tuple[str, str], bool] = {}
         self.compaction_ids: dict[tuple[str, str], set[str]] = {}
         self.compactions_loaded: set[tuple[str, str]] = set()
-        self.message_starts: dict[tuple[str, str, str], int] = {}
+        self.message_timings: dict[tuple[str, str, str], tuple[float, float] | None] = {}
         self.usage_bootstrapped: set[tuple[str, str]] = set()
 
     def apply(self, machine_id: str, method: str, params: dict) -> None:
         thread_id = params.get("threadId") or params.get("thread", {}).get("id")
         key = (machine_id, thread_id)
+        if method == "nexus/upstream/changed":
+            if params.get("error"):
+                self.retrying_turns[key] = {"turnId": params["turnId"], **params["error"]}
+            else:
+                self.retrying_turns.pop(key, None)
+        elif method == "error":
+            if params.get("willRetry"):
+                previous = self.retrying_turns.get(key, {})
+                if previous.get("turnId") != params.get("turnId"):
+                    previous = {}
+                self.retrying_turns[key] = {
+                    **previous,
+                    **params.get("error", {}),
+                    "turnId": params.get("turnId"),
+                }
+            else:
+                self.retrying_turns.pop(key, None)
+        elif (
+            method
+            in {
+                "turn/started",
+                "turn/completed",
+                "thread/closed",
+                "thread/archived",
+                "thread/deleted",
+                "thread/reverted",
+            }
+            or (
+                method in {"item/started", "item/completed"}
+                and params["item"]["type"] in {"agentMessage", "reasoning"}
+            )
+            or method
+            in {
+                "item/agentMessage/delta",
+                "item/reasoning/summaryTextDelta",
+                "item/reasoning/textDelta",
+            }
+        ):
+            self.retrying_turns.pop(key, None)
+        if method == "thread/status/changed" and params["status"].get("type") != "active":
+            self.retrying_turns.pop(key, None)
         # thread/started is broadcast to other connections as well. Only our
         # successful start/resume/fork response establishes an observation.
         if method == "turn/started":
@@ -95,6 +151,10 @@ class SessionState:
         if method == "thread/deleted":
             self.goals.pop(key, None)
             self.goal_support.pop(key, None)
+            self.last_models.pop(key, None)
+            if self.database:
+                with self.database.lock, self.database.connection as db:
+                    db.execute("DELETE FROM thread_models WHERE machine_id=? AND thread_id=?", key)
         if key in self.fresh_threads and method in {"turn/started", "turn/completed"}:
             fresh = self.fresh_threads[key]
             turns = fresh["turns"]
@@ -114,6 +174,8 @@ class SessionState:
             self.recovering_turns.pop(key, None)
 
     def remember_thread(self, machine_id: str, thread: dict) -> None:
+        if thread.get("status", {}).get("type") in {"idle", "notLoaded", "systemError"}:
+            self.retrying_turns.pop((machine_id, thread["id"]), None)
         details = self.thread_details.setdefault((machine_id, thread["id"]), {})
         thread["lastCompletedAt"] = max(
             details.get("lastCompletedAt") or 0, thread.get("lastCompletedAt") or 0
@@ -139,6 +201,11 @@ class SessionState:
                 self.active_turns[(machine_id, thread_id)] = turn["id"]
             elif self.active_turns.get((machine_id, thread_id)) == turn["id"]:
                 self.active_turns.pop((machine_id, thread_id))
+            if (
+                turn.get("status") != "inProgress"
+                and self.retrying_turns.get((machine_id, thread_id), {}).get("turnId") == turn["id"]
+            ):
+                self.retrying_turns.pop((machine_id, thread_id))
 
     def remember_settings(self, key: tuple[str, str], source: dict, initial: bool = False) -> None:
         settings = self.thread_settings.setdefault(key, {})
@@ -157,7 +224,21 @@ class SessionState:
             if source_field in source and (not initial or field not in settings):
                 settings[field] = deepcopy(source[source_field])
 
+    def remember_prefill_model(self, key: tuple[str, str], model: str) -> None:
+        if model != self.last_models.get(key):
+            self.last_models[key] = model
+            if self.database:
+                with self.database.lock, self.database.connection as db:
+                    db.execute(
+                        """INSERT INTO thread_models VALUES (?, ?, ?)
+                        ON CONFLICT(machine_id, thread_id) DO UPDATE SET model=excluded.model""",
+                        (*key, model),
+                    )
+
     def clear_machine(self, machine_id: str) -> None:
+        self.retrying_turns = {
+            key: value for key, value in self.retrying_turns.items() if key[0] != machine_id
+        }
         self.goals = {key: value for key, value in self.goals.items() if key[0] != machine_id}
         self.goal_support = {
             key: value for key, value in self.goal_support.items() if key[0] != machine_id
@@ -179,13 +260,19 @@ class SessionState:
             key: value for key, value in self.compaction_ids.items() if key[0] != machine_id
         }
         self.compactions_loaded = {key for key in self.compactions_loaded if key[0] != machine_id}
-        self.message_starts = {
-            key: value for key, value in self.message_starts.items() if key[0] != machine_id
+        self.message_timings = {
+            key: value for key, value in self.message_timings.items() if key[0] != machine_id
         }
         self.usage_bootstrapped = {key for key in self.usage_bootstrapped if key[0] != machine_id}
 
     def forget_machine(self, machine_id: str) -> None:
         self.clear_machine(machine_id)
+        self.last_models = {
+            key: model for key, model in self.last_models.items() if key[0] != machine_id
+        }
+        if self.database:
+            with self.database.lock, self.database.connection as db:
+                db.execute("DELETE FROM thread_models WHERE machine_id=?", (machine_id,))
         self.recovering_turns = {
             key: turn for key, turn in self.recovering_turns.items() if key[0] != machine_id
         }
@@ -208,6 +295,7 @@ class SessionState:
                 thread["archived"] = bool(params.get("archived"))
                 self.remember_thread(machine_id, thread)
         if method == "turn/start" and result.get("turn"):
+            self.retrying_turns.pop(key, None)
             if params.get("summary") is not None:
                 self.remember_settings(key, {"summary": params["summary"]})
             self.active_turns[(machine_id, params["threadId"])] = result["turn"]["id"]

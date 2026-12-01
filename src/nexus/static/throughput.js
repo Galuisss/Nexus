@@ -18,10 +18,10 @@ function trimSamples(samples, now) {
   while (samples.length > 1 && samples[1].at <= now - windowMs) samples.shift();
 }
 
-export function finish(item, now = performance.now()) {
+export function finish(item) {
   if (!item._throughput?.active) return;
   item._throughput.active = false;
-  item._throughput.durationMs = now - item._throughput.firstAt;
+  item._throughput.durationMs = item._throughput.samples.at(-1).at - item._throughput.firstAt;
 }
 
 export function live(turn, now = performance.now()) {

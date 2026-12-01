@@ -6,6 +6,7 @@ import asyncio
 import base64
 import errno
 import fcntl
+import json
 import os
 import pty
 import pwd
@@ -15,16 +16,17 @@ import struct
 import sys
 import termios
 import time
-from collections import deque
 from contextlib import suppress
+from pathlib import Path
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from .errors import NexusError
 from .ssh import SSH_OPTIONS, ssh_target
+from .terminal_emulator import TerminalEmulator
+from .terminal_history import PAGE_BYTES, TerminalHistory
 
-HISTORY_BYTES = 2 * 1024 * 1024
 PENDING_BYTES = 256 * 1024
 
 
@@ -36,8 +38,17 @@ class TerminalRequest(BaseModel):
 
 
 class Terminal:
-    def __init__(self, machine_id: str, cwd: str, request: TerminalRequest, number: int):
-        self.id = uuid4().hex
+    def __init__(
+        self,
+        machine_id: str,
+        cwd: str,
+        request: TerminalRequest,
+        number: int,
+        directory: Path | None = None,
+        terminal_id: str | None = None,
+        emulator: TerminalEmulator | None = None,
+    ):
+        self.id = terminal_id or uuid4().hex
         self.machine_id = machine_id
         self.cwd = cwd
         self.thread_id = request.thread_id
@@ -48,14 +59,21 @@ class Terminal:
         self.process = None
         self.fd = None
         self.reader = False
-        self.history = deque()
-        self.offset = 0
+        self.directory = directory
+        self.history = TerminalHistory(
+            directory / f"{self.id}.log" if directory else None, self.cols, self.rows
+        )
+        self.offset = self.history.size
+        self.emulator = emulator or TerminalEmulator()
+        self.emulator_open = False
+        self.emulator_lock = asyncio.Lock()
+        self.exit_code = None
         self.clients = {}
         self.changed = asyncio.Event()
         self.watcher = None
 
     def view(self) -> dict:
-        code = self.process.returncode
+        code = self.process.returncode if self.process else self.exit_code
         return {
             "id": self.id,
             "machineId": self.machine_id,
@@ -69,14 +87,65 @@ class Terminal:
             "rows": self.rows,
         }
 
+    def save(self):
+        if self.directory:
+            path = self.directory / f"{self.id}.json"
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps({**self.view(), "number": self.number}) + "\n")
+            temporary.replace(path)
+
+    @classmethod
+    def restore(cls, directory: Path, saved: dict, emulator: TerminalEmulator) -> Terminal:
+        request = TerminalRequest(
+            cwd=saved["cwd"], threadId=saved["threadId"], cols=saved["cols"], rows=saved["rows"]
+        )
+        terminal = cls(
+            saved["machineId"],
+            saved["cwd"],
+            request,
+            saved["number"],
+            directory,
+            saved["id"],
+            emulator,
+        )
+        terminal.created_at = saved["createdAt"]
+        terminal.exit_code = saved["exitCode"] if saved["exitCode"] is not None else -signal.SIGHUP
+        terminal.save()
+        return terminal
+
     def notify(self):
         self.changed.set()
         self.changed = asyncio.Event()
 
     def resize(self, cols: int, rows: int):
+        changed = (cols, rows) != (self.cols, self.rows)
         self.cols, self.rows = cols, rows
         if self.fd is not None:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        if changed:
+            self.history.resize(cols, rows)
+            if self.emulator_open:
+                self.emulator.send("resize", id=self.id, cols=cols, rows=rows)
+            self.save()
+
+    async def _ensure_emulator(self):
+        async with self.emulator_lock:
+            if self.emulator_open:
+                return
+            await self.emulator.start()
+            opening = self.emulator.enqueue(
+                "open",
+                id=self.id,
+                path=str(self.history.path),
+                offset=self.offset,
+                sizes=list(self.history.sizes),
+            )
+            self.emulator_open = True
+            try:
+                await opening
+            except BaseException:
+                self.emulator_open = False
+                raise
 
     def _reading(self):
         if self.fd is None:
@@ -102,10 +171,12 @@ class Terminal:
         if not data:
             self._close_fd()
             return
-        self.history.append((self.offset, data))
-        self.offset += len(data)
-        while self.history and self.offset - self.history[0][0] > HISTORY_BYTES:
-            self.history.popleft()
+        self.history.append(data)
+        self.offset = self.history.size
+        if self.emulator_open:
+            self.emulator.send(
+                "write", id=self.id, offset=self.offset, data=base64.b64encode(data).decode()
+            )
         self.notify()
         self._reading()
 
@@ -117,6 +188,7 @@ class Terminal:
             self.reader = False
 
     async def start(self, argv: list[str], env: dict, local: bool):
+        await self._ensure_emulator()
         master, slave = pty.openpty()
         self.fd = master
         self.resize(self.cols, self.rows)
@@ -140,6 +212,7 @@ class Terminal:
             os.close(slave)
         os.set_blocking(master, False)
         self._reading()
+        self.save()
 
     async def watch(self, events):
         await self.process.wait()
@@ -150,6 +223,8 @@ class Terminal:
             if before == self.offset:
                 break
         self._close_fd()
+        self.exit_code = self.process.returncode
+        self.save()
         self.notify()
         await events.publish(self.machine_id, "nexus/terminal/updated", {"terminal": self.view()})
 
@@ -171,7 +246,7 @@ class Terminal:
 
     async def close(self):
         self._close_fd()
-        if self.process.returncode is None:
+        if self.process and self.process.returncode is None:
             with suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGHUP)
             try:
@@ -182,42 +257,65 @@ class Terminal:
                 await self.process.wait()
         if self.watcher:
             await self.watcher
+        self.save()
 
-    async def stream(self, websocket, after: int):
+    async def history_page(self, after: int | None, before: int | None) -> dict:
+        end = min(self.offset, before if before is not None else self.offset)
+        start = min(end, after) if after is not None else max(0, end - PAGE_BYTES)
+        end = min(end, start + PAGE_BYTES)
+        await self._ensure_emulator()
+        prefix = await self.emulator.request(
+            "history", id=self.id, offset=start, sizes=list(self.history.sizes)
+        )
+        return {
+            "start": start,
+            "end": end,
+            "data": base64.b64encode(self.history.read(start, end)).decode(),
+            "prefix": prefix["data"],
+            "cols": prefix["cols"],
+            "rows": prefix["rows"],
+            "sizes": [size for size in self.history.sizes if start < size["offset"] <= end],
+        }
+
+    async def stream(self, websocket):
         token = uuid4().hex
-        first = self.history[0][0] if self.history else self.offset
-        reset = not first <= after <= self.offset
-        cursor = first if reset else after
+        await self._ensure_emulator()
+        snapshot = await self.emulator.request("snapshot", id=self.id)
+        cursor = snapshot["offset"]
         await websocket.send_json(
             {
                 "type": "ready",
-                "reset": reset,
+                "reset": True,
                 "offset": cursor,
-                "end": self.offset,
-                "cols": self.cols,
-                "rows": self.rows,
+                "end": cursor,
+                "cols": snapshot["cols"],
+                "rows": snapshot["rows"],
+                "start": 0,
             }
         )
         self.clients[token] = cursor
 
         async def output():
             nonlocal cursor
+            await websocket.send_json(
+                {"type": "output", "offset": cursor, "data": snapshot["data"]}
+            )
             while True:
                 changed = self.changed
-                for start, data in list(self.history):
-                    end = start + len(data)
-                    if end <= cursor:
-                        continue
+                while cursor < self.offset:
+                    end = min(self.offset, cursor + 65536)
+                    data = self.history.read(cursor, end)
                     await websocket.send_json(
                         {
                             "type": "output",
                             "offset": end,
-                            "data": base64.b64encode(data[max(0, cursor - start) :]).decode(),
+                            "data": base64.b64encode(data).decode(),
                         }
                     )
                     cursor = end
-                if self.process.returncode is not None:
-                    await websocket.send_json({"type": "exit", "exitCode": self.process.returncode})
+                code = self.view()["exitCode"]
+                if code is not None:
+                    await websocket.send_json({"type": "exit", "exitCode": code})
                     return
                 await changed.wait()
 
@@ -253,9 +351,15 @@ class Terminal:
 
 
 class Terminals:
-    def __init__(self, machine, files, events):
+    def __init__(self, machine, files, events, directory: Path):
         self.machine, self.files, self.events = machine, files, events
-        self.items: dict[str, Terminal] = {}
+        self.directory = directory / "terminals"
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.emulator = TerminalEmulator()
+        self.items = {
+            path.stem: Terminal.restore(self.directory, json.loads(path.read_text()), self.emulator)
+            for path in sorted(self.directory.glob("*.json"))
+        }
         self.lock = asyncio.Lock()
 
     def get(self, terminal_id: str) -> Terminal:
@@ -264,7 +368,10 @@ class Terminals:
         return self.items[terminal_id]
 
     def list(self) -> list[dict]:
-        return [terminal.view() for terminal in self.items.values()]
+        return [
+            terminal.view()
+            for terminal in sorted(self.items.values(), key=lambda terminal: terminal.created_at)
+        ]
 
     async def create(self, machine_id: str, request: TerminalRequest) -> dict:
         async with self.lock:
@@ -278,12 +385,15 @@ class Terminals:
                         and terminal.thread_id == request.thread_id
                     ):
                         return terminal.view()
+            await self.emulator.start()
             cwd = str(await self.files.resolve_path(machine_id, request.cwd))
             used = {terminal.number for terminal in self.items.values()}
             number = 1
             while number in used:
                 number += 1
-            terminal = Terminal(machine_id, cwd, request, number)
+            terminal = Terminal(
+                machine_id, cwd, request, number, self.directory, emulator=self.emulator
+            )
             remote = machine.get("transport") == "ssh"
             if remote:
                 script = f'cd -- {shlex.quote(cwd)} && exec "${{SHELL:-/bin/bash}}" -il'
@@ -303,6 +413,8 @@ class Terminals:
             try:
                 await terminal.start(argv, {**os.environ, "TERM": "xterm-256color"}, not remote)
             except OSError as exc:
+                terminal.history.delete()
+                (self.directory / f"{terminal.id}.json").unlink(missing_ok=True)
                 raise NexusError(str(exc), status_code=502) from exc
             self.items[terminal.id] = terminal
             terminal.watcher = asyncio.create_task(terminal.watch(self.events))
@@ -315,6 +427,10 @@ class Terminals:
         terminal = self.get(terminal_id)
         # Keep the binding until shutdown finishes so a concurrent open reuses it.
         await terminal.close()
+        if terminal.emulator_open:
+            await self.emulator.request("dispose", id=terminal.id)
+        terminal.history.delete()
+        (self.directory / f"{terminal.id}.json").unlink()
         self.items.pop(terminal_id, None)
         await self.events.publish(
             terminal.machine_id, "nexus/terminal/deleted", {"terminalId": terminal_id}
@@ -323,8 +439,12 @@ class Terminals:
     async def close(self, machine_id: str | None = None):
         await asyncio.gather(
             *(
-                self.delete(terminal.id)
+                terminal.close()
                 for terminal in list(self.items.values())
                 if machine_id is None or terminal.machine_id == machine_id
             )
         )
+        if machine_id is None:
+            for terminal in self.items.values():
+                terminal.history.close()
+            await self.emulator.close()

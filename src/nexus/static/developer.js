@@ -1,7 +1,8 @@
-import { t } from './i18n.js?v=158';
-import { api, threadPath } from './api.js?v=158';
-import { icon } from './icons.js?v=158';
-import { h } from './views.js?v=158';
+import { setFeedback } from './feedback.js?v=169';
+import { t } from './i18n.js?v=169';
+import { api, threadPath } from './api.js?v=169';
+import { icon } from './icons.js?v=169';
+import { h } from './views.js?v=169';
 
 const $ = id => document.getElementById(`developer-${id}`);
 
@@ -47,8 +48,8 @@ export class DeveloperPanel {
         : button.dataset.copyDeveloper === 'custom' ? this.data.customInstructions : message.text;
       try {
         await navigator.clipboard.writeText(text);
-        toast(button.dataset.copyTool !== undefined ? t("工具定义已复制") : t("指令已复制"));
-      } catch (error) { toast(error.message, true); }
+        toast(button.dataset.copyTool !== undefined ? "工具定义已复制" : "指令已复制");
+      } catch (error) { toast(error, true); }
     });
   }
 
@@ -109,7 +110,7 @@ export class DeveloperPanel {
       }
     } catch (error) {
       if (generation === this.generation) {
-        $('error').textContent = error.message;
+        setFeedback($('error'), error);
         $('error').hidden = false;
       }
     } finally {

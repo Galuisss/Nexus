@@ -83,7 +83,7 @@ class FileTransfers:
             else:
                 await asyncio.to_thread(Path(target).touch, exist_ok=False)
         except FileExistsError as exc:
-            raise NexusError(f"名称已存在：{target}", status_code=409) from exc
+            raise NexusError("名称已存在：{0}", status_code=409, values=(str(target),)) from exc
         except FileNotFoundError as exc:
             raise NexusError(str(exc), status_code=404) from exc
         except PermissionError as exc:
@@ -118,7 +118,7 @@ class FileTransfers:
                 def move():
                     destination = Path(target)
                     if destination.exists() or destination.is_symlink():
-                        raise NexusError(f"名称已存在：{target}", status_code=409)
+                        raise NexusError("名称已存在：{0}", status_code=409, values=(str(target),))
                     Path(source).rename(destination)
 
                 await asyncio.to_thread(move)
@@ -180,7 +180,9 @@ class FileTransfers:
 
     async def require_directory(self, machine: dict, value: str) -> None:
         path = absolute_path(value)
-        not_directory = NexusError(f"项目路径不是文件夹：{value}", code="not_directory")
+        not_directory = NexusError(
+            "项目路径不是文件夹：{0}", code="not_directory", values=(str(value),)
+        )
         if machine.get("transport") == "ssh":
             script = 'if test -d "$1"; then printf 1; elif test -e "$1" || test -L "$1"; then printf file; fi'
             exists = await self._shell(
@@ -203,7 +205,10 @@ class FileTransfers:
                 exists = True
         if not exists:
             raise NexusError(
-                f"项目目录不存在：{value}", code="directory_not_found", status_code=404
+                "项目目录不存在：{0}",
+                code="directory_not_found",
+                status_code=404,
+                values=(str(value),),
             )
 
     async def create_directory(self, machine: dict, value: str) -> None:
@@ -349,7 +354,7 @@ class FileTransfers:
                 for name in names:
                     target = folder / name
                     if target.exists() or target.is_symlink():
-                        raise NexusError(f"文件已存在：{target}", status_code=409)
+                        raise NexusError("文件已存在：{0}", status_code=409, values=(str(target),))
 
     async def _put(self, source: Path, machine: dict, destination: str, recursive: bool) -> None:
         if machine.get("transport") == "ssh":
@@ -396,7 +401,9 @@ class FileTransfers:
                     else:
                         local = Path(source)
                     if not local.is_file() and not (recursive and local.is_dir()):
-                        raise NexusError(f"无法读取文件：{source}；目录传输需启用 recursive")
+                        raise NexusError(
+                            "无法读取文件：{0}；目录传输需启用 recursive", values=(str(source),)
+                        )
                     files.append(local)
                 await self._prepare(target_machine, directory, names, overwrite)
                 result = []

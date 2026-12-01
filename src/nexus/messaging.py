@@ -68,14 +68,18 @@ class AgentMessaging:
             await service.list_threads(machine_id, {"scope": "loaded"})
             found = await matches()
         if not found:
-            raise NexusError(f"找不到 bot {identifier}", status_code=404)
+            raise NexusError("找不到 bot {0}", status_code=404, values=(identifier,))
         if len(found) > 1:
             candidates = [self.address(*key) for key in sorted(found)]
             names = ", ".join(f"{item['machineId']}/{item['threadId']}" for item in candidates)
             raise NexusError(
-                f"ID {identifier} 对应多个会话，请指定机器或完整 ID：{names}",
+                "ID {0} 对应多个会话，请指定机器或完整 ID：{1}",
                 status_code=409,
                 data={"candidates": candidates},
+                values=(
+                    identifier,
+                    names,
+                ),
             )
         return self.address(*next(iter(found)))
 
@@ -300,7 +304,15 @@ class AgentMessaging:
         data, errors = [], []
         for recipient, result in zip(recipients, results):
             if isinstance(result, Exception):
-                errors.append({**recipient, "error": str(result)})
+                errors.append(
+                    {
+                        **recipient,
+                        "error": str(result),
+                        "errorDetail": result.detail()
+                        if isinstance(result, NexusError)
+                        else {"message": str(result)},
+                    }
+                )
             else:
                 data.append(result)
         result = {"senderBotId": sender, "data": data, "errors": errors}

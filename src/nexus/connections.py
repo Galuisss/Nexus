@@ -49,7 +49,11 @@ class MachineConnections:
             return await self._connect(machine_id)
         except TimeoutError as exc:
             error = NexusError("连接机器超时", status_code=504)
-            self.status[machine_id] = {"status": "reconnecting", "error": str(error)}
+            self.status[machine_id] = {
+                "status": "reconnecting",
+                "error": str(error),
+                "errorDetail": error.detail(),
+            }
             await self.service._machine_event(machine_id)
             self._schedule_reconnect(machine_id)
             raise error from exc
@@ -95,12 +99,19 @@ class MachineConnections:
                 self.connections.pop(machine_id, None)
                 await connection.close()
                 await self.service._clear_requests(machine_id)
-                self.status[machine_id] = {"status": "reconnecting", "error": str(exc)}
+                self.status[machine_id] = {
+                    "status": "reconnecting",
+                    "error": str(exc),
+                    "errorDetail": exc.detail()
+                    if isinstance(exc, NexusError)
+                    else {"message": str(exc)},
+                }
                 await self.service._machine_event(machine_id)
                 if not isinstance(exc, asyncio.CancelledError):
                     self._schedule_reconnect(machine_id)
                 raise
             self.status[machine_id] = {"status": "connected", "version": connection.version}
+            self.service.agent_limits.connected(machine_id)
             self.service._start_project_index(machine_id)
             self.service.search_sync.wake(machine_id)
             self.service.history_watch.start(machine_id)

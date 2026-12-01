@@ -1,13 +1,14 @@
-import { t } from './i18n.js?v=158';
-import { api, query } from './api.js?v=158';
-import { fileUrl, filePreviewUrl, localFilePath } from './files.js?v=158';
-import { icon } from './icons.js?v=158';
-import { h } from './views.js?v=158';
-import { markdown } from './markdown.js?v=158';
-import { mountMermaid } from './mermaid.js?v=158';
-import { setupMachineFilter } from './machine-filter.js?v=158';
-import { showContextMenu } from './context-menu.js?v=158';
-import { PDFPreview } from './pdf-viewer.js?v=158';
+import { setFeedback } from './feedback.js?v=169';
+import { t } from './i18n.js?v=169';
+import { api, query, responseError } from './api.js?v=169';
+import { fileUrl, filePreviewUrl, localFilePath } from './files.js?v=169';
+import { icon } from './icons.js?v=169';
+import { h } from './views.js?v=169';
+import { markdown } from './markdown.js?v=169';
+import { mountMermaid } from './mermaid.js?v=169';
+import { setupMachineFilter } from './machine-filter.js?v=169';
+import { showContextMenu } from './context-menu.js?v=169';
+import { PDFPreview } from './pdf-viewer.js?v=169';
 
 const $ = id => document.getElementById(id);
 const imagePattern = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
@@ -153,7 +154,7 @@ export class FileBrowser {
       if (file) {
         if (file.isDirectory) items.push(['terminal', t("打开终端"), async () => {
           try { await this.onOpenTerminal(machineId, file.path); }
-          catch (error) { this.toast(error.message, true); }
+          catch (error) { this.toast(error, true); }
         }]);
         items.push(['pencil', t("重命名"), () => this.rename(file)]);
       } else if (path && this.paths.get(machineId) === path && !this.loading) {
@@ -267,7 +268,7 @@ export class FileBrowser {
 
   canLeave() {
     if (this.saving) {
-      this.toast(t("正在保存文件"));
+      this.toast("正在保存文件");
       return false;
     }
     return !this.dirty || window.confirm(t("放弃当前文件未保存的修改？"));
@@ -292,15 +293,15 @@ export class FileBrowser {
     this.updateEditorControls();
     const editor = $('files-preview-content').querySelector('.files-editor');
     if (editor) editor.readOnly = true;
-    $('files-edit-error').hidden = true;
     try {
       await api(`/machines/${encodeURIComponent(this.machineId)}/files/text`, {
         method: 'PUT', body: { path: this.file.path, content, originalContent: this.text },
       });
       this.text = content;
-      this.toast(t("文件已保存"));
+      $('files-edit-error').hidden = true;
+      this.toast("文件已保存");
     } catch (error) {
-      $('files-edit-error').textContent = error.message;
+      setFeedback($('files-edit-error'), error);
       $('files-edit-error').hidden = false;
     } finally {
       this.saving = false;
@@ -485,7 +486,7 @@ export class FileBrowser {
       const replacePreview = this.path !== location.path || (this.file?.path || null) !== location.file || Boolean(direction) || (reload && !this.editing);
       if (file && replacePreview) {
         try { preview = await this.readPreview(machineId, file, abort.signal); }
-        catch (error) { preview = { kind: 'error', message: error.message }; }
+        catch (error) { preview = { kind: 'error', message: error }; }
       }
       if (generation !== this.navigation) return false;
       if (replacePreview && !this.canLeave()) {
@@ -524,7 +525,7 @@ export class FileBrowser {
       return true;
     } catch (error) {
       if (generation !== this.navigation) return false;
-      $('files-error').textContent = error.message;
+      setFeedback($('files-error'), error);
       $('files-error').hidden = false;
       return false;
     } finally {
@@ -568,10 +569,7 @@ export class FileBrowser {
     const isPdf = /\.pdf$/i.test(file.name);
     if (!isImage && !isPdf && file.size > maxTextPreviewSize) return { kind: 'download', message: t("文件超过 2 MiB") };
     const response = await fetch(fileUrl(machineId, file.path, isImage), { signal, cache: 'no-store' });
-    if (!response.ok) {
-      const payload = await response.json();
-      throw new Error(payload.error?.message || t("无法读取文件"));
-    }
+    if (!response.ok) throw await responseError(response);
     if (!isImage && !isPdf && Number(response.headers.get('Content-Length')) > maxTextPreviewSize) {
       await response.body.cancel();
       return { kind: 'download', message: t("文件超过 2 MiB") };
@@ -628,9 +626,9 @@ export class FileBrowser {
       $('files-preview-mode').hidden = !markdownPattern.test(file.name);
       this.renderText();
     } else if (preview.kind === 'download') {
-      this.renderDownload(preview.message);
+      this.renderDownload(errorText(preview.message));
     } else {
-      content.innerHTML = `<div class="files-preview-error" role="alert">${h(preview.message)}</div>`;
+      content.innerHTML = `<div class="files-preview-error" role="alert">${h(errorText(preview.message))}</div>`;
     }
   }
 

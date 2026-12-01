@@ -31,6 +31,7 @@ from .files import FileCreate, FileRename, TextFileEdit, file_info
 from .mcp_server import create_mcp_server
 from .messaging import bot_id
 from .network import entry_urls, https_url
+from .responses_socket import proxy_websocket
 from .terminals import TerminalRequest
 
 
@@ -78,12 +79,7 @@ def create_app(
 
     @app.exception_handler(NexusError)
     async def handle_nexus_error(request: Request, error: NexusError):
-        detail = {"message": str(error)}
-        if error.code is not None:
-            detail["code"] = error.code
-        if error.data is not None:
-            detail["data"] = error.data
-        return JSONResponse({"error": detail}, status_code=error.status_code)
+        return JSONResponse({"error": error.detail()}, status_code=error.status_code)
 
     @app.get("/api/config")
     async def config():
@@ -107,8 +103,8 @@ def create_app(
         return await service.tool_context.proxy(token, path, request)
 
     @app.websocket("/api/tool-context/{token}/{path:path}")
-    async def tool_context_http_transport(websocket: WebSocket, token: str, path: str):
-        await websocket.send_denial_response(Response(status_code=426))
+    async def tool_context_websocket(websocket: WebSocket, token: str, path: str):
+        await proxy_websocket(service.tool_context, websocket, token, path)
 
     @app.get("/api/session-defaults")
     async def session_defaults():
@@ -293,8 +289,19 @@ def create_app(
     async def delete_terminal(terminal_id: str):
         await service.terminals.delete(terminal_id)
 
+    @app.get("/api/terminals/{terminal_id}/history")
+    async def terminal_history(
+        terminal_id: str,
+        after: int | None = Query(default=None, ge=0),
+        before: int | None = Query(default=None, ge=0),
+    ):
+        terminal = service.terminals.get(terminal_id)
+        return JSONResponse(
+            await terminal.history_page(after, before), headers={"Cache-Control": "no-store"}
+        )
+
     @app.websocket("/api/terminals/{terminal_id}/stream")
-    async def terminal_stream(websocket: WebSocket, terminal_id: str, after: int = 0):
+    async def terminal_stream(websocket: WebSocket, terminal_id: str):
         try:
             terminal = service.terminals.get(terminal_id)
         except NexusError:
@@ -302,7 +309,7 @@ def create_app(
             return
         await websocket.accept()
         try:
-            await terminal.stream(websocket, after)
+            await terminal.stream(websocket)
         except WebSocketDisconnect:
             pass
         finally:
@@ -491,6 +498,12 @@ def create_app(
             params["config"] = {**(params.get("config") or {}), "model_reasoning_effort": effort}
         await service.apply_session_defaults(machine_id, params)
         result = await service.rpc(machine_id, "thread/start", params)
+        if "maxSubagents" in body or not (body.get("config") or {}).get(
+            "agents.max_concurrent_threads_per_session"
+        ):
+            service.agent_limits.creation_override(
+                machine_id, result["thread"]["id"], body.get("maxSubagents")
+            )
         result["thread"]["botId"] = bot_id(result["thread"]["id"])
         await service.add_project(machine_id, result["thread"]["cwd"])
         if name:
@@ -536,6 +549,7 @@ def create_app(
     @app.delete("/api/machines/{machine_id}/threads/{thread_id}/goal")
     async def clear_goal(machine_id: str, thread_id: str, body: dict = Body(default={})):
         async with service.turn_locks[(machine_id, thread_id)]:
+            service.agent_limits.goal_changed(machine_id, thread_id)
             return await service.rpc(
                 machine_id,
                 "thread/goal/clear",
@@ -545,6 +559,27 @@ def create_app(
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/state")
     async def thread_state(machine_id: str, thread_id: str):
         return await service.thread_state(machine_id, thread_id)
+
+    @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/hook")
+    async def agent_control_hook(machine_id: str, thread_id: str, body: dict = Body(...)):
+        return await service.agent_limits.hook(
+            machine_id,
+            thread_id,
+            body["event"],
+            body.get("toolName", ""),
+            body.get("toolInput"),
+        )
+
+    @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/handoff")
+    async def complete_agent_handoff(machine_id: str, thread_id: str):
+        return await service.agent_limits.complete(machine_id, thread_id)
+
+    @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/resume")
+    async def resume_agent_tree(machine_id: str, thread_id: str):
+        key, _ = await service.agent_limits.ensure(machine_id, thread_id)
+        if key[1] != thread_id:
+            raise NexusError("请先恢复主代理", status_code=409)
+        return await service.send_message(machine_id, thread_id, {"input": [], "actor": "human"})
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/developer-inputs")
     async def thread_developer_inputs(machine_id: str, thread_id: str, preview: bool = False):

@@ -1,6 +1,7 @@
-import { api, query, threadPath } from './api.js?v=158';
-import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=158';
-import * as throughput from './throughput.js?v=158';
+import { errorText } from './feedback.js?v=169';
+import { api, query, threadPath } from './api.js?v=169';
+import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=169';
+import * as throughput from './throughput.js?v=169';
 
 // Each pane owns a controller; selection changes and history invalidation
 // discard pending reads without changing drafts or other pane state.
@@ -16,7 +17,7 @@ export class ConversationController {
     this.invalidate();
     this.selection = selection;
     this.turns = [];
-    this.retryingTurnId = null;
+    this.retrying = null;
     this.compactions = null;
     this.settings = {};
     this.goal = null;
@@ -31,6 +32,11 @@ export class ConversationController {
   }
 
   get path() { return threadPath(this.selection.machineId, this.selection.threadId); }
+
+  get retryLabel() {
+    if (!this.retrying) return '';
+    return errorText(this.retrying, { retrying: true });
+  }
 
   get visibleTurns() {
     const turns = [...this.turns];
@@ -83,15 +89,16 @@ export class ConversationController {
       const result = await api(`${this.path}/snapshot${query({ limit: Math.max(30, this.turns.length) })}`);
       if (generation !== this.generation) return;
       const settingsChanged = JSON.stringify(this.settings) !== JSON.stringify(result.settings);
+      const retryingChanged = JSON.stringify(this.retrying) !== JSON.stringify(result.retrying ?? null);
       this.settings = result.settings;
+      this.retrying = result.retrying ?? null;
       this.goal = result.goal ?? null;
       this.goalSupported = result.goalSupported !== false;
       const previous = new Map(this.turns.map(turn => [turn.id, turn]));
       const turns = [...result.data].reverse().map(turn => mergeTurn(previous.get(turn.id), turn));
-      changed = settingsChanged || result.nextCursor !== this.cursor || turns.length !== this.turns.length
+      changed = settingsChanged || retryingChanged || result.nextCursor !== this.cursor || turns.length !== this.turns.length
         || turns.some((turn, index) => turn !== this.turns[index]);
       this.turns = turns;
-      if (!turns.some(turn => turn.id === this.retryingTurnId && ['inProgress', 'active', 'running'].includes(turn.status))) this.retryingTurnId = null;
       this.reconcileSubmissions();
       this.compactions = new Set(result.compactionIds);
       this.cursor = result.nextCursor;
@@ -164,15 +171,19 @@ export class ConversationController {
     this.eventCursor = { epoch: event.epoch, id: event.id };
     if (event.origin && p.item) p.item.origin = event.origin;
     const wasEnabled = throughput.enabled(this.settings);
-    if (event.method === 'thread/settings/updated') this.settings = { ...this.settings, ...p.threadSettings };
+    if (['thread/settings/updated', 'nexus/thread/settings/updated'].includes(event.method)) this.settings = { ...this.settings, ...p.threadSettings };
     if (event.method === 'thread/goal/updated') { this.goal = p.goal; this.goalSupported = true; }
     if (event.method === 'thread/goal/cleared') this.goal = null;
     if (wasEnabled && !throughput.enabled(this.settings)) {
       for (const turn of this.turns) for (const item of turn.items) delete item._throughput;
     }
     const turnChanged = applyTurnEvent(this.turns, event.method, p, this.settings);
-    if (event.method === 'error') this.retryingTurnId = p.willRetry ? p.turnId : null;
-    else if (turnChanged && this.retryingTurnId === (p.turnId || p.turn?.id)) this.retryingTurnId = null;
+    if (event.method === 'nexus/upstream/changed') this.retrying = p.error ? { turnId: p.turnId, ...p.error } : null;
+    else if (event.method === 'error') this.retrying = p.willRetry ? { ...(this.retrying?.turnId === p.turnId ? this.retrying : {}), ...p.error, turnId: p.turnId } : null;
+    else if (['turn/started', 'turn/completed', 'thread/closed', 'thread/archived', 'thread/deleted', 'thread/reverted'].includes(event.method)
+        || (event.method === 'thread/status/changed' && p.status.type !== 'active')
+        || (['item/started', 'item/completed'].includes(event.method) && ['agentMessage', 'reasoning'].includes(p.item.type))
+        || ['item/agentMessage/delta', 'item/reasoning/summaryTextDelta', 'item/reasoning/textDelta'].includes(event.method)) this.retrying = null;
     if (turnChanged && (p.turn || p.item?.type === 'userMessage')) this.reconcileSubmissions();
     if (event.method === 'item/completed' && p.item.type === 'contextCompaction') this.compactions?.add(p.item.id);
     if (event.method === 'turn/completed') {

@@ -67,6 +67,7 @@ class PushNotifications:
         payload = {
             "title": "任务已完成",
             "body": f"{machine_name} · {title or 'Codex 会话'}",
+            "session": {"machine": machine_name, "name": title},
             "tag": tag,
             "url": f"/#{quote(machine_id, safe='')}/{quote(thread_id, safe='')}",
         }

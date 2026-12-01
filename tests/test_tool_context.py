@@ -7,11 +7,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import zstandard
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
 from nexus.context_records import ContextRecords
 from nexus.database import Database
+from nexus.errors import NexusError
+from nexus.events import EventBroker
+from nexus.session_state import SessionState
 from nexus.store import Store
 from nexus.tool_call_protocol import apply_decision, format_tool_output, text_tokens
 from nexus.tool_context import ToolContext
@@ -26,7 +30,8 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(
                 database=self.database,
                 store=Store(directory),
-                sessions=SimpleNamespace(active_turns={}),
+                sessions=SessionState(),
+                events=EventBroker(),
                 context_records=ContextRecords(self.database),
                 demo=False,
                 nexus_url="http://127.0.0.1:8765",
@@ -60,6 +65,78 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         )
         request._body = json.dumps({"stream": streaming, "input": []}).encode()
         return request
+
+    async def test_zstd_requests_recompress_projected_input_and_record_actual_task(self):
+        original = "工具证据。\n" * 1024
+        payload = {
+            "model": "test-model",
+            "client_metadata": {"thread_id": "child", "turn_id": "turn-a"},
+            "input": [
+                {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "a", "output": original},
+            ],
+        }
+        for path, status in (("responses", 200), ("responses/compact", 200), ("responses", 429)):
+            with self.subTest(path=path, status=status):
+                sizes = []
+
+                def respond(request):
+                    self.assertEqual(request.headers["content-encoding"], "zstd")
+                    self.assertEqual(int(request.headers["content-length"]), len(request.content))
+                    decoded = zstandard.ZstdDecompressor().decompress(request.content)
+                    query = json.loads(decoded)
+                    self.assertEqual(query["model"], payload["model"])
+                    self.assertEqual(query["client_metadata"], payload["client_metadata"])
+                    self.assertEqual(query["input"][0], payload["input"][0])
+                    self.assertEqual(
+                        query["input"][1]["output"], "Tool output (source: r1):\n" + original
+                    )
+                    self.assertLess(len(request.content), len(decoded))
+                    sizes.extend((len(decoded), len(request.content)))
+                    return httpx.Response(status, json={"output": []})
+
+                self.context.http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+                request = self.request(False)
+                request._body = zstandard.ZstdCompressor(write_content_size=False).compress(
+                    json.dumps(payload, ensure_ascii=False).encode()
+                )
+                request.scope["headers"] = [
+                    (b"content-encoding", b"zstd"),
+                    (b"content-length", str(len(request._body)).encode()),
+                ]
+                response = await self.context.proxy(self.state["token"], path, request)
+                self.assertEqual(response.status_code, status)
+                row = self.database.connection.execute(
+                    "SELECT * FROM upstream_requests ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                self.assertEqual(
+                    (row["machine"], row["thread"], row["turn_id"]), ("local", "child", "turn-a")
+                )
+                self.assertEqual(
+                    (row["kind"], row["model"], row["content_encoding"]),
+                    (path, "test-model", "zstd"),
+                )
+                self.assertEqual((row["body_bytes"], row["encoded_bytes"]), tuple(sizes))
+                self.assertEqual(row["status_code"], status)
+                self.assertIsNone(row["error"])
+                await self.context.http.aclose()
+
+    async def test_prefill_model_updates_only_after_upstream_accepts_request(self):
+        async def respond(request):
+            return httpx.Response(status, json={"output": []})
+
+        self.context.http._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        sessions = self.context.service.sessions
+        key = ("local", "t")
+        sessions.remember_prefill_model(key, "cached-model")
+        sessions.remember_settings(key, {"model": "selected-model"})
+        request = self.request(False)
+        request._body = json.dumps({"model": "prefill-model", "input": []}).encode()
+        for status in (429, 200):
+            await self.context.proxy(self.state["token"], "responses", request)
+            self.assertEqual(
+                sessions.last_models[key], "cached-model" if status == 429 else "prefill-model"
+            )
 
     async def test_provider_without_base_url_uses_account_default(self):
         for provider, account, expected in [
@@ -210,6 +287,55 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(response.body), {"message": "result"})
                 await self.context.http.aclose()
 
+    async def test_upstream_failures_report_retries_and_success_clears_them(self):
+        sessions = self.context.service.sessions
+        sessions.active_turns[("local", "t")] = "turn"
+        for status in (502, 504, 429, 200):
+            self.context.http = httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda request: httpx.Response(status, json={}))
+            )
+            response = await self.context.proxy(
+                self.state["token"], "responses", self.request(False)
+            )
+            self.assertEqual(response.status_code, status)
+            if status == 200:
+                self.assertNotIn(("local", "t"), sessions.retrying_turns)
+            else:
+                self.assertEqual(sessions.retrying_turns[("local", "t")]["statusCode"], status)
+            await self.context.http.aclose()
+        events = list(self.context.service.events.history)
+        self.assertEqual([e["method"] for e in events], ["nexus/upstream/changed"] * 4)
+        self.assertIsNone(events[-1]["params"]["error"])
+
+    async def test_connection_errors_report_the_proxy_status(self):
+        self.context.service.sessions.active_turns[("local", "t")] = "turn"
+        for error, status in ((httpx.ConnectTimeout, 504), (httpx.ConnectError, 502)):
+
+            def fail(request):
+                raise error("connection failed", request=request)
+
+            self.context.http = httpx.AsyncClient(transport=httpx.MockTransport(fail))
+            with self.assertRaises(NexusError) as caught:
+                await self.context.proxy(self.state["token"], "responses", self.request(True))
+            self.assertEqual(caught.exception.status_code, status)
+            self.assertEqual(
+                self.context.service.sessions.retrying_turns[("local", "t")]["statusCode"], status
+            )
+            row = self.database.connection.execute(
+                "SELECT * FROM upstream_requests ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(row["error"], error.__name__)
+            self.assertIsNone(row["status_code"])
+            self.assertEqual(row["body_bytes"], row["encoded_bytes"])
+            await self.context.http.aclose()
+
+    async def test_late_upstream_error_does_not_mark_another_turn_as_retrying(self):
+        sessions = self.context.service.sessions
+        sessions.active_turns[("local", "t")] = "new-turn"
+        await self.context.upstream_changed(self.state, "old-turn", {"statusCode": 502})
+        self.assertEqual(sessions.retrying_turns, {})
+        self.assertFalse(self.context.service.events.history)
+
     async def test_compaction_exposes_original_while_running_and_both_results_afterward(self):
         release = asyncio.Event()
         serving = asyncio.Event()
@@ -326,7 +452,10 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         }
 
         def respond(request):
-            query = json.loads(request.content)
+            self.assertEqual(request.headers["content-encoding"], "zstd")
+            decoded = zstandard.ZstdDecompressor().decompress(request.content)
+            self.assertLess(len(request.content), len(decoded))
+            query = json.loads(decoded)
             self.assertIn(
                 "Retain facts found in that return only", query["input"][-2]["content"][0]["text"]
             )
@@ -343,8 +472,18 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
 
         self.context.http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
         projected = await self.context.compact(
-            self.state, payload, candidates, {}, "https://upstream.example", "turn-a"
+            self.state,
+            payload,
+            candidates,
+            {"content-encoding": "zstd"},
+            "https://upstream.example",
+            "turn-a",
         )
+        row = self.database.connection.execute("SELECT * FROM upstream_requests").fetchone()
+        self.assertEqual(
+            (row["kind"], row["thread"], row["turn_id"]), ("tool_compaction", "t", "turn-a")
+        )
+        self.assertEqual(row["status_code"], 200)
         completed = self.context.service.events.publish.await_args_list[-1].args[2]["item"]
         self.assertEqual(
             [r["outcome"] for r in completed["results"]],

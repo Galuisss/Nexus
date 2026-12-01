@@ -32,7 +32,7 @@ Open Nexus on your phone or install it as a PWA. Follow progress, send the next 
 
 ## Quick start
 
-The control machine needs a Unix environment (Linux or macOS), Python 3.11+, and [uv](https://docs.astral.sh/uv/). On Windows, run Nexus in WSL. Execution machines need Codex CLI 0.169.0+ with OAuth configured.
+The control machine needs a Unix environment (Linux or macOS), Python 3.11+, and [uv](https://docs.astral.sh/uv/). Interactive terminals also need Node.js 22+. On Windows, run Nexus in WSL. Execution machines need Codex CLI 0.169.0+ with OAuth configured.
 
 ```bash
 uv sync

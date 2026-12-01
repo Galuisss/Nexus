@@ -1,9 +1,9 @@
-import { t, locale } from './i18n.js?v=158';
-import { renderItem, turnFooter, messageEditor, isTurnRunning, formatDuration } from './views.js?v=158';
-import { fileUrl, filePreviewUrl, localFilePath, newImageVersion } from './files.js?v=158';
-import { icon } from './icons.js?v=158';
-import { mountVisualizations, patchVisualizationMarkdown } from './visualizations.js?v=158';
-import { mountMermaid, preserveMermaid } from './mermaid.js?v=158';
+import { t, locale } from './i18n.js?v=169';
+import { renderItem, turnFooter, messageEditor, isTurnRunning, formatDuration } from './views.js?v=169';
+import { fileUrl, filePreviewUrl, localFilePath, newImageVersion } from './files.js?v=169';
+import { icon } from './icons.js?v=169';
+import { mountVisualizations, patchVisualizationMarkdown } from './visualizations.js?v=169';
+import { mountMermaid, preserveMermaid } from './mermaid.js?v=169';
 
 const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'functionCall', 'functionCallOutput', 'toolCallCompaction', 'webSearch', 'imageView', 'imageGeneration', 'collabAgentToolCall', 'collabToolCall']);
 const hoverActions = matchMedia('(hover: hover)');

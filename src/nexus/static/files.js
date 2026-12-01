@@ -1,5 +1,5 @@
-import { t } from './i18n.js?v=158';
-import { api, query } from './api.js?v=158';
+import { t } from './i18n.js?v=169';
+import { api, query, responseError } from './api.js?v=169';
 
 let imageVersionSequence = 0;
 export const newImageVersion = () => `${Date.now()}-${++imageVersionSequence}`;
@@ -18,10 +18,7 @@ export async function downloadFile(machineId, path) {
     }
   }
   const response = await fetch(fileUrl(machineId, path), { cache: 'no-store' });
-  if (!response.ok) {
-    const payload = await response.json();
-    throw new Error(payload.error?.message || t("无法读取文件"));
-  }
+  if (!response.ok) throw await responseError(response);
   if (handle) {
     const writable = await handle.createWritable();
     await response.body.pipeTo(writable);
@@ -44,9 +41,9 @@ export function setupFileDownloads(toast) {
     if (!button || button.disabled) return;
     button.disabled = true;
     try {
-      if (await downloadFile(button.dataset.downloadMachine, button.dataset.downloadPath)) toast(t("文件已保存"));
+      if (await downloadFile(button.dataset.downloadMachine, button.dataset.downloadPath)) toast("文件已保存");
     } catch (error) {
-      toast(error.message, true);
+      toast(error, true);
     } finally {
       button.disabled = false;
     }

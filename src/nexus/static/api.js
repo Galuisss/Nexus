@@ -1,10 +1,27 @@
-import { t } from './i18n.js?v=158';
+import { errorText } from './feedback.js?v=169';
 export class ApiError extends Error {
   constructor(message, status, detail) {
-    super(message);
+    super(errorText(detail || { message }));
     this.status = status;
-    this.detail = detail;
+    this.detail = detail || { message };
   }
+}
+
+export async function responseError(response) {
+  const payload = response.headers.get('Content-Type')?.includes('application/json')
+    ? await response.json() : {};
+  const error = payload.error || payload.detail;
+  const messages = {
+    400: '请求内容有误', 401: '请重新登录', 403: '没有权限执行此操作',
+    404: '找不到请求的内容', 409: '内容已更新，请刷新后重试', 422: '请检查填写的内容',
+    429: '请求过于频繁，请稍后重试', 500: 'Nexus 服务出错',
+    502: 'Nexus 暂时无法完成请求', 503: 'Nexus 暂时无法完成请求', 504: '请求超时，请重试',
+  };
+  const detail = error && !Array.isArray(error) ? error : {
+    message: messages[response.status] || '请求失败',
+    additionalDetails: error ? JSON.stringify(error) : `HTTP ${response.status} ${response.statusText}`,
+  };
+  return new ApiError(typeof detail === 'string' ? detail : detail.message, response.status, detail);
 }
 
 export async function api(path, options = {}) {
@@ -17,17 +34,13 @@ export async function api(path, options = {}) {
       headers: { ...(form ? {} : { 'Content-Type': 'application/json' }), ...request.headers },
       body: request.body === undefined ? undefined : form ? request.body : JSON.stringify(request.body),
     });
-    if (!response.ok && !response.headers.get('Content-Type')?.includes('application/json')) {
-      throw new ApiError(t("请求失败（HTTP {0} {1}）", response.status, response.statusText), response.status);
-    }
+    if (!response.ok) throw await responseError(response);
     const payload = response.status === 204 ? {} : await response.json();
-    if (!response.ok) {
-      const error = payload.error || payload.detail || {};
-      throw new ApiError(t(typeof error === 'string' ? error : error.message || "操作未完成"), response.status, error);
-    }
     return payload;
   } catch (error) {
-    if (signal.aborted) throw new ApiError(t("请求超时，请重试"), 504);
+    if (signal.aborted) throw new ApiError('请求超时，请重试', 504);
+    if (error instanceof TypeError) throw new ApiError('无法连接 Nexus，请检查网络连接', 0);
+    if (error instanceof SyntaxError) throw new ApiError('Nexus 返回了无效的响应，请刷新页面', 502);
     throw error;
   }
 }

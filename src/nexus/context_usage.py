@@ -12,6 +12,7 @@ from functools import lru_cache
 import tiktoken
 
 from .context_records import tool_key
+from .message_history import rollout_records
 
 CATEGORIES = {
     "base": "模型基础指令",
@@ -701,7 +702,7 @@ async def context_usage(service, machine_id: str, thread_id: str) -> dict:
     while path:
         path, data = await service.message_history.read(machine_id, path, end)
         # The recorder can still be appending its final JSONL line.
-        records = [json.loads(line) for line in data[: data.rfind(b"\n") + 1].splitlines()]
+        records = rollout_records(data[: data.rfind(b"\n") + 1])
         histories.append(records)
         boundary = records[0]["payload"].get("history_base")
         if not boundary:
