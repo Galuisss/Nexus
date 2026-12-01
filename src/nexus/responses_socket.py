@@ -2,8 +2,10 @@
 
 import asyncio
 import json
-from contextlib import aclosing
+import logging
+from contextlib import AsyncExitStack, aclosing
 
+import anyio
 from starlette.responses import Response
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
@@ -11,10 +13,12 @@ from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.protocol import State
 
 from .errors import NexusError
-from .tool_context import encode
+from .tool_context import UpstreamStreamingResponse, encode
 
+logger = logging.getLogger(__name__)
 TERMINAL_EVENTS = {"response.completed", "response.failed", "response.incomplete", "error"}
 TRANSPORT_ERRORS = (OSError, TimeoutError, WebSocketException)
+INTERRUPT_TIMEOUT = 10
 HOP_HEADERS = {
     "host",
     "connection",
@@ -38,8 +42,21 @@ def response_boundary(event):
     )
 
 
+def continuation_item(item):
+    # Codex removes output IDs, stamps local metadata and omits null fields on replay.
+    ignored = {"metadata", "internal_chat_message_metadata_passthrough"}
+    if item.get("type") != "item_reference":
+        ignored.add("id")
+    item = {k: v for k, v in item.items() if k not in ignored and v is not None}
+    if item.get("type") == "reasoning":
+        item.pop("status", None)
+        if not item.get("content"):
+            item.pop("content", None)
+    return item
+
+
 class ResponsesSocket:
-    def __init__(self, context, url, headers):
+    def __init__(self, context, url, headers, *, recover_on_cancel=False):
         self.context = context
         self.url = url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
         self.headers = {k: v for k, v in headers.items() if k.lower() not in HOP_HEADERS}
@@ -48,6 +65,8 @@ class ResponsesSocket:
         self.reader = None
         self.events = None
         self.on_control = None
+        self.idle_close = None
+        self.recover_on_cancel = recover_on_cancel
 
     async def open(self):
         self.socket = await connect(
@@ -77,14 +96,80 @@ class ResponsesSocket:
         await self.socket.send(encode(payload))
 
     async def close(self):
-        self.previous = None
-        if self.reader is not None:
-            self.reader.cancel()
-            await asyncio.gather(self.reader, return_exceptions=True)
-            self.reader = None
-        if self.socket is not None:
-            await self.socket.close()
-            self.socket = None
+        with anyio.CancelScope(shield=True):
+            if self.idle_close is not None:
+                self.idle_close.cancel()
+                self.idle_close = None
+            self.previous = None
+            if self.reader is not None:
+                self.reader.cancel()
+                await asyncio.gather(self.reader, return_exceptions=True)
+                self.reader = None
+            if self.socket is not None:
+                await self.socket.close()
+                self.socket = None
+
+    async def finish_interruption(self, state, turn_id, response_id, observe):
+        with anyio.CancelScope(shield=True):
+            try:
+                async with asyncio.timeout(INTERRUPT_TIMEOUT):
+                    sent = False
+                    terminal = False
+                    acknowledged = False
+                    while True:
+                        if response_id and not sent and not terminal:
+                            await self.interrupt(
+                                {
+                                    "type": "response.interrupt",
+                                    "response_id": response_id,
+                                    "mode": "discard_partial_items",
+                                }
+                            )
+                            sent = True
+                        event = await self.events.get()
+                        if isinstance(event, Exception):
+                            raise event
+                        observe(event)
+                        if event["type"] == "response.created":
+                            response_id = event["response"]["id"]
+                        if event["type"] in {
+                            "response.interrupt.accepted",
+                            "response.interrupt.failed",
+                        }:
+                            acknowledged = event.get("response_id") == response_id
+                            if (
+                                event.get("error", {}).get("code") == "interrupt_not_supported"
+                                and not terminal
+                            ):
+                                logger.info(
+                                    "Responses cancellation reset %s turn=%s reason=interrupt_not_supported",
+                                    state["thread"],
+                                    turn_id,
+                                )
+                                await self.close()
+                                return
+                        if event["type"] in TERMINAL_EVENTS:
+                            if not response_boundary(event):
+                                raise RuntimeError(
+                                    "Upstream interruption did not retain a response"
+                                )
+                            terminal = True
+                        if terminal and (acknowledged or not sent):
+                            logger.info(
+                                "Responses cancellation recovered %s turn=%s response=%s",
+                                state["thread"],
+                                turn_id,
+                                response_id,
+                            )
+                            return
+            except Exception as error:
+                logger.warning(
+                    "Responses cancellation reset %s turn=%s reason=%s",
+                    state["thread"],
+                    turn_id,
+                    type(error).__name__,
+                )
+                await self.close()
 
     async def stream(self, state, payload, turn_id, kind="responses"):
         if self.socket is None or self.socket.state != State.OPEN:
@@ -93,24 +178,53 @@ class ResponsesSocket:
         properties = {
             k: v
             for k, v in payload.items()
-            if k not in {"input", "previous_response_id", "type", "generate", "client_metadata"}
+            if k
+            not in {
+                "input",
+                "previous_response_id",
+                "type",
+                "generate",
+                "client_metadata",
+                "stream",
+            }
         }
         request = {**payload, "type": "response.create"}
+        request.pop("stream", None)
         request.pop("previous_response_id", None)
         previous = self.previous
+        baseline = [continuation_item(item) for item in payload["input"]]
         if (
             previous
             and previous["token"] == state["token"]
             and previous["properties"] == properties
-            and payload["input"][: len(previous["input"])] == previous["input"]
+            and baseline[: len(previous["input"])] == previous["input"]
         ):
             request["previous_response_id"] = previous["id"]
             request["input"] = payload["input"][len(previous["input"]) :]
+        elif previous:
+            changed = properties.keys() | previous["properties"].keys()
+            changed = [k for k in changed if properties.get(k) != previous["properties"].get(k)]
+            if changed:
+                logger.info("Responses baseline %s: settings %s", state["thread"], changed)
+            else:
+                for index, (old, new) in enumerate(zip(previous["input"], baseline)):
+                    if old != new:
+                        keys = [k for k in old.keys() | new.keys() if old.get(k) != new.get(k)]
+                        logger.info(
+                            "Responses baseline %s: item %d %s fields %s",
+                            state["thread"],
+                            index,
+                            old.get("type"),
+                            keys,
+                        )
+                        break
         self.previous = None
         # An expired connection-local response is retried once with the canonical input.
         for attempt in range(2):
             body = encode(request)
             completed = False
+            cancelled = False
+            response_id = None
             outputs = {}
             with self.context.track_request(
                 state,
@@ -120,6 +234,34 @@ class ResponsesSocket:
                 len(body.encode()),
                 len(body.encode()),
             ) as record:
+
+                def observe(event):
+                    nonlocal response_id
+                    event_type = event["type"]
+                    if event_type == "response.created":
+                        response_id = event["response"]["id"]
+                    if event_type == "response.output_item.done":
+                        outputs[event["output_index"]] = event["item"]
+                    if response_boundary(event):
+                        response = event["response"]
+                        if event_type == "response.incomplete" and "output" in response:
+                            output = response["output"]
+                        else:
+                            output = [outputs[i] for i in sorted(outputs)] or response.get(
+                                "output", []
+                            )
+                        if response.get("id"):
+                            self.previous = {
+                                "id": response["id"],
+                                "token": state["token"],
+                                "properties": properties,
+                                "input": baseline + [continuation_item(item) for item in output],
+                            }
+                    if event_type in TERMINAL_EVENTS:
+                        record["status_code"] = event.get("status", 200)
+                        if not response_boundary(event):
+                            record["error"] = event.get("error", {}).get("code") or event_type
+
                 try:
                     await self.socket.send(body)
                     while True:
@@ -137,34 +279,186 @@ class ResponsesSocket:
                             record["status_code"] = event.get("status", 400)
                             record["error"] = "previous_response_not_found"
                             request = {**payload, "type": "response.create"}
+                            request.pop("stream", None)
                             request.pop("previous_response_id", None)
                             completed = True
                             break
-                        if event_type == "response.output_item.done":
-                            outputs[event["output_index"]] = event["item"]
-                        if response_boundary(event):
-                            response = event["response"]
-                            output = [outputs[i] for i in sorted(outputs)] or response.get(
-                                "output", []
-                            )
-                            if response.get("id"):
-                                self.previous = {
-                                    "id": response["id"],
-                                    "token": state["token"],
-                                    "properties": properties,
-                                    "input": payload["input"] + output,
-                                }
+                        observe(event)
                         if event_type in TERMINAL_EVENTS:
                             completed = True
-                            record["status_code"] = event.get("status", 200)
-                            if not response_boundary(event):
-                                record["error"] = event.get("error", {}).get("code") or event_type
                         yield event
                         if completed:
                             return
+                except (asyncio.CancelledError, GeneratorExit):
+                    cancelled = True
+                    raise
                 finally:
                     if not completed:
-                        await self.close()
+                        if cancelled and self.recover_on_cancel:
+                            await self.finish_interruption(state, turn_id, response_id, observe)
+                        else:
+                            await self.close()
+
+
+async def proxy_http(context, request, state, payload, url, turn_id):
+    token = state["token"]
+    cleanup = AsyncExitStack()
+    handed_off = False
+    try:
+        await cleanup.enter_async_context(context.serving_locks[token])
+        if await request.is_disconnected():
+            return Response(status_code=499)
+        headers = dict(request.headers)
+        beta = headers.get("openai-beta", "")
+        if "responses_websockets=" not in beta:
+            headers["openai-beta"] = (
+                beta + "," if beta else ""
+            ) + "responses_websockets=2026-02-06"
+        candidate = ResponsesSocket(context, url, headers, recover_on_cancel=True)
+        connection = context.response_sockets.get(token)
+        # Per-request tracing and turn state travel in response.create metadata.
+        transient_headers = {
+            "x-request-id",
+            "x-client-request-id",
+            "traceparent",
+            "tracestate",
+            "x-codex-turn-metadata",
+            "x-codex-turn-state",
+        }
+
+        def identity(headers):
+            return {k: v for k, v in headers.items() if k not in transient_headers}
+
+        if connection and (
+            connection.url != candidate.url
+            or identity(connection.headers) != identity(candidate.headers)
+        ):
+            keys = connection.headers.keys() | candidate.headers.keys()
+            changed = [
+                k
+                for k in keys
+                if k not in transient_headers
+                and connection.headers.get(k) != candidate.headers.get(k)
+            ]
+            logger.info("Responses reconnect %s: headers %s", state["thread"], changed)
+            await connection.close()
+            connection = None
+        if connection is None:
+            connection = candidate
+            context.response_sockets[token] = connection
+        if connection.idle_close is not None:
+            connection.idle_close.cancel()
+            connection.idle_close = None
+        connection.headers = candidate.headers
+
+        async def release():
+            if connection.socket is None:
+                context.response_sockets.pop(token, None)
+                return
+
+            def expire():
+                context.response_sockets.pop(token, None)
+                asyncio.create_task(connection.close())
+
+            connection.idle_close = asyncio.get_running_loop().call_later(300, expire)
+
+        cleanup.push_async_callback(release)
+        try:
+            if connection.socket is None or connection.socket.state != State.OPEN:
+                await connection.close()
+                await context.while_connected(request, connection.open())
+                if connection.socket is None or await request.is_disconnected():
+                    await connection.close()
+                    return Response(status_code=499)
+        except TRANSPORT_ERRORS:
+            await connection.close()
+            return None
+        metadata = {k: v for k, v in request.headers.items() if k in transient_headers}
+        prepared, candidates = context.prepare_input(
+            state,
+            {**payload, "client_metadata": {**metadata, **payload.get("client_metadata", {})}},
+            turn_id,
+        )
+        if candidates and context.by_token(token)["compact"]:
+            prepared = await context.while_connected(
+                request, context.compact(state, prepared, candidates, {}, url, turn_id, connection)
+            )
+            if prepared is None:
+                return Response(status_code=499)
+        for item in prepared["input"]:
+            context.service.context_records.record_item(state["machine"], item)
+        events = await cleanup.enter_async_context(
+            aclosing(connection.stream(state, prepared, turn_id))
+        )
+        try:
+            first = await context.while_connected(request, anext(events))
+        except TRANSPORT_ERRORS as error:
+            await connection.close()
+            await context.upstream_changed(
+                state, turn_id, {"statusCode": 502, "message": type(error).__name__}
+            )
+            raise NexusError(
+                "上游连接失败（{0}）", status_code=502, values=(type(error).__name__,)
+            ) from error
+        if first is None:
+            return Response(status_code=499)
+
+        async def observe(event):
+            context.observe_output(state, event, turn_id)
+            if event["type"] == "response.created":
+                if model := payload.get("model"):
+                    context.service.sessions.remember_prefill_model(
+                        (state["machine"], state["thread"]), model
+                    )
+                await context.upstream_changed(state, turn_id)
+            if event["type"] == "error":
+                status = event.get("status", 500)
+                if status == 429 or status >= 500:
+                    await context.upstream_changed(
+                        state,
+                        turn_id,
+                        {
+                            "statusCode": status,
+                            "message": event.get("error", {}).get("message", "Upstream error"),
+                        },
+                    )
+
+        await observe(first)
+        if first["type"] == "error":
+            return Response(
+                encode({"error": first["error"]}),
+                status_code=first.get("status", 502),
+                media_type="application/json",
+            )
+        response_headers = {
+            k: v
+            for k, v in connection.socket.response.headers.raw_items()
+            if k.lower().startswith("x-")
+        }
+        response_headers.update({"content-type": "text/event-stream", "x-accel-buffering": "no"})
+
+        async def stream():
+            try:
+                yield ("data: " + encode(first) + "\n\n").encode()
+                async for event in events:
+                    await observe(event)
+                    yield ("data: " + encode(event) + "\n\n").encode()
+            except TRANSPORT_ERRORS as error:
+                await context.upstream_changed(
+                    state, turn_id, {"statusCode": 502, "message": type(error).__name__}
+                )
+                raise
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await cleanup.aclose()
+
+        response = UpstreamStreamingResponse(stream(), headers=response_headers, cleanup=cleanup)
+        handed_off = True
+        return response
+    finally:
+        if not handed_off:
+            with anyio.CancelScope(shield=True):
+                await cleanup.aclose()
 
 
 async def proxy_websocket(context, websocket, token, path):

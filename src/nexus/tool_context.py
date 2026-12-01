@@ -12,6 +12,7 @@ from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextman
 from copy import deepcopy
 from uuid import uuid4
 
+import anyio
 import httpx
 import zstandard
 from starlette.responses import Response, StreamingResponse
@@ -61,7 +62,8 @@ class UpstreamStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self.cleanup.aclose()
+            with anyio.CancelScope(shield=True):
+                await self.cleanup.aclose()
 
 
 class ToolContext:
@@ -70,6 +72,7 @@ class ToolContext:
         self.db, self.lock = service.database.connection, service.database.lock
         self.http = UpstreamHTTPClient()
         self.serving_locks = defaultdict(asyncio.Lock)
+        self.response_sockets = {}
         with self.lock, self.db:
             self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS tool_context_threads (
@@ -110,6 +113,8 @@ class ToolContext:
             )
 
     async def close(self):
+        await asyncio.gather(*(socket.close() for socket in self.response_sockets.values()))
+        self.response_sockets.clear()
         await self.http.aclose()
 
     def features(self):
@@ -793,8 +798,8 @@ class ToolContext:
             )
         return payload
 
-    async def compact_connected(self, request, *args):
-        task = asyncio.create_task(self.compact(*args))
+    async def while_connected(self, request, operation):
+        task = asyncio.ensure_future(operation)
 
         async def disconnected():
             while not await request.is_disconnected():
@@ -893,6 +898,17 @@ class ToolContext:
         turn_id = None
         if payload is not None:
             state, turn_id = self.request_state(route, meta, payload)
+        if (
+            suffix == "responses"
+            and request.method == "POST"
+            and payload is not None
+            and payload.get("stream") is True
+        ):
+            from .responses_socket import proxy_http
+
+            response = await proxy_http(self, request, state, payload, url, turn_id)
+            if response is not None:
+                return response
         if payload is not None and suffix in {"responses", "responses/compact"}:
             async with self.serving_locks[state["token"]]:
                 payload, candidates = self.prepare_input(state, payload, turn_id)
@@ -901,8 +917,8 @@ class ToolContext:
                     and candidates
                     and self.by_token(state["token"])["compact"]
                 ):
-                    payload = await self.compact_connected(
-                        request, state, payload, candidates, headers, url, turn_id
+                    payload = await self.while_connected(
+                        request, self.compact(state, payload, candidates, headers, url, turn_id)
                     )
                     if payload is None:
                         return Response(status_code=499)

@@ -223,6 +223,8 @@ class AgentLimits:
             return params
         params = dict(params)
         config = dict(params.get("config") or {})
+        config["features.defer_mailbox_preemption"] = True
+        params["config"] = config
         if method == "thread/resume":
             key = self.key(machine_id, params["threadId"])
             state = self.trees.get(key)

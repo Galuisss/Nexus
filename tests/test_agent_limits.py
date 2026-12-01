@@ -177,9 +177,12 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("model", params["config"])
         self.assertNotIn("model_reasoning_effort", params["config"])
         self.assertEqual(params["config"]["model_provider"], "custom")
+        self.assertTrue(params["config"]["features.defer_mailbox_preemption"])
         self.assertEqual(
             params["config"]["model_providers.custom.base_url"], "https://provider.example"
         )
+        child = await self.control.prepare("local", "thread/resume", {"threadId": "child"})
+        self.assertTrue(child["config"]["features.defer_mailbox_preemption"])
 
     async def test_reduction_without_children_holds_goal_until_switch(self):
         self.service.demo = False

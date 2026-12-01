@@ -4,12 +4,15 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+import anyio
 import httpx
 import zstandard
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
+from websockets.datastructures import Headers
+from websockets.protocol import State
 
 from nexus.context_records import ContextRecords
 from nexus.database import Database
@@ -23,6 +26,9 @@ from nexus.tool_context import ToolContext
 
 class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        websocket = patch("nexus.responses_socket.connect", side_effect=OSError("unavailable"))
+        websocket.start()
+        self.addCleanup(websocket.stop)
         self.directory = tempfile.TemporaryDirectory()
         directory = Path(self.directory.name)
         self.database = Database(directory)
@@ -65,6 +71,362 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         )
         request._body = json.dumps({"stream": streaming, "input": []}).encode()
         return request
+
+    def socket(self, respond):
+        incoming = asyncio.Queue()
+        requests = []
+
+        async def send(body):
+            payload = json.loads(body)
+            requests.append(payload)
+            for event in respond(payload, len(requests)):
+                await incoming.put(json.dumps(event))
+
+        socket = SimpleNamespace(
+            send=send,
+            recv=incoming.get,
+            incoming=incoming,
+            close=AsyncMock(),
+            state=State.OPEN,
+            response=SimpleNamespace(headers=Headers({"x-request-id": "upstream"})),
+        )
+        return socket, requests
+
+    async def test_http_fallback_reuses_incremental_websocket_and_records_frames(self):
+        reasoning = {
+            "type": "reasoning",
+            "id": "rs-a",
+            "summary": [],
+            "encrypted_content": "encrypted",
+            "status": "completed",
+            "metadata": {"provider": "value"},
+            "content": [],
+        }
+        call = {
+            "type": "function_call",
+            "id": "fc-a",
+            "metadata": {"provider": "value"},
+            "call_id": "call-a",
+            "name": "read",
+            "arguments": "{}",
+        }
+
+        def respond(payload, number):
+            response = {"id": f"resp-{number}", "output": [reasoning, call] if number == 1 else []}
+            return [
+                {"type": "response.created", "response": {"id": response["id"]}},
+                {"type": "response.completed", "response": response},
+            ]
+
+        socket, requests = self.socket(respond)
+        history = [{"role": "user", "content": "Long context. " * 4096}]
+        with patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)) as connect:
+            for number in range(1, 3):
+                request = self.request(True)
+                request.scope["headers"] = [(b"x-codex-turn-state", str(number).encode())]
+                request._body = json.dumps(
+                    {
+                        "model": "test",
+                        "stream": True,
+                        "input": history,
+                        "client_metadata": {"turn_id": f"turn-{number}"},
+                    }
+                ).encode()
+                response = await self.context.proxy(self.state["token"], "responses", request)
+                chunks = [chunk async for chunk in response.body_iterator]
+                self.assertEqual(response.headers["x-request-id"], "upstream")
+                self.assertIn(b'"response.completed"', chunks[-1])
+                self.assertFalse(self.context.serving_locks[self.state["token"]].locked())
+                history += [
+                    {
+                        k: v
+                        for k, v in reasoning.items()
+                        if k not in {"id", "status", "metadata", "content"}
+                    },
+                    {
+                        **{k: v for k, v in call.items() if k not in {"id", "metadata"}},
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "turn-1"},
+                    },
+                    {"type": "function_call_output", "call_id": "call-a", "output": "evidence"},
+                ]
+            connect.assert_awaited_once()
+        self.assertEqual(requests[0]["input"], history[:1])
+        self.assertNotIn("stream", requests[0])
+        self.assertEqual(requests[1]["previous_response_id"], "resp-1")
+        self.assertEqual(
+            requests[1]["input"],
+            [
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-a",
+                    "output": "Tool output (source: r1):\nevidence",
+                }
+            ],
+        )
+        self.assertEqual(requests[1]["client_metadata"]["x-codex-turn-state"], "2")
+        rows = self.database.connection.execute(
+            "SELECT * FROM upstream_requests ORDER BY id"
+        ).fetchall()
+        for row, payload in zip(rows, requests, strict=True):
+            size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+            self.assertEqual(
+                (row["kind"], row["body_bytes"], row["encoded_bytes"]),
+                ("responses.websocket", size, size),
+            )
+            self.assertEqual(row["status_code"], 200)
+        self.assertLess(rows[1]["body_bytes"], rows[0]["body_bytes"] / 20)
+
+    async def test_http_retries_websocket_after_http_fallback_and_idle_disconnect(self):
+        socket, requests = self.socket(
+            lambda payload, number: [
+                {"type": "response.completed", "response": {"id": f"resp-{number}", "output": []}}
+            ]
+        )
+        replacement, restarted = self.socket(
+            lambda payload, number: [
+                {"type": "response.completed", "response": {"id": "reconnected", "output": []}}
+            ]
+        )
+        self.context.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, content=b'data: {"type":"response.completed"}\n\n'
+                )
+            )
+        )
+        with patch(
+            "nexus.responses_socket.connect",
+            AsyncMock(side_effect=[OSError(), socket, replacement]),
+        ) as connect:
+            for number in range(3):
+                response = await self.context.proxy(
+                    self.state["token"], "responses", self.request(True)
+                )
+                _ = [chunk async for chunk in response.body_iterator]
+                if number == 1:
+                    socket.state = State.CLOSED
+            self.assertEqual(connect.await_count, 3)
+        self.assertEqual(len(requests + restarted), 2)
+        self.assertTrue(
+            all("previous_response_id" not in payload for payload in requests + restarted)
+        )
+
+    async def test_http_expired_continuation_retries_full_input(self):
+        def respond(payload, number):
+            if number == 2:
+                return [
+                    {
+                        "type": "error",
+                        "status": 400,
+                        "error": {"code": "previous_response_not_found"},
+                    }
+                ]
+            return [
+                {"type": "response.completed", "response": {"id": f"resp-{number}", "output": []}}
+            ]
+
+        socket, requests = self.socket(respond)
+        history = [{"role": "user", "content": "first"}]
+        with patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)):
+            for _ in range(2):
+                request = self.request(True)
+                request._body = json.dumps({"stream": True, "input": history}).encode()
+                response = await self.context.proxy(self.state["token"], "responses", request)
+                _ = [chunk async for chunk in response.body_iterator]
+                history = history + [{"role": "user", "content": "next"}]
+        self.assertEqual(requests[1]["previous_response_id"], "resp-1")
+        self.assertNotIn("previous_response_id", requests[2])
+        self.assertEqual(len(requests[2]["input"]), 2)
+
+    async def test_http_cancellation_interrupts_and_preserves_incremental_session(self):
+        reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "evidence"}
+        history = [{"role": "user", "content": "large context " * 4096}]
+
+        def respond(payload, number):
+            if payload["type"] == "response.interrupt":
+                return [
+                    {"type": "response.interrupt.accepted", "response_id": "resp"},
+                    {
+                        "type": "response.incomplete",
+                        "response": {
+                            "id": "resp",
+                            "output": [reasoning],
+                            "incomplete_details": {"reason": "interrupted"},
+                        },
+                    },
+                ]
+            if number == 1:
+                return [
+                    {"type": "response.created", "response": {"id": "resp"}},
+                    {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+                ]
+            return [{"type": "response.completed", "response": {"id": "next", "output": []}}]
+
+        socket, requests = self.socket(respond)
+        with patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)) as connect:
+            request = self.request(True)
+            request._body = json.dumps({"stream": True, "input": history}).encode()
+            response = await self.context.proxy(self.state["token"], "responses", request)
+            with anyio.CancelScope() as cancellation:
+                await anext(response.body_iterator)
+                await anext(response.body_iterator)
+                cancellation.cancel()
+                await anext(response.body_iterator)
+            self.assertFalse(self.context.serving_locks[self.state["token"]].locked())
+            delta = [{"role": "developer", "content": "new agent message"}]
+            request = self.request(True)
+            request._body = json.dumps(
+                {"stream": True, "input": history + [reasoning] + delta}
+            ).encode()
+            response = await self.context.proxy(self.state["token"], "responses", request)
+            _ = [chunk async for chunk in response.body_iterator]
+            connect.assert_awaited_once()
+        socket.close.assert_not_awaited()
+        self.assertEqual(
+            requests[1],
+            {"type": "response.interrupt", "response_id": "resp", "mode": "discard_partial_items"},
+        )
+        self.assertEqual(requests[2]["previous_response_id"], "resp")
+        self.assertEqual(requests[2]["input"], delta)
+
+    async def test_http_cancellation_waits_for_late_acknowledgement(self):
+        def respond(payload, number):
+            if payload["type"] == "response.interrupt":
+                return [
+                    {"type": "response.completed", "response": {"id": "resp", "output": []}},
+                    {"type": "response.interrupt.failed", "response_id": "resp"},
+                ]
+            if number == 1:
+                return [{"type": "response.created", "response": {"id": "resp"}}]
+            return [{"type": "response.completed", "response": {"id": "next", "output": []}}]
+
+        socket, requests = self.socket(respond)
+        with patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)):
+            response = await self.context.proxy(
+                self.state["token"], "responses", self.request(True)
+            )
+            await anext(response.body_iterator)
+            await response.body_iterator.aclose()
+            response = await self.context.proxy(
+                self.state["token"], "responses", self.request(True)
+            )
+            _ = [chunk async for chunk in response.body_iterator]
+        socket.close.assert_not_awaited()
+        self.assertEqual(requests[-1]["previous_response_id"], "resp")
+
+    async def test_http_cancellation_before_response_created_recovers_session(self):
+        submitted = asyncio.Event()
+
+        def respond(payload, number):
+            if payload["type"] == "response.interrupt":
+                return [
+                    {"type": "response.interrupt.accepted", "response_id": "resp"},
+                    {
+                        "type": "response.incomplete",
+                        "response": {
+                            "id": "resp",
+                            "output": [],
+                            "incomplete_details": {"reason": "interrupted"},
+                        },
+                    },
+                ]
+            if number == 1:
+                submitted.set()
+                return []
+            return [{"type": "response.completed", "response": {"id": "next", "output": []}}]
+
+        socket, requests = self.socket(respond)
+        with patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)) as connect:
+            task = asyncio.create_task(
+                self.context.proxy(self.state["token"], "responses", self.request(True))
+            )
+            await submitted.wait()
+            task.cancel()
+            await socket.incoming.put(
+                json.dumps({"type": "response.created", "response": {"id": "resp"}})
+            )
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(self.context.serving_locks[self.state["token"]].locked())
+            response = await self.context.proxy(
+                self.state["token"], "responses", self.request(True)
+            )
+            _ = [chunk async for chunk in response.body_iterator]
+            connect.assert_awaited_once()
+        socket.close.assert_not_awaited()
+        self.assertEqual(requests[-1]["previous_response_id"], "resp")
+
+    async def test_http_cancellation_closes_socket_when_interruption_times_out(self):
+        socket, _ = self.socket(
+            lambda payload, number: (
+                [{"type": "response.created", "response": {"id": "resp"}}]
+                if payload["type"] == "response.create"
+                else []
+            )
+        )
+        with (
+            patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)),
+            patch("nexus.responses_socket.INTERRUPT_TIMEOUT", 0.01),
+        ):
+            response = await self.context.proxy(
+                self.state["token"], "responses", self.request(True)
+            )
+            with anyio.CancelScope() as cancellation:
+                await anext(response.body_iterator)
+                cancellation.cancel()
+                await anext(response.body_iterator)
+        socket.close.assert_awaited_once()
+        self.assertFalse(self.context.serving_locks[self.state["token"]].locked())
+        self.assertNotIn(self.state["token"], self.context.response_sockets)
+
+    async def test_http_tool_compaction_uses_same_socket_and_rebases_projected_input(self):
+        original = " x" * 3000
+
+        def respond(payload, number):
+            events = []
+            if number == 1:
+                events.append(
+                    {
+                        "type": "response.output_text.delta",
+                        "delta": json.dumps({"r1": {"mode": "summary", "text": "evidence"}}),
+                    }
+                )
+            events.append(
+                {
+                    "type": "response.completed",
+                    "response": {"id": f"resp-{number}", "output": [], "usage": {}},
+                }
+            )
+            return events
+
+        socket, requests = self.socket(respond)
+        with self.context.lock, self.context.db:
+            self.context.db.execute(
+                "UPDATE tool_context_threads SET compact=1 WHERE token=?", (self.state["token"],)
+            )
+        request = self.request(True)
+        request._body = json.dumps(
+            {
+                "stream": True,
+                "client_metadata": {"turn_id": "turn-a"},
+                "input": [
+                    {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "a", "output": original},
+                ],
+            }
+        ).encode()
+        with patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)) as connect:
+            response = await self.context.proxy(self.state["token"], "responses", request)
+            _ = [chunk async for chunk in response.body_iterator]
+            connect.assert_awaited_once()
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("previous_response_id", requests[1])
+        self.assertIn("evidence", requests[1]["input"][1]["output"])
+        self.assertNotIn(original, requests[1]["input"][1]["output"])
+        rows = self.context.db.execute("SELECT kind FROM upstream_requests ORDER BY id").fetchall()
+        self.assertEqual(
+            [row["kind"] for row in rows], ["tool_compaction.websocket", "responses.websocket"]
+        )
 
     async def test_zstd_requests_recompress_projected_input_and_record_actual_task(self):
         original = "工具证据。\n" * 1024
