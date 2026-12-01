@@ -1,15 +1,15 @@
-import { conversationFeedback, activityLabel, errorDetail, setFeedback } from './feedback.js?v=170';
-import { t, locale } from './i18n.js?v=170';
-import { api, threadPath, ApiError } from './api.js?v=170';
-import { icon } from './icons.js?v=170';
-import { ConversationRenderer } from './conversation.js?v=170';
-import { ConversationController } from './conversation-controller.js?v=170';
-import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=170';
-import * as view from './views.js?v=170';
-import * as composer from './composer.js?v=170';
-import { GoalPanel } from './goals.js?v=170';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=170';
-import { toolCompactControl } from './features.js?v=170';
+import { conversationFeedback, activityLabel, errorDetail, setFeedback } from './feedback.js?v=171';
+import { t, locale } from './i18n.js?v=171';
+import { api, threadPath, ApiError } from './api.js?v=171';
+import { icon } from './icons.js?v=171';
+import { ConversationRenderer } from './conversation.js?v=171';
+import { ConversationController } from './conversation-controller.js?v=171';
+import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=171';
+import * as view from './views.js?v=171';
+import * as composer from './composer.js?v=171';
+import { GoalPanel } from './goals.js?v=171';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=171';
+import { toolCompactControl } from './features.js?v=171';
 
 const $ = id => document.getElementById(`side-${id}`);
 
@@ -63,11 +63,33 @@ export class SidePanel {
     this.actions.saveDraft();
   }
 
+  rememberConversation() {
+    if (!this.id) return;
+    const scroll = $('scroll');
+    this.conversation.viewState = {
+      thread: this.thread, settings: this.settings, tokenUsage: this.tokenUsage,
+      sharedContext: this.sharedContext, sharedOpen: $('shared').open,
+      renderer: this.renderer, contextRenderer: this.contextRenderer,
+      scrollTop: scroll.clientHeight ? scroll.scrollTop : this.conversation.viewState?.scrollTop ?? 0,
+      atBottom: scroll.clientHeight ? scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140 : this.conversation.viewState?.atBottom ?? true,
+    };
+  }
+
+  restoreRenderers(cached) {
+    cancelAnimationFrame(this.frame);
+    this.frame = null;
+    this.renderer = cached?.renderer || new ConversationRenderer($('conversation'));
+    this.contextRenderer = cached?.contextRenderer || new ConversationRenderer($('context'));
+    $('conversation').replaceChildren();
+    $('context').replaceChildren();
+  }
+
   remember() {
     if (this.parent) localStorage.setItem(this.storageKey, JSON.stringify({ open: this.opened, id: this.id }));
   }
 
   show(open = true) {
+    if (this.opened && !open) this.rememberConversation();
     this.opened = open;
     this.onViewChange?.();
     this.rightPanel.show('side', open);
@@ -79,7 +101,9 @@ export class SidePanel {
 
   async setParent(parent) {
     this.saveDraft();
+    this.rememberConversation();
     this.conversation.select(null);
+    this.restoreRenderers();
     this.id = null;
     this.parent = parent;
     this.ids = [];
@@ -159,6 +183,7 @@ export class SidePanel {
       if (this.ids.length) await this.select(this.ids[Math.max(0, Math.min(index, this.ids.length - 1))]);
       else { this.show(false); document.getElementById('message-input').focus(); }
     }
+    this.conversation.forget(this.parent.machineId, id);
     this.render();
   }
 
@@ -177,7 +202,9 @@ export class SidePanel {
         item: { id: body.clientUserMessageId, type: 'userMessage', content: body.input || [{ type: 'text', text }], startedAtMs: Date.now(), _local: true },
       };
       this.saveDraft();
+      this.rememberConversation();
       this.conversation.select(null);
+      this.restoreRenderers();
       this.id = null;
       this.sharedContext = [];
       this.thread = null;
@@ -243,19 +270,22 @@ export class SidePanel {
 
   async select(id) {
     this.saveDraft();
+    this.rememberConversation();
     closeSelectMenu();
-    $('shared').open = false;
     this.id = id;
     this.conversation.select({ machineId: this.parent.machineId, threadId: id });
-    this.sharedContext = [];
-    this.settings = {};
-    this.tokenUsage = null;
-    this.thread = null;
+    const cached = this.conversation.viewState;
+    this.restoreRenderers(cached);
+    $('shared').open = cached?.sharedOpen || false;
+    this.sharedContext = cached?.sharedContext || [];
+    this.settings = cached?.settings || {};
+    this.tokenUsage = cached?.tokenUsage ?? null;
+    this.thread = cached?.thread || null;
     this.editing = null;
     this.error();
     this.show();
     $('input').value = localStorage.getItem(this.draftKey()) || '';
-    this.render(true);
+    this.render(cached?.atBottom ?? true, cached?.scrollTop);
     await this.refresh();
   }
 
@@ -343,9 +373,9 @@ export class SidePanel {
     tabs.scrollLeft = left;
   }
 
-  render(bottom = false) {
+  render(bottom = false, restoredScrollTop) {
     const scroll = $('scroll');
-    const nearBottom = bottom || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140;
+    const nearBottom = bottom || (restoredScrollTop === undefined && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140);
     const pending = !this.id && this.opening?.submission;
     const turns = pending ? [{ id: `local:${pending.item.id}`, status: 'pending', items: [pending.item], _local: true }] : this.conversation.visibleTurns;
     this.renderTabs();
@@ -392,7 +422,9 @@ export class SidePanel {
     $('conversation').querySelectorAll('[data-question-item]').forEach(form => setQuestionBusy(form, this.sending || this.editing?.saving));
     $('attachments').hidden = !attachments.length;
     $('attachments').innerHTML = attachments.map((file, index) => `<div class="attachment-chip">${file.preview ? `<button type="button" class="attachment-preview" data-side-preview="${index}" aria-label="${t("预览 {0}", view.h(file.name))}"><img src="${view.h(file.preview)}" alt="${view.h(file.name)}"></button>` : icon('file-code')}<span>${view.h(file.name)}</span><button type="button" data-side-remove="${index}" aria-label="${t("移除附件")}" data-i18n-aria-label="移除附件">${icon('x')}</button></div>`).join('');
-    if (nearBottom && !this.editing) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
+    const selection = this.conversation.selection;
+    if (nearBottom && !this.editing) requestAnimationFrame(() => { if (selection === this.conversation.selection) scroll.scrollTop = scroll.scrollHeight; });
+    else if (restoredScrollTop !== undefined) scroll.scrollTop = restoredScrollTop;
   }
 
   tick() {

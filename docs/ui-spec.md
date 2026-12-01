@@ -114,6 +114,8 @@ Session results render as each machine responds. Browser requests time out after
 
 Browser SSE reconnects automatically and reloads current state/history while preserving the composer. History pages arrive newest first; the client reverses them for display and supports loading older pages.
 
+Each pane caches its ten most recently opened conversations in memory. Switching back restores messages, controls, open tool records and reading position immediately, then refreshes the loaded history range in the background. Selecting the current conversation keeps its view. History reverts and deletion invalidate the affected cache; event resync clears inactive caches.
+
 Codex errors with `willRetry: true` show “Reconnecting” in the main and side conversation activity indicators until turn events resume. Errors with `willRetry: false` display their error message.
 
 On resync, connection recovery, or return to the page, the browser replaces its loaded history range with a fresh snapshot and renews its pagination cursor. Pending reads from the previous history generation are discarded; turns arriving during the reload are retained.

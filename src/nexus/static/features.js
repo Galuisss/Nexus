@@ -1,7 +1,7 @@
-import { setFeedback } from './feedback.js?v=170';
-import { api } from './api.js?v=170';
-import { t } from './i18n.js?v=170';
-import { setSettingsDisabled } from './select.js?v=170';
+import { setFeedback } from './feedback.js?v=171';
+import { api } from './api.js?v=171';
+import { t } from './i18n.js?v=171';
+import { setSettingsDisabled } from './select.js?v=171';
 
 export function featuresPanel(features = {}) {
   return `<label class="switch-field"><span><strong data-i18n="工具调用编号">${t("工具调用编号")}</strong></span><input type="checkbox" role="switch" id="feature-tool-call-id" aria-label="${t("工具调用编号")}" data-i18n-aria-label="工具调用编号" ${features.toolCallId ? 'checked' : ''}><span class="switch-track" aria-hidden="true"></span></label>`;

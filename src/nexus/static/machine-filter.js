@@ -1,6 +1,6 @@
-import { t, locale } from './i18n.js?v=170';
-import { h } from './views.js?v=170';
-import { closeSelectMenu } from './select.js?v=170';
+import { t, locale } from './i18n.js?v=171';
+import { h } from './views.js?v=171';
+import { closeSelectMenu } from './select.js?v=171';
 
 export function setupMachineFilter(onChange, { id = 'machine-filter', multiple = true, storageKey = multiple ? 'nexus-machine-filter' : null } = {}) {
   const trigger = document.getElementById(id);

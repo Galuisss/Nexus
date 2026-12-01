@@ -1,19 +1,30 @@
-import { errorText } from './feedback.js?v=170';
-import { api, query, threadPath } from './api.js?v=170';
-import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=170';
-import * as throughput from './throughput.js?v=170';
+import { errorText } from './feedback.js?v=171';
+import { api, query, threadPath } from './api.js?v=171';
+import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=171';
+import * as throughput from './throughput.js?v=171';
 
-// Each pane owns a controller; selection changes and history invalidation
-// discard pending reads without changing drafts or other pane state.
+const cachedFields = ['turns', 'retrying', 'compactions', 'settings', 'goal', 'goalSupported',
+  'cursor', 'eventCursor', 'epoch', 'viewState'];
+
+// Each pane retains its recent conversations while reads follow the selection.
 export class ConversationController {
   constructor({ onSnapshot, onEvent, onChange, onError }) {
     Object.assign(this, { onSnapshot, onEvent, onChange, onError });
     this.generation = 0;
     this.submissions = new Map();
+    this.cache = new Map();
     this.select(null);
   }
 
   select(selection) {
+    if (this.selection && this.loaded) {
+      this.cache.delete(this.path);
+      this.cache.set(this.path, Object.fromEntries(cachedFields.map(field => [field, this[field]])));
+    }
+    const path = selection && threadPath(selection.machineId, selection.threadId);
+    const cached = path && this.cache.get(path);
+    if (cached) this.cache.delete(path);
+    if (this.cache.size > 10) this.cache.delete(this.cache.keys().next().value);
     this.invalidate();
     this.selection = selection;
     this.turns = [];
@@ -25,10 +36,18 @@ export class ConversationController {
     this.cursor = null;
     this.eventCursor = null;
     this.epoch = null;
+    this.viewState = null;
     this.pending = [];
-    this.loading = Boolean(selection);
+    if (cached) Object.assign(this, cached);
+    this.loaded = Boolean(cached);
+    this.loading = Boolean(selection) && !cached;
     this.buffering = Boolean(selection);
     return selection;
+  }
+
+  forget(machineId, threadId) {
+    this.cache.delete(threadPath(machineId, threadId));
+    if (this.selection?.machineId === machineId && this.selection.threadId === threadId) this.loaded = false;
   }
 
   get path() { return threadPath(this.selection.machineId, this.selection.threadId); }
@@ -69,6 +88,7 @@ export class ConversationController {
     this.request = null;
     this.buffering = true;
     if (clear) {
+      this.loaded = false;
       this.turns = [];
       this.compactions = null;
       this.cursor = null;
@@ -104,6 +124,7 @@ export class ConversationController {
       this.cursor = result.nextCursor;
       this.eventCursor = result.eventCursor;
       this.epoch = result.eventCursor.epoch;
+      this.loaded = true;
       this.onSnapshot(result);
       return result;
     } catch (error) {
@@ -147,6 +168,11 @@ export class ConversationController {
   }
 
   handleEvent(event) {
+    const p = event.params || {};
+    if (['thread/deleted', 'thread/reverted'].includes(event.method)) {
+      this.forget(event.machineId, p.threadId);
+    }
+    if (event.method === 'nexus/resync' || (this.epoch && event.epoch !== this.epoch)) this.cache.clear();
     if (!this.selection) return;
     const restarted = this.epoch && event.epoch !== this.epoch;
     this.epoch = event.epoch;
@@ -156,7 +182,6 @@ export class ConversationController {
       this.refresh({ reload: true }).catch(this.onError);
       return;
     }
-    const p = event.params || {};
     if (event.machineId !== this.selection.machineId
         || (p.threadId || p.thread?.id) !== this.selection.threadId) return;
     if (event.method === 'nexus/history/changed') {

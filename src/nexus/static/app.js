@@ -1,29 +1,29 @@
-import { activityLabel as describeActivity, conversationFeedback, errorText, errorDetail, setFeedback } from './feedback.js?v=170';
-import { t, locale, setLanguage } from './i18n.js?v=170';
-import { api, query, threadPath, openEvents } from './api.js?v=170';
-import { icon, hydrateIcons } from './icons.js?v=170';
-import * as view from './views.js?v=170';
-import { ConversationRenderer } from './conversation.js?v=170';
-import { ConversationController } from './conversation-controller.js?v=170';
-import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=170';
-import * as composer from './composer.js?v=170';
-import { GoalPanel } from './goals.js?v=170';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=170';
-import { featuresPanel, bindFeatures, toolCompactControl } from './features.js?v=170';
-import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js?v=170';
-import { FileBrowser } from './file-browser.js?v=170';
-import { setupFileDownloads } from './files.js?v=170';
-import { TerminalBrowser } from './terminals.js?v=170';
-import { GroupChat } from './groups.js?v=170';
-import * as throughput from './throughput.js?v=170';
-import { RightPanel, setupPaneResizing } from './layout.js?v=170';
-import { setupMachineFilter } from './machine-filter.js?v=170';
-import { SidePanel } from './side.js?v=170';
-import { DeveloperPanel } from './developer.js?v=170';
-import { ContextPanel } from './context.js?v=170';
-import { AccountLimits } from './accounts.js?v=170';
-import { setupTextContextMenu, showContextMenu, copyText } from './context-menu.js?v=170';
-import './tooltip.js?v=170';
+import { activityLabel as describeActivity, conversationFeedback, errorText, errorDetail, setFeedback } from './feedback.js?v=171';
+import { t, locale, setLanguage } from './i18n.js?v=171';
+import { api, query, threadPath, openEvents } from './api.js?v=171';
+import { icon, hydrateIcons } from './icons.js?v=171';
+import * as view from './views.js?v=171';
+import { ConversationRenderer } from './conversation.js?v=171';
+import { ConversationController } from './conversation-controller.js?v=171';
+import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=171';
+import * as composer from './composer.js?v=171';
+import { GoalPanel } from './goals.js?v=171';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=171';
+import { featuresPanel, bindFeatures, toolCompactControl } from './features.js?v=171';
+import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js?v=171';
+import { FileBrowser } from './file-browser.js?v=171';
+import { setupFileDownloads } from './files.js?v=171';
+import { TerminalBrowser } from './terminals.js?v=171';
+import { GroupChat } from './groups.js?v=171';
+import * as throughput from './throughput.js?v=171';
+import { RightPanel, setupPaneResizing } from './layout.js?v=171';
+import { setupMachineFilter } from './machine-filter.js?v=171';
+import { SidePanel } from './side.js?v=171';
+import { DeveloperPanel } from './developer.js?v=171';
+import { ContextPanel } from './context.js?v=171';
+import { AccountLimits } from './accounts.js?v=171';
+import { setupTextContextMenu, showContextMenu, copyText } from './context-menu.js?v=171';
+import './tooltip.js?v=171';
 
 const $ = id => document.getElementById(id);
 const state = {
@@ -60,7 +60,7 @@ let searchTimer;
 let renderFrame;
 let events;
 let turnTimer;
-const conversationRenderer = new ConversationRenderer($('conversation'));
+let conversationRenderer = new ConversationRenderer($('conversation'));
 const conversation = new ConversationController({
   onSnapshot: result => {
     if (result.thread.sideConversation) {
@@ -561,11 +561,11 @@ function renderHeader() {
   $('archive-action').innerHTML = `${icon('archive')}<span>${state.selected.archived ? t("取消归档") : t("归档会话")}</span>`;
 }
 
-function renderConversation(forceBottom = false) {
+function renderConversation(forceBottom = false, restoredScrollTop) {
   if (state.editing?.composing || $('conversation').querySelector('[data-question-form][data-composing]')) return;
   const scroller = $('conversation-scroll');
-  const nearBottom = forceBottom || (!state.editing && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140);
-  const scrollTop = scroller.scrollTop;
+  const nearBottom = forceBottom || (restoredScrollTop === undefined && !state.editing && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140);
+  const scrollTop = restoredScrollTop ?? scroller.scrollTop;
   const running = view.isRunning(state.detail) || conversation.turns.some(view.isTurnRunning);
   conversationRenderer.render(conversation.loading ? [] : conversation.visibleTurns, state.threads, {
     settings: state.settings,
@@ -575,7 +575,8 @@ function renderConversation(forceBottom = false) {
   $('older-history').hidden = !conversation.cursor || conversation.loading;
   refreshComposer();
   renderHeader();
-  if (nearBottom) requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
+  const selection = conversation.selection;
+  if (nearBottom) requestAnimationFrame(() => { if (selection === conversation.selection) scroller.scrollTop = scroller.scrollHeight; });
   else scroller.scrollTop = scrollTop;
 }
 
@@ -797,6 +798,7 @@ async function loadMoreThreads(group = 'recent') {
 }
 
 function clearSelection() {
+  rememberConversation();
   sidePanel.setParent(null);
   developerPanel.select(null);
   contextPanel.select(null);
@@ -817,6 +819,18 @@ function clearSelection() {
 
 function saveDraft() {
   actions.saveDraft();
+  rememberConversation();
+}
+
+function rememberConversation() {
+  if (!state.selected) return;
+  const scroll = $('conversation-scroll');
+  conversation.viewState = {
+    detail: state.detail, settings: state.settings, tokenUsage: state.tokenUsage,
+    renderer: conversationRenderer,
+    scrollTop: scroll.clientHeight ? scroll.scrollTop : conversation.viewState?.scrollTop ?? 0,
+    atBottom: scroll.clientHeight ? scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140 : conversation.viewState?.atBottom ?? true,
+  };
 }
 
 function hasThreadDraft(key) {
@@ -827,17 +841,34 @@ function hasThreadDraft(key) {
 }
 
 async function selectThread(machineId, threadId, { archived = Boolean(state.threads.find(thread => thread.machineId === machineId && thread.id === threadId)?.archived), updateHash = true } = {}) {
+  saveDraft();
   showSessions({ updateHash: false });
   closeSelectMenu();
+  if (state.selected?.machineId === machineId && state.selected.threadId === threadId) {
+    if (updateHash) history.replaceState(null, '', `#${encodeURIComponent(machineId)}/${encodeURIComponent(threadId)}`);
+    $('app').classList.add('mobile-detail');
+    renderConversation(conversation.viewState?.atBottom, conversation.viewState?.scrollTop);
+    syncViewedThreads();
+    hideNavigation();
+    return;
+  }
   const selection = conversation.select({ machineId, threadId });
+  const cached = conversation.viewState;
+  cancelAnimationFrame(renderFrame);
+  renderFrame = null;
+  conversationRenderer = cached?.renderer || new ConversationRenderer($('conversation'));
+  $('conversation').replaceChildren();
   state.selected = { machineId, threadId, archived };
   sidePanel.setParent({ machineId, threadId }).catch(error => sidePanel.error(error));
   developerPanel.select({ machineId, threadId });
   contextPanel.select({ machineId, threadId });
   state.editing = null;
-  state.detail = { ...(state.threads.find(thread => thread.machineId === machineId && thread.id === threadId) || { id: threadId, machineId, machineName: machine(machineId)?.name, status: { type: 'notLoaded' } }), archived };
-  state.settings = {};
-  state.tokenUsage = null;
+  state.detail = {
+    id: threadId, machineId, machineName: machine(machineId)?.name, status: { type: 'notLoaded' },
+    ...cached?.detail, ...state.threads.find(thread => thread.machineId === machineId && thread.id === threadId), archived,
+  };
+  state.settings = cached?.settings || {};
+  state.tokenUsage = cached?.tokenUsage ?? null;
   state.currentModels = state.models.get(machineId) || [];
   state.tasks = [];
   state.requestSignature = '';
@@ -852,7 +883,7 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   resizeComposer();
   showThreadError();
   renderList();
-  renderConversation(true);
+  renderConversation(cached?.atBottom ?? true, cached?.scrollTop);
   renderRequests();
   hideNavigation();
   loadModels(machineId).catch(() => {});
@@ -1703,6 +1734,7 @@ function applyDeleted(machineId, threadId) {
     history.replaceState(null, '', location.pathname + location.search);
     clearSelection();
   }
+  conversation.forget(machineId, threadId);
   renderList();
 }
 
@@ -2071,7 +2103,7 @@ $('theme-toggle').addEventListener('click', () => {
 $('open-nav').addEventListener('click', showNavigation);
 $('close-nav').addEventListener('click', hideNavigation);
 $('nav-scrim').addEventListener('click', hideNavigation);
-$('back-to-list').addEventListener('click', () => { $('app').classList.remove('mobile-detail'); syncViewedThreads(); });
+$('back-to-list').addEventListener('click', () => { rememberConversation(); $('app').classList.remove('mobile-detail'); syncViewedThreads(); });
 window.addEventListener('resize', syncViewedThreads);
 document.querySelector('.brand').addEventListener('click', event => { event.preventDefault(); showSessions({ updateHash: false }); clearSelection(); history.replaceState(null, '', location.pathname); });
 document.addEventListener('click', event => {
