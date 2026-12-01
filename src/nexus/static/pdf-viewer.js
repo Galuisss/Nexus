@@ -1,6 +1,8 @@
-import { locale } from './i18n.js?v=171';
+import { locale } from './i18n.js';
 
-const viewerRoot = '/static/vendor/pdfjs-6.5.438';
+const workerUrl = '/static/vendor/pdfjs-6.5.438/build/pdf.worker.mjs';
+const rendererUrl = '/static/vendor/pdfjs-6.5.438/build/pdf.renderer.mjs';
+const viewerUrl = '/static/vendor/pdfjs-6.5.438/web/viewer.html';
 const pdfLanguage = () => locale() === 'en' ? 'en-US' : 'zh-CN';
 
 export class PDFPreview {
@@ -21,8 +23,8 @@ export class PDFPreview {
         annotationEditorMode: -1, enableScripting: false, externalLinkTarget: 2,
         localeProperties: { lang: pdfLanguage() },
         sidebarViewOnLoad: position?.sidebarView ?? 0,
-        workerSrc: `${viewerRoot}/build/pdf.worker.mjs?v=171`,
-        rendererSrc: `${viewerRoot}/build/pdf.renderer.mjs?v=171`,
+        workerSrc: workerUrl,
+        rendererSrc: rendererUrl,
       });
       app.initialBookmark = position?.hash || null;
       app.initialRotation = position?.rotation || 0;
@@ -70,7 +72,9 @@ export class PDFPreview {
         app.eventBus.on('documenterror', () => this.resolveReady());
       });
     }, { signal: this.abort.signal });
-    this.frame.src = `${viewerRoot}/web/viewer.html?v=171&file=${encodeURIComponent(this.url)}`;
+    const src = new URL(viewerUrl, location.origin);
+    src.searchParams.set('file', this.url);
+    this.frame.src = `${src.pathname}${src.search}`;
   }
 
   destroy() {

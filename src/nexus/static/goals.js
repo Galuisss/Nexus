@@ -1,8 +1,8 @@
-import { outcomeLabel, setFeedback } from './feedback.js?v=171';
-import { api } from './api.js?v=171';
-import { t, locale } from './i18n.js?v=171';
-import { h, formatDuration } from './views.js?v=171';
-import { icon } from './icons.js?v=171';
+import { outcomeLabel, setFeedback } from './feedback.js';
+import { api } from './api.js';
+import { t, locale } from './i18n.js';
+import { h, formatDuration } from './views.js';
+import { icon } from './icons.js';
 
 export class GoalPanel {
   constructor({ element, button, conversation, openModal, closeModal }) {

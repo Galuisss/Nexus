@@ -1,10 +1,10 @@
-import { t } from './i18n.js?v=171';
-import { api } from './api.js?v=171';
-import { icon } from './icons.js?v=171';
-import { h, basename } from './views.js?v=171';
-import { copyText } from './context-menu.js?v=171';
-import './vendor/xterm.js?v=171';
-import './vendor/xterm-addon-fit.js?v=171';
+import { t } from './i18n.js';
+import { api } from './api.js';
+import { icon } from './icons.js';
+import { h, basename } from './views.js';
+import { copyText } from './context-menu.js';
+import './vendor/xterm.js';
+import './vendor/xterm-addon-fit.js';
 
 const $ = id => document.getElementById(id);
 const terminalName = terminal => terminal.name.replace(/^终端 (\d+)$/, (_, number) => t('终端 {0}', number));

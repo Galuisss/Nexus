@@ -1,7 +1,7 @@
-import { setFeedback } from './feedback.js?v=171';
-import { t, locale } from './i18n.js?v=171';
-import { api, threadPath } from './api.js?v=171';
-import { h } from './views.js?v=171';
+import { setFeedback } from './feedback.js';
+import { t, locale } from './i18n.js';
+import { api, threadPath } from './api.js';
+import { h } from './views.js';
 
 const $ = id => document.getElementById(`context-${id}`);
 const number = value => value == null ? '—' : value.toLocaleString(locale());

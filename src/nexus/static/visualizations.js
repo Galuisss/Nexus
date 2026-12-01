@@ -1,7 +1,7 @@
-import { errorText } from './feedback.js?v=171';
-import { t } from './i18n.js?v=171';
-import { responseError } from './api.js?v=171';
-import { fileUrl, filePreviewUrl } from './files.js?v=171';
+import { errorText } from './feedback.js';
+import { t } from './i18n.js';
+import { responseError } from './api.js';
+import { fileUrl, filePreviewUrl } from './files.js';
 
 const frames = new WeakMap();
 const theme = () => getComputedStyle(document.documentElement).colorScheme === 'dark' ? 'dark' : 'light';
@@ -17,9 +17,9 @@ async function readText(url) {
 
 function loadRuntime() {
   return runtime ||= Promise.all([
-    readText('/static/vendor/visualize-template.html?v=171'),
-    readText('/static/vendor/visualize-calendar.js?v=171'),
-    readText('/static/vendor/lucide.js?v=171'),
+    readText('/static/vendor/visualize-template.html'),
+    readText('/static/vendor/visualize-calendar.js'),
+    readText('/static/vendor/lucide.js'),
   ]).then(([template, calendar, icons]) => [
     template.replace('<!--__NEXUS_VISUALIZATION_ICONS__-->', () => `<script>${icons}</script>`), calendar,
   ]).catch(error => { runtime = null; throw error; });

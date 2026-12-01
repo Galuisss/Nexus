@@ -1,6 +1,6 @@
-import { ApiError } from './api.js?v=171';
-import { t } from './i18n.js?v=171';
-import { icon } from './icons.js?v=171';
+import { ApiError } from './api.js';
+import { t } from './i18n.js';
+import { icon } from './icons.js';
 
 const menu = document.createElement('div');
 menu.className = 'context-menu';

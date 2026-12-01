@@ -1,7 +1,7 @@
-import { t } from './i18n.js?v=171';
-import { api } from './api.js?v=171';
-import { fileAttachment, uploadFiles } from './files.js?v=171';
-import { isRunning, isTurnRunning, itemText, messageDelivery, messageOrigin, requestCards } from './views.js?v=171';
+import { t } from './i18n.js';
+import { api } from './api.js';
+import { fileAttachment, uploadFiles } from './files.js';
+import { isRunning, isTurnRunning, itemText, messageDelivery, messageOrigin, requestCards } from './views.js';
 
 export const draftStorageKey = key => `nexus-draft:${key}`;
 

@@ -1,14 +1,14 @@
-import { setFeedback } from './feedback.js?v=171';
-import { t } from './i18n.js?v=171';
-import { api, query, responseError } from './api.js?v=171';
-import { fileUrl, filePreviewUrl, localFilePath } from './files.js?v=171';
-import { icon } from './icons.js?v=171';
-import { h } from './views.js?v=171';
-import { markdown } from './markdown.js?v=171';
-import { mountMermaid } from './mermaid.js?v=171';
-import { setupMachineFilter } from './machine-filter.js?v=171';
-import { showContextMenu } from './context-menu.js?v=171';
-import { PDFPreview } from './pdf-viewer.js?v=171';
+import { setFeedback } from './feedback.js';
+import { t } from './i18n.js';
+import { api, query, responseError } from './api.js';
+import { fileUrl, filePreviewUrl, localFilePath } from './files.js';
+import { icon } from './icons.js';
+import { h } from './views.js';
+import { markdown } from './markdown.js';
+import { mountMermaid } from './mermaid.js';
+import { setupMachineFilter } from './machine-filter.js';
+import { showContextMenu } from './context-menu.js';
+import { PDFPreview } from './pdf-viewer.js';
 
 const $ = id => document.getElementById(id);
 const imagePattern = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;

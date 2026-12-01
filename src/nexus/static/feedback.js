@@ -1,4 +1,4 @@
-import { t } from './i18n.js?v=171';
+import { t } from './i18n.js';
 
 // Fallback labels for errors without a native message.
 const causes = {

@@ -1,5 +1,5 @@
-import { t } from './i18n.js?v=171';
-import { api, query, responseError } from './api.js?v=171';
+import { t } from './i18n.js';
+import { api, query, responseError } from './api.js';
 
 let imageVersionSequence = 0;
 export const newImageVersion = () => `${Date.now()}-${++imageVersionSequence}`;

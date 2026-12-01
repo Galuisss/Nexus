@@ -1,8 +1,8 @@
-import { setFeedback } from './feedback.js?v=171';
-import { t } from './i18n.js?v=171';
-import { api, threadPath } from './api.js?v=171';
-import { icon } from './icons.js?v=171';
-import { h } from './views.js?v=171';
+import { setFeedback } from './feedback.js';
+import { t } from './i18n.js';
+import { api, threadPath } from './api.js';
+import { icon } from './icons.js';
+import { h } from './views.js';
 
 const $ = id => document.getElementById(`developer-${id}`);
 

@@ -1,7 +1,7 @@
-import { errorText } from './feedback.js?v=171';
-import { api, query, threadPath } from './api.js?v=171';
-import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=171';
-import * as throughput from './throughput.js?v=171';
+import { errorText } from './feedback.js';
+import { api, query, threadPath } from './api.js';
+import { applyTurnEvent, mergeTurn } from './conversation-state.js';
+import * as throughput from './throughput.js';
 
 const cachedFields = ['turns', 'retrying', 'compactions', 'settings', 'goal', 'goalSupported',
   'cursor', 'eventCursor', 'epoch', 'viewState'];

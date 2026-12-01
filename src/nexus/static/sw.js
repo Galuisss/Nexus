@@ -1,34 +1,35 @@
-import { translate } from './static/copy.js?v=171';
-const CACHE = 'nexus-shell-v171';
+import { translate } from './static/copy.js';
+
+const BUILD = 'dev';
+const CACHE = `nexus-shell-${BUILD}`;
+const IMMUTABLE_CACHE = 'nexus-immutable-v1';
 const PREFERENCES = 'nexus-preferences';
-const ASSETS = [
-  '/', '/offline.html', '/manifest.webmanifest',
-  '/static/style.css?v=171', '/static/app.js?v=171', '/static/api.js?v=171', '/static/views.js?v=171',
-  '/static/i18n.js?v=171', '/static/copy.js?v=171', '/static/en.js?v=171', '/static/feedback.js?v=171', '/static/manifest.zh-CN.webmanifest?v=171',
-  '/static/composer.js?v=171', '/static/select.js?v=171', '/static/pwa.js?v=171', '/static/icons.js?v=171', '/static/files.js?v=171', '/static/file-browser.js?v=171',
-  '/static/goals.js?v=171',
-  '/static/throughput.js?v=171', '/static/markdown.js?v=171', '/static/layout.js?v=171', '/static/machine-filter.js?v=171',
-  '/static/context-menu.js?v=171', '/static/groups.js?v=171',
-  '/static/tooltip.js?v=171', '/static/accounts.js?v=171', '/static/features.js?v=171',
-  '/static/conversation.js?v=171', '/static/conversation-state.js?v=171', '/static/conversation-controller.js?v=171',
-  '/static/conversation-actions.js?v=171',
-  '/static/context.js?v=171', '/static/side.js?v=171', '/static/developer.js?v=171', '/static/terminals.js?v=171',
-  '/static/vendor/xterm.js?v=171', '/static/vendor/xterm-addon-fit.js?v=171', '/static/vendor/xterm.css?v=171',
-  '/static/visualizations.js?v=171', '/static/vendor/visualize-template.html?v=171', '/static/vendor/visualize-calendar.js?v=171', '/static/vendor/lucide.js?v=171',
-  '/static/vendor/marked.js?v=171', '/static/vendor/purify.js?v=171',
-  '/static/mermaid.js?v=171', '/static/vendor/mermaid.js?v=171',
-  '/static/pdf-viewer.js?v=171', '/static/pdf-viewer.css?v=171',
-  ...[
-    'web/viewer.html', 'web/viewer.mjs', 'web/viewer.css',
-    'build/pdf.mjs', 'build/pdf.worker.mjs', 'build/pdf.renderer.mjs',
-  ].map(path => `/static/vendor/pdfjs-6.5.438/${path}?v=171`),
-  '/static/vendor/pdfjs-6.5.438/web/locale/locale.json',
-  '/static/vendor/pdfjs-6.5.438/web/locale/en-US/viewer.ftl',
-  '/static/vendor/pdfjs-6.5.438/web/locale/zh-CN/viewer.ftl',
-  '/static/vendor/katex.js?v=171', '/static/vendor/katex.css', '/static/favicon.svg?v=171',
-  '/static/icon-192.png?v=171', '/static/icon-512.png?v=171', '/static/icon-maskable-512.png?v=171',
-  '/static/apple-touch-icon.png?v=171',
+const PRECACHE_ASSETS = [
+  '/',
+  '/offline.html',
+  '/manifest.webmanifest',
 ];
+const IMMUTABLE_ASSETS = [];
+const ICON = '/static/icon-192.png';
+
+function versionedKey(url) {
+  const version = url.searchParams.get('v');
+  return version ? `${url.pathname}?v=${encodeURIComponent(version)}` : null;
+}
+
+async function precacheAsset(cache, asset) {
+  const target = new URL(asset, self.location.origin).href;
+  if (asset.includes('?v=')) {
+    const existing = await caches.match(target);
+    if (existing?.ok) {
+      await cache.put(target, existing.clone());
+      return;
+    }
+  }
+  const response = await fetch(new Request(target, { cache: 'reload' }));
+  if (!response.ok) throw new Error(`Failed to precache ${asset}: ${response.status}`);
+  await cache.put(target, response);
+}
 
 self.addEventListener('message', event => {
   if (event.data?.type !== 'nexus/language') return;
@@ -36,7 +37,11 @@ self.addEventListener('message', event => {
 });
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS.map(asset => new Request(asset, { cache: 'reload' })))).then(() => self.skipWaiting()));
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    await Promise.all(PRECACHE_ASSETS.map(asset => precacheAsset(cache, asset)));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('push', event => {
@@ -52,8 +57,8 @@ self.addEventListener('push', event => {
     let error;
     try {
       await self.registration.showNotification(title, {
-        body, tag: message.tag, renotify: Boolean(message.tag), icon: '/static/icon-192.png?v=171',
-        badge: '/static/icon-192.png?v=171', data: { url: message.url || '/' },
+        body, tag: message.tag, renotify: Boolean(message.tag), icon: ICON,
+        badge: ICON, data: { url: message.url || '/' },
       });
     } catch (cause) {
       if (!message.testId) throw cause;
@@ -98,7 +103,21 @@ self.addEventListener('pushsubscriptionchange', event => {
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('nexus-shell-') && key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim()));
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter(key => key.startsWith('nexus-shell-') && key !== CACHE)
+        .map(key => caches.delete(key)),
+    );
+    if (IMMUTABLE_ASSETS.length) {
+      const valid = new Set(IMMUTABLE_ASSETS.map(asset => new URL(asset, self.location.origin).href));
+      const immutable = await caches.open(IMMUTABLE_CACHE);
+      const cached = await immutable.keys();
+      await Promise.all(cached.filter(request => !valid.has(request.url)).map(request => immutable.delete(request)));
+    }
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('fetch', event => {
@@ -107,13 +126,36 @@ self.addEventListener('fetch', event => {
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
   if (request.mode !== 'navigate' && !url.pathname.startsWith('/static/')) return;
   event.respondWith((async () => {
+    if (request.mode === 'navigate' && !url.pathname.startsWith('/static/')) {
+      const cache = await caches.open(CACHE);
+      try {
+        const response = await fetch(request, { cache: 'no-cache' });
+        if (response.ok && (url.pathname === '/' || url.pathname === '/offline.html')) {
+          await cache.put(url.pathname, response.clone());
+        }
+        return response;
+      } catch {
+        return (await cache.match('/offline.html')) || Response.error();
+      }
+    }
+    const key = versionedKey(url);
+    if (key) {
+      const cached = await caches.match(key);
+      if (cached) return cached;
+      const response = await fetch(request);
+      if (response.ok) {
+        const cache = await caches.open(IMMUTABLE_CACHE);
+        await cache.put(key, response.clone());
+      }
+      return response;
+    }
     const cache = await caches.open(CACHE);
     try {
       const response = await fetch(request, { cache: 'no-cache' });
       if (response.ok) await cache.put(request, response.clone());
       return response;
     } catch {
-      return cache.match(request.mode === 'navigate' ? '/offline.html' : request);
+      return (await cache.match(request)) || Response.error();
     }
   })());
 });

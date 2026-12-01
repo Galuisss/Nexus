@@ -1,4 +1,4 @@
-import { errorText } from './feedback.js?v=171';
+import { errorText } from './feedback.js';
 export class ApiError extends Error {
   constructor(message, status, detail) {
     super(errorText(detail || { message }));

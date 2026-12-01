@@ -130,15 +130,15 @@ Paths resolve relative to the capture configuration. Omit `scene` to use the bui
 
 ```bash
 uv sync --extra dev
-uv run ruff check .
-uv run ruff format --check .
-uv run python -m unittest discover -s tests -v
+uv run python scripts/check.py --build
 ```
 
 Python uses Ruff with a 100-column line length and sorted imports. Run `uv run ruff check --fix .` and `uv run ruff format .` to apply the style.
+
+Frontend source files keep clean unversioned paths. [assets.py](../src/nexus/assets.py) computes Merkle content hashes across the module graph at runtime, rewrites HTML, ES module, manifest, and Service Worker references automatically, serves matching `?v=` assets as `immutable`, and refreshes automatically when source files change.
 
 After upgrading `openai-codex`, verify session creation, resume, steering, history editing, and approval replies with a real Codex runtime.
 
 After changing Java in `src/nexus/android/`, rebuild the DEX with JDK 21 and Android SDK Platform 36 / Build Tools 36.0.0: `ANDROID_HOME=/path/to/sdk bash scripts/build-phone-numbers.sh`.
 
-For API or protocol changes, deploy the backend before switching frontend assets, then verify page loading, requests, and reconnection in a real client. Keep the frontend entry point, module dependencies, and Service Worker resource versions in sync, and verify clients with existing caches.
+For API or protocol changes, deploy the backend before switching frontend assets, then verify page loading, requests, and reconnection in a real client. Verify clients with existing Service Worker caches after upgrading.

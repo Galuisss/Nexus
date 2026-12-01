@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFileSync } from 'node:fs';
 
 // The feedback layer needs only language preferences, not a browser renderer.
 const preferences = new Map([['nexus-language', 'zh-CN']]);
@@ -13,8 +12,7 @@ globalThis.document = {
   documentElement: { dataset: {} },
 };
 const feedback = await import('../src/nexus/static/feedback.js');
-const version = readFileSync(new URL('../src/nexus/static/feedback.js', import.meta.url), 'utf8').match(/i18n\.js(\?v=\d+)/)[1];
-const { setLanguage } = await import(`../src/nexus/static/i18n.js${version}`);
+const { setLanguage } = await import('../src/nexus/static/i18n.js');
 const { ApiError, responseError } = await import('../src/nexus/static/api.js');
 const { ConversationController } = await import('../src/nexus/static/conversation-controller.js');
 

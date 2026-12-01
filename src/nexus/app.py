@@ -18,11 +18,11 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
-from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from . import __version__
 from .access import EntryAccessMiddleware, entry_security
+from .assets import FrontendAssets
 from .commands import CommandRequest, ScreenshotRequest
 from .context_usage import context_usage
 from .core import NexusError, SessionService
@@ -854,35 +854,35 @@ def create_app(
         )
 
     static_dir = static_dir or Path(__file__).parent / "static"
+    assets = FrontendAssets(static_dir)
+    app.state.assets = assets
 
-    @app.get("/manifest.webmanifest", include_in_schema=False)
-    async def manifest():
-        return FileResponse(
-            static_dir / "manifest.webmanifest", media_type="application/manifest+json"
+    @app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"], include_in_schema=False)
+    async def manifest(request: Request):
+        return assets.serve_entry(
+            request, "manifest.webmanifest", media_type="application/manifest+json; charset=utf-8"
         )
 
-    @app.get("/sw.js", include_in_schema=False)
-    async def service_worker():
-        return FileResponse(
-            static_dir / "sw.js",
-            media_type="text/javascript",
-            headers={"Cache-Control": "no-cache"},
-        )
+    @app.api_route("/sw.js", methods=["GET", "HEAD"], include_in_schema=False)
+    async def service_worker(request: Request):
+        return assets.serve_entry(request, "sw.js", media_type="text/javascript; charset=utf-8")
 
-    @app.get("/offline.html", include_in_schema=False)
-    async def offline():
-        return FileResponse(static_dir / "offline.html")
+    @app.api_route("/offline.html", methods=["GET", "HEAD"], include_in_schema=False)
+    async def offline(request: Request):
+        return assets.serve_entry(request, "offline.html")
 
-    app.mount("/static", StaticFiles(directory=static_dir, check_dir=False), name="static")
+    @app.api_route("/static/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def static_asset(request: Request, path: str):
+        return assets.serve_static(request, path)
 
-    @app.get("/", include_in_schema=False)
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     async def index(request: Request):
         if tailscale_only and request.url.scheme == "http":
             origin = await asyncio.to_thread(https_url, request.scope["server"][1])
             if origin:
                 target = f"{origin}/" + (f"?{request.url.query}" if request.url.query else "")
                 return RedirectResponse(target, headers={"Cache-Control": "no-cache"})
-        return FileResponse(static_dir / "index.html", headers={"Cache-Control": "no-cache"})
+        return assets.serve_entry(request, "index.html")
 
     app.mount("/", mcp_app)
     return app

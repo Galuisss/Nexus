@@ -1,6 +1,6 @@
-import { t } from './i18n.js?v=171';
-import { icon } from './icons.js?v=171';
-import { h } from './views.js?v=171';
+import { t } from './i18n.js';
+import { icon } from './icons.js';
+import { h } from './views.js';
 
 const controls = new WeakMap();
 const optionMarkup = new WeakMap();

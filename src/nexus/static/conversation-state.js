@@ -1,4 +1,4 @@
-import * as throughput from './throughput.js?v=171';
+import * as throughput from './throughput.js';
 
 export function mergeTurn(existing, snapshot) {
   if (!existing) return snapshot;

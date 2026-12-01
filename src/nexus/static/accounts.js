@@ -1,8 +1,8 @@
-import { machineLabel, errorText } from './feedback.js?v=171';
-import { api } from './api.js?v=171';
-import { t, locale } from './i18n.js?v=171';
-import { icon } from './icons.js?v=171';
-import { h } from './views.js?v=171';
+import { machineLabel, errorText } from './feedback.js';
+import { api } from './api.js';
+import { t, locale } from './i18n.js';
+import { icon } from './icons.js';
+import { h } from './views.js';
 
 function timestamp(seconds) {
   if (seconds == null) return '—';
