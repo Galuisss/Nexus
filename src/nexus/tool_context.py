@@ -8,8 +8,9 @@ import json
 import logging
 import time
 from collections import defaultdict
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from copy import deepcopy
+from functools import wraps
 from uuid import uuid4
 
 import anyio
@@ -53,6 +54,15 @@ def is_tool_output(item):
     return item.get("type") in OUTPUTS and "call_id" in item
 
 
+def transaction(function):
+    @wraps(function)
+    def call(self, *args, **kwargs):
+        with self.lock, self.db:
+            return function(self, *args, **kwargs)
+
+    return call
+
+
 class UpstreamStreamingResponse(StreamingResponse):
     def __init__(self, *args, cleanup, **kwargs):
         super().__init__(*args, **kwargs)
@@ -69,6 +79,7 @@ class UpstreamStreamingResponse(StreamingResponse):
 class ToolContext:
     def __init__(self, service):
         self.service = service
+        self.database = service.database
         self.db, self.lock = service.database.connection, service.database.lock
         self.http = UpstreamHTTPClient()
         self.serving_locks = defaultdict(asyncio.Lock)
@@ -98,6 +109,10 @@ class ToolContext:
                 CREATE TABLE IF NOT EXISTS tool_context_reads (
                     id INTEGER PRIMARY KEY, token TEXT NOT NULL, turn_id TEXT, event TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS tool_context_compactions_thread
+                    ON tool_context_compactions(machine,thread,turn_id);
+                CREATE INDEX IF NOT EXISTS tool_context_reads_turn
+                    ON tool_context_reads(token,turn_id);
                 CREATE TABLE IF NOT EXISTS upstream_requests (
                     id INTEGER PRIMARY KEY, started_at REAL NOT NULL,
                     machine TEXT NOT NULL, thread TEXT, turn_id TEXT,
@@ -107,6 +122,10 @@ class ToolContext:
                 );
                 CREATE INDEX IF NOT EXISTS upstream_requests_started ON upstream_requests(started_at);
             """)
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(upstream_requests)")}
+            for column in ("ended_at", "duration_ms"):
+                if column not in columns:
+                    self.db.execute(f"ALTER TABLE upstream_requests ADD COLUMN {column} REAL")
             self.db.execute(
                 "UPDATE tool_context_compactions SET item=json_set(item,'$.status','interrupted','$.completedAtMs',?) WHERE json_extract(item,'$.status')='inProgress'",
                 (int(time.time() * 1000),),
@@ -127,7 +146,7 @@ class ToolContext:
             **self.service.store.data.get("features", {}),
             **values,
         }
-        self.service.store.save()
+        await asyncio.to_thread(self.service.store.save)
         await self.service.events.publish(
             "", "nexus/features/updated", {"features": self.features()}
         )
@@ -190,7 +209,7 @@ class ToolContext:
     async def configure(self, machine_id, method, params):
         if method not in {"thread/start", "thread/fork", "thread/resume"}:
             return params, None
-        source = self.thread(machine_id, params.get("threadId"))
+        source = await self.database.run(self.thread, machine_id, params.get("threadId"))
         if method == "thread/start":
             if params.get("ephemeral") or not self.features()["toolCallId"]:
                 return params, None
@@ -224,11 +243,13 @@ class ToolContext:
                 "instructions": MODE_RULES + ("\n\n" + instructions if instructions else ""),
                 "promptVersion": PROMPT_VERSION,
             }
-            state = self.create(machine_id, meta)
+            state = await self.database.run(self.create, machine_id, meta)
         elif method == "thread/fork":
             if not source:
                 return params, None
-            state = self.create(machine_id, json.loads(source["meta"]), parent=source["token"])
+            state = await self.database.run(
+                self.create, machine_id, json.loads(source["meta"]), parent=source["token"]
+            )
         else:
             if not source:
                 return params, None
@@ -270,16 +291,15 @@ class ToolContext:
     async def set_compact(self, machine, thread, value):
         if type(value) is not bool:
             raise NexusError("工具返回压缩必须是开关值")
-        if not self.thread(machine, thread):
+        if not await self.database.run(self.thread, machine, thread):
             raise NexusError("此会话未启用工具调用编号", status_code=409)
-        with self.lock, self.db:
-            self.db.execute(
-                "UPDATE tool_context_threads SET compact=? WHERE machine=? AND thread=?",
-                (int(value), machine, thread),
-            )
+        await self.database.execute(
+            "UPDATE tool_context_threads SET compact=? WHERE machine=? AND thread=?",
+            (int(value), machine, thread),
+        )
         self.service.store.data["toolCallCompactDefault"] = value
-        self.service.store.save()
-        settings = self.settings(machine, thread)
+        await asyncio.to_thread(self.service.store.save)
+        settings = await self.database.run(self.settings, machine, thread)
         await self.service.events.publish(
             machine, "thread/settings/updated", {"threadId": thread, "threadSettings": settings}
         )
@@ -300,6 +320,7 @@ class ToolContext:
             parent = self.by_token(parent)["parent"]
         return None
 
+    @transaction
     def register_call(self, state, item, turn_id):
         if row := self.find_call(state["token"], item["call_id"]):
             if row["item"] != encode(item):
@@ -322,6 +343,7 @@ class ToolContext:
             )
         return self.find_call(state["token"], item["call_id"])
 
+    @transaction
     def initialize_history(self, state, items):
         if state["initialized"] and not state["rebase"]:
             return
@@ -382,6 +404,7 @@ class ToolContext:
                 (boundary, token),
             )
 
+    @transaction
     def prepare_input(self, state, payload, turn_id):
         items = deepcopy(payload.get("input", []))
         self.initialize_history(state, items)
@@ -471,6 +494,10 @@ class ToolContext:
         return {**payload, "input": items}, candidates
 
     async def read_original(self, machine, params):
+        return await self.database.run(self._read_original, machine, params)
+
+    @transaction
+    def _read_original(self, machine, params):
         state = self.thread(machine, params["threadId"])
         arguments = params["arguments"]
         sid = arguments["source_id"]
@@ -625,10 +652,9 @@ class ToolContext:
             results.append(result)
         return {**item, "results": results}
 
-    @contextmanager
-    def track_request(self, state, turn_id, kind, model, body_bytes, encoded_bytes, encoding=None):
+    def start_request(self, state, turn_id, kind, model, body_bytes, encoded_bytes, encoding):
         with self.lock, self.db:
-            request_id = self.db.execute(
+            return self.db.execute(
                 """INSERT INTO upstream_requests
                     (started_at,machine,thread,turn_id,kind,model,body_bytes,encoded_bytes,content_encoding)
                     VALUES (?,?,?,?,?,?,?,?,?)""",
@@ -644,6 +670,28 @@ class ToolContext:
                     encoding,
                 ),
             ).lastrowid
+
+    def finish_request(self, request_id, result, started):
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE upstream_requests SET status_code=?,error=?,ended_at=?,duration_ms=? WHERE id=?",
+                (
+                    result["status_code"],
+                    result["error"],
+                    time.time(),
+                    (time.monotonic() - started) * 1000,
+                    request_id,
+                ),
+            )
+
+    @asynccontextmanager
+    async def track_request(
+        self, state, turn_id, kind, model, body_bytes, encoded_bytes, encoding=None
+    ):
+        started = time.monotonic()
+        request_id = await self.database.run(
+            self.start_request, state, turn_id, kind, model, body_bytes, encoded_bytes, encoding
+        )
         result = {"status_code": None, "error": None}
         try:
             yield result
@@ -651,18 +699,14 @@ class ToolContext:
             result["error"] = type(error).__name__
             raise
         finally:
-            with self.lock, self.db:
-                self.db.execute(
-                    "UPDATE upstream_requests SET status_code=?,error=? WHERE id=?",
-                    (result["status_code"], result["error"], request_id),
-                )
+            await self.database.run(self.finish_request, request_id, result, started)
 
     @asynccontextmanager
     async def upstream_request(self, state, turn_id, kind, method, url, headers, body, model=None):
         body_bytes = len(body)
         if headers.get("content-encoding") == "zstd":
             body = zstandard.ZstdCompressor(level=3).compress(body)
-        with self.track_request(
+        async with self.track_request(
             state, turn_id, kind, model, body_bytes, len(body), headers.get("content-encoding")
         ) as result:
             async with self.http.stream(method, url, headers=headers, content=body) as response:
@@ -700,18 +744,17 @@ class ToolContext:
             "startedAtMs": int(time.time() * 1000),
             "sources": [c["source_id"] for c in candidates],
         }
-        with self.lock, self.db:
-            self.db.execute(
-                "INSERT INTO tool_context_compactions(id,machine,thread,turn_id,item) VALUES (?,?,?,?,?)",
-                (item["id"], state["machine"], state["thread"], turn_id, encode(item)),
-            )
+        await self.database.execute(
+            "INSERT INTO tool_context_compactions(id,machine,thread,turn_id,item) VALUES (?,?,?,?,?)",
+            (item["id"], state["machine"], state["thread"], turn_id, encode(item)),
+        )
         await self.service.events.publish(
             state["machine"],
             "item/started",
             {
                 "threadId": state["thread"],
                 "turnId": turn_id,
-                "item": self.compaction_item(state, item),
+                "item": await self.database.run(self.compaction_item, state, item),
             },
         )
         control = compression_control(item["sources"])
@@ -727,7 +770,7 @@ class ToolContext:
                 state, query, headers, url, turn_id, connection
             ):
                 if model := payload.get("model"):
-                    self.service.sessions.remember_prefill_model(
+                    await self.service.sessions.remember_model(
                         (state["machine"], state["thread"]), model
                     )
                 if event["type"] == "response.output_text.delta":
@@ -766,10 +809,9 @@ class ToolContext:
                     else "compacted"
                 )
                 updates.append((encode(replacement), state["token"], replacement["call_id"]))
-            with self.lock, self.db:
-                self.db.executemany(
-                    "UPDATE tool_context_calls SET projected=? WHERE token=? AND call_id=?", updates
-                )
+            await self.database.executemany(
+                "UPDATE tool_context_calls SET projected=? WHERE token=? AND call_id=?", updates
+            )
             item.update(
                 status="completed", decisions=decisions, diagnostics=diagnostics, outcomes=outcomes
             )
@@ -782,18 +824,17 @@ class ToolContext:
             logger.warning("Tool call compaction failed for %s: %s", state["thread"], error)
         finally:
             item["completedAtMs"] = int(time.time() * 1000)
-            with self.lock, self.db:
-                self.db.execute(
-                    "UPDATE tool_context_compactions SET item=? WHERE id=?",
-                    (encode(item), item["id"]),
-                )
+            await self.database.execute(
+                "UPDATE tool_context_compactions SET item=? WHERE id=?",
+                (encode(item), item["id"]),
+            )
             await self.service.events.publish(
                 state["machine"],
                 "item/completed",
                 {
                     "threadId": state["thread"],
                     "turnId": turn_id,
-                    "item": self.compaction_item(state, item),
+                    "item": await self.database.run(self.compaction_item, state, item),
                 },
             )
         return payload
@@ -832,14 +873,13 @@ class ToolContext:
         await self.service.events.publish(state["machine"], "nexus/upstream/changed", params)
 
     async def proxy_route(self, token, path, request):
-        route = self.by_token(token)
+        route = await self.database.run(self.by_token, token)
         meta = json.loads(route["meta"])
         if not meta.get("upstream"):
             meta["upstream"] = await self.default_upstream(route["machine"])
-            with self.lock, self.db:
-                self.db.execute(
-                    "UPDATE tool_context_threads SET meta=? WHERE token=?", (encode(meta), token)
-                )
+            await self.database.execute(
+                "UPDATE tool_context_threads SET meta=? WHERE token=?", (encode(meta), token)
+            )
         suffix = path.removeprefix("backend-api/codex").lstrip("/")
         url = meta["upstream"].rstrip("/") + "/" + suffix
         if request.url.query:
@@ -863,6 +903,7 @@ class ToolContext:
             )
         return state, turn_id
 
+    @transaction
     def observe_output(self, state, event, turn_id):
         if event["type"] not in {"response.output_item.added", "response.output_item.done"}:
             return
@@ -882,6 +923,22 @@ class ToolContext:
                     (state["token"], key, counter),
                 )
 
+    async def observe_event(self, state, event, turn_id):
+        if event["type"] in {"response.output_item.added", "response.output_item.done"}:
+            await self.database.run(self.observe_output, state, event, turn_id)
+
+    @transaction
+    def mark_compaction(self, state, items):
+        counter = self.by_token(state["token"])["counter"]
+        self.db.executemany(
+            "INSERT OR REPLACE INTO tool_context_marks VALUES (?,?,?)",
+            [
+                (state["token"], key, counter)
+                for item in items
+                if (key := item.get("encrypted_content") or item.get("id"))
+            ],
+        )
+
     async def proxy(self, token, path, request):
         route, meta, suffix, url = await self.proxy_route(token, path, request)
         headers = {
@@ -897,7 +954,7 @@ class ToolContext:
         state = route
         turn_id = None
         if payload is not None:
-            state, turn_id = self.request_state(route, meta, payload)
+            state, turn_id = await self.database.run(self.request_state, route, meta, payload)
         if (
             suffix == "responses"
             and request.method == "POST"
@@ -911,19 +968,22 @@ class ToolContext:
                 return response
         if payload is not None and suffix in {"responses", "responses/compact"}:
             async with self.serving_locks[state["token"]]:
-                payload, candidates = self.prepare_input(state, payload, turn_id)
+                payload, candidates = await self.database.run(
+                    self.prepare_input, state, payload, turn_id
+                )
                 if (
                     suffix == "responses"
                     and candidates
-                    and self.by_token(state["token"])["compact"]
+                    and (await self.database.run(self.by_token, state["token"]))["compact"]
                 ):
                     payload = await self.while_connected(
                         request, self.compact(state, payload, candidates, headers, url, turn_id)
                     )
                     if payload is None:
                         return Response(status_code=499)
-                for item in payload["input"]:
-                    self.service.context_records.record_item(state["machine"], item)
+                await self.database.run(
+                    self.service.context_records.record_items, state["machine"], payload["input"]
+                )
                 body = encode(payload).encode()
         if await request.is_disconnected():
             return Response(status_code=499)
@@ -960,7 +1020,7 @@ class ToolContext:
                 )
             elif upstream.is_success:
                 if model := payload.get("model"):
-                    self.service.sessions.remember_prefill_model(
+                    await self.service.sessions.remember_model(
                         (state["machine"], state["thread"]), model
                     )
                 await self.upstream_changed(state, turn_id)
@@ -981,15 +1041,7 @@ class ToolContext:
                 await cleanup.aclose()
             if upstream.status_code < 400 and suffix == "responses/compact":
                 compacted = json.loads(content)
-                counter = self.by_token(state["token"])["counter"]
-                with self.lock, self.db:
-                    for item in compacted.get("output", []):
-                        key = item.get("encrypted_content") or item.get("id")
-                        if key:
-                            self.db.execute(
-                                "INSERT OR REPLACE INTO tool_context_marks VALUES (?,?,?)",
-                                (state["token"], key, counter),
-                            )
+                await self.database.run(self.mark_compaction, state, compacted.get("output", []))
             return Response(content, status_code=upstream.status_code, headers=response_headers)
 
         response_headers.setdefault("content-type", "text/event-stream")
@@ -1000,7 +1052,7 @@ class ToolContext:
                 async for line in upstream.aiter_lines():
                     if line.startswith("data: ") and line[6:] != "[DONE]":
                         event = json.loads(line[6:])
-                        self.observe_output(state, event, turn_id)
+                        await self.observe_event(state, event, turn_id)
                     yield (line + "\n").encode()
             except httpx.RequestError as error:
                 status = 504 if isinstance(error, httpx.TimeoutException) else 502

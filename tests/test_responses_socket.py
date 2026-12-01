@@ -2,7 +2,7 @@ import asyncio
 import json
 import unittest
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -44,24 +44,28 @@ class ResponsesInterruptTests(unittest.IsolatedAsyncioTestCase):
             response=SimpleNamespace(headers=Headers()),
         )
 
-        @contextmanager
-        def track_request(*args):
+        @asynccontextmanager
+        async def track_request(*args):
             yield {}
+
+        async def run(function, *args, **kwargs):
+            return function(*args, **kwargs)
 
         state = {"token": "token", "machine": "local", "thread": "thread"}
         context = SimpleNamespace(
+            database=SimpleNamespace(run=run),
             proxy_route=AsyncMock(
                 return_value=(state, {}, "responses", "https://example/responses")
             ),
             request_state=Mock(return_value=(state, "turn")),
             serving_locks=defaultdict(asyncio.Lock),
             prepare_input=lambda state, payload, turn: (payload, []),
-            observe_output=Mock(),
+            observe_event=AsyncMock(),
             upstream_changed=AsyncMock(),
             track_request=track_request,
             service=SimpleNamespace(
-                context_records=SimpleNamespace(record_item=Mock()),
-                sessions=SimpleNamespace(remember_prefill_model=Mock()),
+                context_records=SimpleNamespace(record_items=Mock()),
+                sessions=SimpleNamespace(remember_model=AsyncMock()),
             ),
         )
         websocket = WebSocket(

@@ -161,7 +161,7 @@ class AgentLimits:
             self.parents[(machine_id, thread_id)] = key[1]
             if key in self.trees and thread_id not in self.trees[key]["members"]:
                 self.trees[key]["members"].append(thread_id)
-                self._save(key, self.trees[key])
+                await self.database.run(self._save, key, self.trees[key])
         return key
 
     def _managed_config(self, machine_id, base, overrides, limit):
@@ -250,6 +250,10 @@ class AgentLimits:
         params["config"] = self._managed_config(machine_id, base, config, limit)
         return params
 
+    async def remember_created(self, machine_id, method, params, result):
+        if method in {"thread/start", "thread/fork"} and not params.get("ephemeral"):
+            await self.database.run(self.remember_result, machine_id, method, params, result)
+
     def remember_result(self, machine_id: str, method: str, params: dict, result: dict) -> None:
         if method in {"thread/start", "thread/fork"} and not params.get("ephemeral"):
             config = params.get("config") or {}
@@ -277,7 +281,7 @@ class AgentLimits:
         config = deepcopy(state["config"])
         if await self._approve_hooks(key, config):
             state["config"] = config
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
             await self._switch(key, await self.loaded_tree(key))
 
     async def _approve_hooks(self, key, config):
@@ -316,8 +320,10 @@ class AgentLimits:
                 ]
                 if slots:
                     limit = slots[-1] - 1
-            self._save(
-                key, self._initial(limit, None, self._managed_config(machine_id, base, {}, limit))
+            await self.database.run(
+                self._save,
+                key,
+                self._initial(limit, None, self._managed_config(machine_id, base, {}, limit)),
             )
         return key, self.trees[key]
 
@@ -348,7 +354,7 @@ class AgentLimits:
         added = members - {key[1]} - set(state["members"])
         if added:
             state["members"].extend(sorted(added))
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
         for child in state["members"]:
             self.parents[(key[0], child)] = key[1]
         return {tid: by_id[tid] for tid in members if tid in by_id}
@@ -384,7 +390,7 @@ class AgentLimits:
             state["handoffComplete"] = not state["members"]
             if target == state["current"]:
                 state["override"] = value
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
             if not self.service.demo and (
                 target > state["current"] or target < state["current"] and state["handoffComplete"]
             ):
@@ -431,7 +437,7 @@ class AgentLimits:
         if not self.service.demo:
             await self._hold_goal(key, state)
         state["handoffComplete"] = True
-        self._save(key, state)
+        await self.database.run(self._save, key, state)
         await self._emit(key)
         self.schedule(key)
         return self.settings(*key)
@@ -488,16 +494,16 @@ class AgentLimits:
             return {}
         if state["phase"] == "switching":
             state["execution"] = "paused"
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
             await self._emit(key)
             return {"agentControl": self.settings(*key)["agentControl"]}
         state.update(execution="stopping", error=None)
-        self._save(key, state)
+        await self.database.run(self._save, key, state)
         await self._emit(key)
         goal = (await self.service.read_goal(*key)).get("goal")
         if goal and goal["status"] == "active":
             state["resumeGoal"] = True
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
             await self.service.rpc(
                 key[0],
                 "thread/goal/set",
@@ -524,7 +530,7 @@ class AgentLimits:
                             raise
             await asyncio.sleep(0.05)
         state["execution"] = "paused"
-        self._save(key, state)
+        await self.database.run(self._save, key, state)
         await self._emit(key)
         self.schedule(key)
         return {"agentControl": self.settings(*key)["agentControl"]}
@@ -541,14 +547,13 @@ class AgentLimits:
             if state["execution"] == "stopping":
                 raise NexusError("代理树仍在停止中", status_code=409)
             state["execution"] = "enabled"
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
             await self._emit(key)
         if state["phase"] == "switching" or state["execution"] != "enabled":
-            with self.database.lock, self.database.connection as db:
-                db.execute(
-                    "INSERT INTO agent_tree_mail(machine_id,thread_id,body) VALUES (?,?,?)",
-                    (machine_id, thread_id, json.dumps(body)),
-                )
+            await self.database.execute(
+                "INSERT INTO agent_tree_mail(machine_id,thread_id,body) VALUES (?,?,?)",
+                (machine_id, thread_id, json.dumps(body)),
+            )
             return True
         return False
 
@@ -556,11 +561,11 @@ class AgentLimits:
         state = self.trees.get(self.key(machine_id, thread_id))
         return bool(state and state["phase"] == "switching")
 
-    def native_event(self, machine_id, method, params):
+    async def native_event(self, machine_id, method, params):
         thread_id = params.get("threadId") or params.get("thread", {}).get("id")
         key = self.key(machine_id, thread_id)
         if method == "thread/goal/cleared":
-            self.goal_changed(machine_id, thread_id)
+            await self.goal_changed(machine_id, thread_id)
         if key in self.trees and method in {
             "turn/completed",
             "thread/closed",
@@ -576,7 +581,7 @@ class AgentLimits:
                 and state["execution"] == "enabled"
                 and state.pop("resumeGoal", False)
             ):
-                self._save(key, state)
+                await self.database.run(self._save, key, state)
                 task = asyncio.create_task(
                     self.service.rpc(
                         machine_id,
@@ -639,7 +644,7 @@ class AgentLimits:
             logger.exception("Could not switch agent tree %s/%s", *key)
             if key in self.trees:
                 self.trees[key]["error"] = str(error)
-                self._save(key, self.trees[key])
+                await self.database.run(self._save, key, self.trees[key])
                 await self._emit(key)
 
     async def _wait_unloaded(self, key, ids):
@@ -657,7 +662,7 @@ class AgentLimits:
         )
         if state.get("activeSubagents", 0) != count:
             state["activeSubagents"] = count
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
             await self._emit(key)
 
     async def _switch(self, key, threads):
@@ -674,7 +679,7 @@ class AgentLimits:
         )
         state["settings"] = settings
         state.update(phase="switching", error=None)
-        self._save(key, state)
+        await self.database.run(self._save, key, state)
         await self._emit(key)
         if not self.service.demo and key[1] in threads:
             await self._hold_goal(key, state)
@@ -728,7 +733,7 @@ class AgentLimits:
             handoffComplete=False,
             config=config,
         )
-        self._save(key, state)
+        await self.database.run(self._save, key, state)
         if empty:
             self.service.sessions.fresh_threads[key] = {
                 **deepcopy(self.service.sessions.thread_details[key]),
@@ -743,7 +748,7 @@ class AgentLimits:
         goal = (await self.service.read_goal(*key)).get("goal")
         if goal and goal["status"] == "active":
             state["switchGoal"] = True
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
             await self.service.rpc(
                 key[0],
                 "thread/goal/set",
@@ -760,14 +765,14 @@ class AgentLimits:
                 )
             else:
                 state["resumeGoal"] = True
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
 
-    def goal_changed(self, machine_id, thread_id):
+    async def goal_changed(self, machine_id, thread_id):
         key = self.key(machine_id, thread_id)
         if key[1] == thread_id and (state := self.trees.get(key)):
             state.pop("switchGoal", None)
             state.pop("resumeGoal", None)
-            self._save(key, state)
+            await self.database.run(self._save, key, state)
 
     def flush(self, machine_id, thread_id):
         key = (machine_id, thread_id)
@@ -783,29 +788,31 @@ class AgentLimits:
                 state = self.trees.get(self.key(*key))
                 if not state or state["execution"] != "enabled" or state["phase"] == "switching":
                     return
-                with self.database.lock:
-                    row = self.database.connection.execute(
-                        "SELECT * FROM agent_tree_mail WHERE machine_id=? AND thread_id=? ORDER BY id LIMIT 1",
-                        key,
-                    ).fetchone()
+                row = await self.database.fetchone(
+                    "SELECT * FROM agent_tree_mail WHERE machine_id=? AND thread_id=? ORDER BY id LIMIT 1",
+                    key,
+                )
                 if not row:
                     return
                 await self.service.send_message(*key, json.loads(row["body"]))
-                with self.database.lock, self.database.connection as db:
-                    db.execute("DELETE FROM agent_tree_mail WHERE id=?", (row["id"],))
+                await self.database.execute("DELETE FROM agent_tree_mail WHERE id=?", (row["id"],))
         except Exception:
             logger.exception("Could not deliver queued agent messages to %s/%s", *key)
         finally:
             self.flushing.discard(key)
 
-    def forget(self, machine_id, thread_id):
+    async def forget(self, machine_id, thread_id):
         key = (machine_id, thread_id)
         task = self.tasks.pop(key, None)
         if task:
             task.cancel()
-        with self.database.lock, self.database.connection as db:
-            db.execute("DELETE FROM agent_trees WHERE machine_id=? AND thread_id=?", key)
-            db.execute("DELETE FROM agent_tree_mail WHERE machine_id=? AND thread_id=?", key)
+
+        def erase():
+            with self.database.lock, self.database.connection as db:
+                db.execute("DELETE FROM agent_trees WHERE machine_id=? AND thread_id=?", key)
+                db.execute("DELETE FROM agent_tree_mail WHERE machine_id=? AND thread_id=?", key)
+
+        await self.database.run(erase)
         self.trees.pop(key, None)
         self.parents = {
             child: root

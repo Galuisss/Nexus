@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -27,12 +29,15 @@ from .commands import CommandRequest, ScreenshotRequest
 from .context_usage import context_usage
 from .core import NexusError, SessionService
 from .developer_inputs import developer_inputs
+from .diagnostics import ClientConnectionEvent, RequestDiagnostics
 from .files import FileCreate, FileRename, TextFileEdit, file_info
 from .mcp_server import create_mcp_server
 from .messaging import bot_id
 from .network import entry_urls, https_url
 from .responses_socket import proxy_websocket
 from .terminals import TerminalRequest
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
@@ -76,6 +81,7 @@ def create_app(
     )
     app.state.service = service
     app.add_middleware(EntryAccessMiddleware, security=security)
+    app.add_middleware(RequestDiagnostics)
 
     @app.exception_handler(NexusError)
     async def handle_nexus_error(request: Request, error: NexusError):
@@ -114,6 +120,17 @@ def create_app(
     async def health():
         state = service.health()
         return JSONResponse(state, status_code=200 if state["status"] == "ok" else 503)
+
+    @app.post("/api/client-events", status_code=204)
+    async def client_event(body: ClientConnectionEvent, request: Request):
+        logger.info(
+            "Client connection peer=%s reason=%s failures=%d silent_ms=%.0f elapsed_ms=%.0f",
+            request.client.host if request.client else "",
+            body.reason,
+            body.failures,
+            body.silent_ms,
+            body.elapsed_ms,
+        )
 
     @app.get("/api/push/key")
     async def push_key():
@@ -170,7 +187,7 @@ def create_app(
         return {
             "groups": groups,
             "creationOrder": list(groups),
-            "summaries": service.messaging.messages.summaries(),
+            "summaries": await service.database.run(service.messaging.messages.summaries),
         }
 
     @app.get("/api/bots")
@@ -187,7 +204,7 @@ def create_app(
     async def group_messages(
         name: str, before: int | None = None, limit: int = Query(50, ge=1, le=200)
     ):
-        return service.messaging.history(name, before, limit)
+        return await service.database.run(service.messaging.history, name, before, limit)
 
     @app.post("/api/groups/{name}/messages")
     async def send_group_user_message(name: str, body: dict = Body(...)):
@@ -501,8 +518,11 @@ def create_app(
         if "maxSubagents" in body or not (body.get("config") or {}).get(
             "agents.max_concurrent_threads_per_session"
         ):
-            service.agent_limits.creation_override(
-                machine_id, result["thread"]["id"], body.get("maxSubagents")
+            await service.database.run(
+                service.agent_limits.creation_override,
+                machine_id,
+                result["thread"]["id"],
+                body.get("maxSubagents"),
             )
         result["thread"]["botId"] = bot_id(result["thread"]["id"])
         await service.add_project(machine_id, result["thread"]["cwd"])
@@ -549,7 +569,7 @@ def create_app(
     @app.delete("/api/machines/{machine_id}/threads/{thread_id}/goal")
     async def clear_goal(machine_id: str, thread_id: str, body: dict = Body(default={})):
         async with service.turn_locks[(machine_id, thread_id)]:
-            service.agent_limits.goal_changed(machine_id, thread_id)
+            await service.agent_limits.goal_changed(machine_id, thread_id)
             return await service.rpc(
                 machine_id,
                 "thread/goal/clear",
@@ -808,6 +828,10 @@ def create_app(
             views.add((host, thread))
 
         async def stream():
+            started = time.monotonic()
+            sent = 0
+            reason = "closed"
+            connection_id = request.scope.get("nexus_request_id", "")
             cursor = (
                 service.events.cursor()
                 if after is None
@@ -822,6 +846,9 @@ def create_app(
             pending = asyncio.create_task(anext(iterator))
             with service.view_threads(views):
                 try:
+                    logger.info(
+                        "SSE opened id=%s views=%d after=%s", connection_id, len(views), after
+                    )
                     yield ": connected\n\n"
                     yield (
                         f"id: {cursor['epoch']}:{cursor['id']}\nevent: cursor\n"
@@ -830,7 +857,7 @@ def create_app(
                     while True:
                         ready, _ = await asyncio.wait({pending}, timeout=15)
                         if not ready:
-                            yield ": keepalive\n\n"
+                            yield ": keepalive\nevent: heartbeat\ndata: {}\n\n"
                             continue
                         try:
                             event = pending.result()
@@ -840,12 +867,23 @@ def create_app(
                             f"id: {event['epoch']}:{event['id']}\nevent: nexus\n"
                             f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                         )
+                        sent += 1
                         pending = asyncio.create_task(anext(iterator))
+                except asyncio.CancelledError:
+                    reason = "disconnected"
+                    raise
                 finally:
                     pending.cancel()
                     with suppress(asyncio.CancelledError, StopAsyncIteration):
                         await pending
                     await iterator.aclose()
+                    logger.info(
+                        "SSE closed id=%s seconds=%.3f events=%d reason=%s",
+                        connection_id,
+                        time.monotonic() - started,
+                        sent,
+                        reason,
+                    )
 
         return StreamingResponse(
             stream(),
@@ -858,21 +896,21 @@ def create_app(
     app.state.assets = assets
 
     @app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"], include_in_schema=False)
-    async def manifest(request: Request):
+    def manifest(request: Request):
         return assets.serve_entry(
             request, "manifest.webmanifest", media_type="application/manifest+json; charset=utf-8"
         )
 
     @app.api_route("/sw.js", methods=["GET", "HEAD"], include_in_schema=False)
-    async def service_worker(request: Request):
+    def service_worker(request: Request):
         return assets.serve_entry(request, "sw.js", media_type="text/javascript; charset=utf-8")
 
     @app.api_route("/offline.html", methods=["GET", "HEAD"], include_in_schema=False)
-    async def offline(request: Request):
+    def offline(request: Request):
         return assets.serve_entry(request, "offline.html")
 
     @app.api_route("/static/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-    async def static_asset(request: Request, path: str):
+    def static_asset(request: Request, path: str):
         return assets.serve_static(request, path)
 
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
@@ -882,7 +920,7 @@ def create_app(
             if origin:
                 target = f"{origin}/" + (f"?{request.url.query}" if request.url.query else "")
                 return RedirectResponse(target, headers={"Cache-Control": "no-cache"})
-        return assets.serve_entry(request, "index.html")
+        return await asyncio.to_thread(assets.serve_entry, request, "index.html")
 
     app.mount("/", mcp_app)
     return app

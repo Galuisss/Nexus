@@ -64,32 +64,81 @@ export function openEvents(onEvent, onConnection = () => {}) {
   let cursor;
   let views = '';
   let updatePending = false;
+  let lastActivity = performance.now();
+  let failures = 0;
+  let streamError = false;
+  let online;
+  const staleAfter = 30_000;
+
+  function report(reason, elapsed = 0) {
+    const detail = {
+      reason, failures, silent_ms: Math.max(0, performance.now() - lastActivity), elapsed_ms: elapsed,
+    };
+    console.info('Nexus connection', detail);
+    fetch('/api/client-events', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(detail), signal: AbortSignal.timeout(2000),
+    }).catch(() => {});
+  }
+
+  function setOnline(value) {
+    if (online === value) return;
+    online = value;
+    onConnection(value);
+  }
+
+  function activity() {
+    if (streamError || online === false) report('recovered');
+    lastActivity = performance.now();
+    failures = 0;
+    streamError = false;
+    setOnline(true);
+  }
 
   function connect() {
     source?.close();
     const params = new URLSearchParams(views);
     if (cursor) { params.set('after', cursor.id); params.set('epoch', cursor.epoch); }
-    source = new EventSource(`/api/events${params.size ? `?${params}` : ''}`);
-    source.addEventListener('cursor', event => { cursor = JSON.parse(event.data); });
+    const current = source = new EventSource(`/api/events${params.size ? `?${params}` : ''}`);
+    const active = () => !closed && source === current;
+    current.addEventListener('cursor', event => {
+      if (!active()) return;
+      cursor = JSON.parse(event.data);
+      activity();
+    });
+    current.addEventListener('heartbeat', () => { if (active()) activity(); });
     const receive = event => {
+      if (!active()) return;
       const payload = JSON.parse(event.data);
       cursor = { id: payload.id, epoch: payload.epoch };
+      activity();
       onEvent(payload);
     };
-    source.addEventListener('nexus', receive);
-    source.onmessage = receive;
-    source.onopen = () => onConnection(true);
-    source.onerror = () => onConnection(false);
+    current.addEventListener('nexus', receive);
+    current.onmessage = receive;
+    current.onopen = () => { if (active()) activity(); };
+    current.onerror = () => {
+      if (!active()) return;
+      if (!streamError) report('stream-error');
+      streamError = true;
+    };
   }
 
   async function checkConnection() {
+    const started = performance.now();
     try {
+      if (source.readyState === EventSource.OPEN && started - lastActivity < 20_000) return;
       await api('/config', { cache: 'no-store', timeout: 5000 });
-      if (!closed && source.readyState === EventSource.CLOSED) connect();
+      if (closed) return;
+      failures = 0;
+      if (source.readyState === EventSource.CLOSED || performance.now() - lastActivity >= staleAfter) connect();
     } catch {
-      if (!closed) {
-        source.close();
-        onConnection(false);
+      if (closed) return;
+      failures += 1;
+      report('probe-failed', performance.now() - started);
+      if (failures >= 2 && performance.now() - lastActivity >= staleAfter) {
+        if (online !== false) report('disconnected');
+        setOnline(false);
       }
     } finally {
       if (!closed) timer = setTimeout(checkConnection, 10000);

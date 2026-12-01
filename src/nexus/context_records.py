@@ -22,12 +22,19 @@ class ContextRecords:
             """)
 
     def record_item(self, machine, item):
-        if not item.get("id"):
-            return
+        self.record_items(machine, [item])
+
+    def record_items(self, machine, items):
         with self.lock, self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO context_items VALUES (?, ?, ?)",
-                (machine, item["id"], json.dumps(item, ensure_ascii=False)),
+            self.db.executemany(
+                """INSERT INTO context_items VALUES (?, ?, ?)
+                ON CONFLICT(machine,id) DO UPDATE SET item=excluded.item
+                WHERE context_items.item<>excluded.item""",
+                [
+                    (machine, item["id"], json.dumps(item, ensure_ascii=False))
+                    for item in items
+                    if item.get("id")
+                ],
             )
 
     def record_response(self, machine, model, params):

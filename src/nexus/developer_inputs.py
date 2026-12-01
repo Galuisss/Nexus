@@ -86,7 +86,7 @@ async def preview_inputs(service, machine_id: str, thread_id: str) -> list[dict]
         overrides["features.multi_agent_v2.max_concurrent_threads_per_session"] = (
             overrides["agents.max_concurrent_threads_per_session"] + 1
         )
-    if context := service.tool_context.thread(machine_id, thread_id):
+    if context := await service.database.run(service.tool_context.thread, machine_id, thread_id):
         overrides["developer_instructions"] = json.loads(context["meta"])["instructions"]
     sandbox = settings.get("sandbox")
     if sandbox:
@@ -145,7 +145,7 @@ async def developer_inputs(
         end = boundary["end_byte_offset"]
 
     base = ""
-    context = service.tool_context.thread(machine_id, thread_id)
+    context = await service.database.run(service.tool_context.thread, machine_id, thread_id)
     configured = json.loads(context["meta"])["instructions"] if context else ""
     custom = configured
     messages = []

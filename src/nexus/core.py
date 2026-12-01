@@ -21,6 +21,7 @@ from .commands import CommandExecutor
 from .connections import MachineConnections
 from .context_records import ContextRecords
 from .database import Database
+from .diagnostics import LoopMonitor
 from .errors import NexusError
 from .events import EventBroker, now
 from .files import FileTransfers
@@ -113,9 +114,13 @@ class SessionService:
         self.startup_task: asyncio.Task | None = None
         self.demo_network = None
         self.closing = False
+        self.monitor = None
 
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
+        self.database.start()
+        self.monitor = LoopMonitor()
+        self.monitor.start(self.loop)
         self.worker = asyncio.create_task(self._dispatch(), name="nexus-events")
         if self.demo:
             from .demo import DemoNetwork
@@ -168,6 +173,8 @@ class SessionService:
         await self.push.close()
         await self.events.close()
         await asyncio.to_thread(self.database.close)
+        if self.monitor:
+            self.monitor.close()
 
     def _enqueue(self, kind: str, machine_id: str, source: RuntimeConnection, payload: Any) -> None:
         if not self.closing:
@@ -193,8 +200,8 @@ class SessionService:
                     await self.runtime.disconnected(machine_id, source, payload)
                 elif kind == "result":
                     method, params, result, snapshot, future = payload
-                    self.agent_limits.remember_result(machine_id, method, params, result)
-                    self.sessions.apply_result(machine_id, method, params, result)
+                    await self.agent_limits.remember_created(machine_id, method, params, result)
+                    await self.sessions.apply_response(machine_id, method, params, result)
                     if snapshot:
                         result = await self._snapshot_result(machine_id, params["threadId"], result)
                     if not future.done():
@@ -231,7 +238,7 @@ class SessionService:
             )
             result = await future
             if tool_token:
-                self.tool_context.bind(tool_token, result["thread"]["id"])
+                await self.database.run(self.tool_context.bind, tool_token, result["thread"]["id"])
             if method in {"thread/start", "thread/fork"} and not params.get("ephemeral"):
                 created_id = result["thread"]["id"]
                 created_turns = result["thread"].get("turns", [])
@@ -247,7 +254,7 @@ class SessionService:
             return result
         except BaseException:
             if tool_token:
-                self.tool_context.discard(tool_token)
+                await self.database.run(self.tool_context.discard, tool_token)
             raise
         finally:
             future.cancel()
@@ -280,7 +287,7 @@ class SessionService:
             if not model:
                 model = await saved_prefill_model(self, machine_id, thread)
                 if model:
-                    self.sessions.remember_prefill_model(key, model)
+                    await self.sessions.remember_model(key, model)
             if (
                 attaching
                 and model
@@ -306,7 +313,7 @@ class SessionService:
                     "thread"
                 ]
             if model := await saved_prefill_model(self, machine_id, thread):
-                self.sessions.remember_prefill_model((machine_id, thread_id), model)
+                await self.sessions.remember_model((machine_id, thread_id), model)
         except Exception:
             logger.exception("Could not read prefill model for %s/%s", machine_id, thread_id)
 
@@ -321,7 +328,7 @@ class SessionService:
         self, machine_id: str, method: str, params: dict, received_at: float | None = None
     ) -> None:
         received_at = monotonic() if received_at is None else received_at
-        self.agent_limits.native_event(machine_id, method, params)
+        await self.agent_limits.native_event(machine_id, method, params)
         control_thread = params.get("threadId") or params.get("thread", {}).get("id")
         if self.agent_limits.suppressed(machine_id, control_thread) and method in {
             "thread/started",
@@ -337,14 +344,17 @@ class SessionService:
             return
         thread_id = params.get("threadId") or params.get("thread", {}).get("id")
         key = (machine_id, thread_id)
-        self.tool_context.native_event(machine_id, method, params)
+        if method in {"thread/reverted", "item/started", "turn/completed"}:
+            await self.database.run(self.tool_context.native_event, machine_id, method, params)
         if method == "rawResponseItem/completed":
-            item = self.tool_context.context_item(machine_id, thread_id, params["item"])
-            await asyncio.to_thread(self.context_records.record_item, machine_id, item)
+            item = await self.database.run(
+                self.tool_context.context_item, machine_id, thread_id, params["item"]
+            )
+            await self.database.run(self.context_records.record_item, machine_id, item)
             return
         if method == "rawResponse/completed":
             model = self.sessions.thread_settings.get(key, {}).get("model", "")
-            await asyncio.to_thread(self.context_records.record_response, machine_id, model, params)
+            await self.database.run(self.context_records.record_response, machine_id, model, params)
             return
         if key in self.message_history.rewriting and method in {
             "thread/reverted",
@@ -355,7 +365,7 @@ class SessionService:
             "thread/status/changed",
             "thread/settings/updated",
         }:
-            self.sessions.apply(machine_id, method, params)
+            await self.sessions.apply_event(machine_id, method, params)
             return
         if (
             method == "item/agentMessage/delta"
@@ -384,7 +394,7 @@ class SessionService:
                 duration_ms = round((timing[1] - timing[0]) * 1000) if timing else 0
                 tokens = params.get("contentTokenCount")
                 if duration_ms >= 500 and tokens is not None:
-                    metric = await asyncio.to_thread(
+                    metric = await self.database.run(
                         self.records.record_throughput,
                         machine_id,
                         thread_id,
@@ -394,7 +404,7 @@ class SessionService:
                     )
                 else:
                     metric = (
-                        await asyncio.to_thread(self.records.read, machine_id, thread_id, item_id)
+                        await self.database.run(self.records.read, machine_id, thread_id, item_id)
                     )["nexusTps"]
                 params = {**params, "item": {**params["item"], "nexusTps": metric}}
         if method in {
@@ -409,9 +419,9 @@ class SessionService:
                 for message, timing in self.sessions.message_timings.items()
                 if message[:2] != key
             }
-        self.sessions.apply(machine_id, method, params)
-        if method == "thread/tokenUsage/updated" and not self.tool_context.thread(
-            machine_id, thread_id
+        await self.sessions.apply_event(machine_id, method, params)
+        if method == "thread/tokenUsage/updated" and not await self.database.run(
+            self.tool_context.thread, machine_id, thread_id
         ):
             task = asyncio.create_task(self._remember_prefill_model(machine_id, thread_id))
             self.observer_tasks.add(task)
@@ -454,7 +464,7 @@ class SessionService:
         )
         origin = None
         if method in {"item/started", "item/completed"} and params["item"]["type"] == "userMessage":
-            origin = (await asyncio.to_thread(self.records.read, machine_id, thread_id, item_id))[
+            origin = (await self.database.run(self.records.read, machine_id, thread_id, item_id))[
                 "origin"
             ]
         if method == "thread/deleted":
@@ -495,7 +505,9 @@ class SessionService:
         if (
             message["method"] == "item/tool/call"
             and params.get("tool") == "read_original"
-            and self.tool_context.thread(machine_id, params.get("threadId"))
+            and await self.database.run(
+                self.tool_context.thread, machine_id, params.get("threadId")
+            )
         ):
             try:
                 result = await self.tool_context.read_original(machine_id, params)
@@ -595,7 +607,7 @@ class SessionService:
         await self._validate_projects(machine, machine["projects"])
         self._configurations().append(machine)
         if not self.demo:
-            self.store.save()
+            await self.database.run(self.store.save)
         await self._machine_event(machine["id"])
         return self._machine_view(machine)
 
@@ -615,7 +627,7 @@ class SessionService:
                 if cwd not in machine["projects"]:
                     del activity[cwd]
         if not self.demo:
-            self.store.save()
+            await self.database.run(self.store.save)
         await self._machine_event(machine_id)
         if projects_changed:
             self.search_sync.wake(machine_id)
@@ -646,7 +658,7 @@ class SessionService:
                 await self._validate_projects(machine, [cwd])
             machine["projects"].append(cwd)
             if not self.demo:
-                self.store.save()
+                await self.database.run(self.store.save)
             await self._machine_event(machine_id)
             self.search_sync.wake(machine_id)
         return self._machine_view(machine)
@@ -660,7 +672,7 @@ class SessionService:
             machine["projects"].remove(cwd)
             machine.get("projectActivity", {}).pop(cwd, None)
             if not self.demo:
-                self.store.save()
+                await self.database.run(self.store.save)
             await self._machine_event(machine_id)
             self.search_sync.wake(machine_id)
         return self._machine_view(machine)
@@ -692,7 +704,7 @@ class SessionService:
 
     async def _index_projects(self, machine: dict, threads: list[dict]) -> None:
         projects = machine.setdefault("projects", [])
-        cached = await asyncio.to_thread(self.search_index.project_activity, machine["id"])
+        cached = await self.database.run(self.search_index.project_activity, machine["id"])
         activity = {cwd: cached[cwd] for cwd in projects if cwd in cached}
         for thread in threads:
             cwd = thread.get("cwd")
@@ -704,7 +716,7 @@ class SessionService:
         if activity != machine.get("projectActivity", {}):
             machine["projectActivity"] = activity
             if not self.demo:
-                self.store.save()
+                await self.database.run(self.store.save)
             await self._machine_event(machine["id"])
 
     def _start_project_index(self, machine_id: str) -> None:
@@ -742,7 +754,7 @@ class SessionService:
                 activity[cwd] = max(activity.get(cwd, 0), thread_time(thread))
             machine["projectsInitialized"] = True
             if not self.demo:
-                self.store.save()
+                await self.database.run(self.store.save)
             await self._machine_event(machine_id)
             self.search_sync.wake(machine_id)
         except Exception as exc:
@@ -753,12 +765,12 @@ class SessionService:
         await self.terminals.close(machine_id)
         await self.disconnect_machine(machine_id)
         self._configurations().remove(machine)
-        self.sessions.forget_machine(machine_id)
+        await self.database.run(self.sessions.forget_machine, machine_id)
         self.listed_threads.pop(machine_id, None)
         self.runtime.status.pop(machine_id, None)
-        await asyncio.to_thread(self.search_index.remove, machine_id)
+        await self.database.run(self.search_index.remove, machine_id)
         if not self.demo:
-            self.store.save()
+            await self.database.run(self.store.save)
         await self.events.publish(machine_id, "nexus/machine/removed", {"machineId": machine_id})
 
     async def connect_machine(self, machine_id: str) -> dict:
@@ -934,10 +946,10 @@ class SessionService:
         return await self.runtime.disconnect(machine_id)
 
     async def _forget_thread(self, machine_id: str, thread_id: str) -> None:
-        self.agent_limits.forget(machine_id, thread_id)
-        self.sides.forget(machine_id, thread_id)
+        await self.agent_limits.forget(machine_id, thread_id)
+        await self.database.run(self.sides.forget, machine_id, thread_id)
         self.search_sync.forget(machine_id, thread_id)
-        await asyncio.to_thread(self.search_index.remove, machine_id, thread_id)
+        await self.database.run(self.search_index.remove, machine_id, thread_id)
         await self.events.publish(machine_id, "nexus/search/updated", {})
 
     async def rpc(self, machine_id: str, method: str, params: dict | None = None) -> dict:
@@ -961,9 +973,11 @@ class SessionService:
                 params, tool_token = await self.tool_context.configure(machine_id, method, params)
                 result = await self.demo_network.rpc(machine_id, method, params)
                 if tool_token:
-                    self.tool_context.bind(tool_token, result["thread"]["id"])
-                self.agent_limits.remember_result(machine_id, method, params, result)
-                self.sessions.apply_result(machine_id, method, params, result)
+                    await self.database.run(
+                        self.tool_context.bind, tool_token, result["thread"]["id"]
+                    )
+                await self.agent_limits.remember_created(machine_id, method, params, result)
+                await self.sessions.apply_response(machine_id, method, params, result)
             else:
                 result = await self._rpc_connection(
                     machine_id, self.runtime.connection(machine_id), method, params
@@ -1060,7 +1074,7 @@ class SessionService:
                 for key in allowed
                 if self.runtime.status.get(key[0], {}).get("status") != "disconnected"
             }
-        result = await asyncio.to_thread(
+        result = await self.database.run(
             self.search_index.query,
             term.strip(),
             mode,
@@ -1169,7 +1183,7 @@ class SessionService:
             if not directories:
                 return {"data": [], "nextCursor": None}
             if scope == "history" and params["sortKey"] == "recency_at":
-                result = await asyncio.to_thread(
+                result = await self.database.run(
                     self.search_index.query,
                     params.get("searchTerm") or "",
                     "list",
@@ -1214,7 +1228,7 @@ class SessionService:
                     return cached
                 raise NexusError(state.get("error") or "机器正在连接", status_code=502)
             if scope == "loaded":
-                completions = await asyncio.to_thread(self.search_index.completions, machine["id"])
+                completions = await self.database.run(self.search_index.completions, machine["id"])
                 loaded = await self.rpc(machine["id"], "thread/loaded/list", {})
                 hidden = (
                     self.runtime.connections[machine["id"]].hidden_threads
@@ -1544,10 +1558,12 @@ class SessionService:
             params["cursor"] = cursor
         result = await self.rpc(machine_id, "thread/turns/list", params)
         result = self.sides.visible(machine_id, thread_id, result)
-        await asyncio.to_thread(
+        await self.database.run(
             self.records.annotate, machine_id, thread_id, result.get("data", [])
         )
-        self.tool_context.annotate(machine_id, thread_id, result.get("data", []))
+        await self.database.run(
+            self.tool_context.annotate, machine_id, thread_id, result.get("data", [])
+        )
         return {"thread": summary["thread"], **result}
 
     async def _load_reasoning_summary(
@@ -1622,7 +1638,7 @@ class SessionService:
                 "reasoningEffort": None,
                 "serviceTier": None,
                 **deepcopy(self.sessions.thread_settings.get(key, {})),
-                **self.tool_context.settings(machine_id, thread_id),
+                **await self.database.run(self.tool_context.settings, machine_id, thread_id),
                 **self.agent_limits.settings(machine_id, thread_id),
             },
             "tokenUsage": deepcopy(self.sessions.token_usage.get(key)),
@@ -1639,7 +1655,7 @@ class SessionService:
             "thread": deepcopy(self.sessions.thread_details[key]),
             "settings": {
                 **deepcopy(self.sessions.thread_settings.get(key, {})),
-                **self.tool_context.settings(machine_id, thread_id),
+                **await self.database.run(self.tool_context.settings, machine_id, thread_id),
                 **self.agent_limits.settings(machine_id, thread_id),
             },
             "tokenUsage": deepcopy(self.sessions.token_usage.get(key)),
@@ -1654,8 +1670,8 @@ class SessionService:
         if side := self.sides.metadata(machine_id, thread_id):
             snapshot["thread"]["sideConversation"] = side
             snapshot = self.sides.visible(machine_id, thread_id, snapshot)
-        await asyncio.to_thread(self.records.annotate, machine_id, thread_id, snapshot["data"])
-        self.tool_context.annotate(machine_id, thread_id, snapshot["data"])
+        await self.database.run(self.records.annotate, machine_id, thread_id, snapshot["data"])
+        await self.database.run(self.tool_context.annotate, machine_id, thread_id, snapshot["data"])
         return snapshot
 
     async def snapshot(self, machine_id: str, thread_id: str, limit: int = 30) -> dict:
@@ -1872,7 +1888,7 @@ class SessionService:
             await self.agent_limits.gate_message(machine_id, thread_id, {"actor": "human"})
         async with self.turn_locks[(machine_id, thread_id)]:
             if "status" in body:
-                self.agent_limits.goal_changed(machine_id, thread_id)
+                await self.agent_limits.goal_changed(machine_id, thread_id)
             state = await self.thread_state(machine_id, thread_id)
             if state["thread"].get("archived"):
                 await self.rpc(machine_id, "thread/unarchive", {"threadId": thread_id})
@@ -1888,7 +1904,7 @@ class SessionService:
 
     async def stop_goal(self, machine_id: str, thread_id: str, origin: str = "user") -> dict:
         async with self.turn_locks[(machine_id, thread_id)]:
-            self.agent_limits.goal_changed(machine_id, thread_id)
+            await self.agent_limits.goal_changed(machine_id, thread_id)
             result = await self.rpc(
                 machine_id,
                 "thread/goal/set",
@@ -2218,7 +2234,7 @@ class SessionService:
         actor, actor_name = body.get("actor", "human"), body.get("actorName")
         params = {"threadId": thread_id, "input": input_items}
         if client_id:
-            await asyncio.to_thread(
+            await self.database.run(
                 self.records.record_origin,
                 machine_id,
                 thread_id,

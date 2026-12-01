@@ -226,7 +226,7 @@ class ResponsesSocket:
             cancelled = False
             response_id = None
             outputs = {}
-            with self.context.track_request(
+            async with self.context.track_request(
                 state,
                 turn_id,
                 kind + ".websocket",
@@ -374,19 +374,21 @@ async def proxy_http(context, request, state, payload, url, turn_id):
             await connection.close()
             return None
         metadata = {k: v for k, v in request.headers.items() if k in transient_headers}
-        prepared, candidates = context.prepare_input(
+        prepared, candidates = await context.database.run(
+            context.prepare_input,
             state,
             {**payload, "client_metadata": {**metadata, **payload.get("client_metadata", {})}},
             turn_id,
         )
-        if candidates and context.by_token(token)["compact"]:
+        if candidates and (await context.database.run(context.by_token, token))["compact"]:
             prepared = await context.while_connected(
                 request, context.compact(state, prepared, candidates, {}, url, turn_id, connection)
             )
             if prepared is None:
                 return Response(status_code=499)
-        for item in prepared["input"]:
-            context.service.context_records.record_item(state["machine"], item)
+        await context.database.run(
+            context.service.context_records.record_items, state["machine"], prepared["input"]
+        )
         events = await cleanup.enter_async_context(
             aclosing(connection.stream(state, prepared, turn_id))
         )
@@ -404,10 +406,10 @@ async def proxy_http(context, request, state, payload, url, turn_id):
             return Response(status_code=499)
 
         async def observe(event):
-            context.observe_output(state, event, turn_id)
+            await context.observe_event(state, event, turn_id)
             if event["type"] == "response.created":
                 if model := payload.get("model"):
-                    context.service.sessions.remember_prefill_model(
+                    await context.service.sessions.remember_model(
                         (state["machine"], state["thread"]), model
                     )
                 await context.upstream_changed(state, turn_id)
@@ -535,24 +537,34 @@ async def proxy_websocket(context, websocket, token, path):
                     )
                     continue
                 payload = {**payload, "input": raw_input + payload.get("input", [])}
-            state, turn_id = context.request_state(route, meta, payload)
+            state, turn_id = await context.database.run(context.request_state, route, meta, payload)
             raw = payload.get("input", [])
             try:
                 async with context.serving_locks[state["token"]]:
-                    prepared, candidates = context.prepare_input(state, payload, turn_id)
-                    if candidates and context.by_token(state["token"])["compact"]:
+                    prepared, candidates = await context.database.run(
+                        context.prepare_input, state, payload, turn_id
+                    )
+                    if (
+                        candidates
+                        and (await context.database.run(context.by_token, state["token"]))[
+                            "compact"
+                        ]
+                    ):
                         prepared = await context.compact(
                             state, prepared, candidates, {}, url, turn_id, connection
                         )
-                    for item in prepared["input"]:
-                        context.service.context_records.record_item(state["machine"], item)
+                    await context.database.run(
+                        context.service.context_records.record_items,
+                        state["machine"],
+                        prepared["input"],
+                    )
                 outputs = {}
                 async with aclosing(connection.stream(state, prepared, turn_id)) as events:
                     async for event in events:
-                        context.observe_output(state, event, turn_id)
+                        await context.observe_event(state, event, turn_id)
                         if event["type"] == "response.created":
                             if model := payload.get("model"):
-                                context.service.sessions.remember_prefill_model(
+                                await context.service.sessions.remember_model(
                                     (state["machine"], state["thread"]), model
                                 )
                             await context.upstream_changed(state, turn_id)

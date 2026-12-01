@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ from typing import Any
 class Store:
     def __init__(self, directory: Path):
         self.directory = directory
+        self.lock = threading.Lock()
         self.path = directory / "state.json"
         self.directory.mkdir(parents=True, exist_ok=True)
         if self.path.exists():
@@ -35,9 +37,10 @@ class Store:
             self.save()
 
     def save(self) -> None:
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + "\n")
-        temporary.replace(self.path)
+        with self.lock:
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + "\n")
+            temporary.replace(self.path)
 
     @property
     def machines(self) -> list[dict[str, Any]]:

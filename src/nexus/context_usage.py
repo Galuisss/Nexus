@@ -715,7 +715,7 @@ async def context_usage(service, machine_id: str, thread_id: str) -> dict:
         for record in records
         if record["type"] == "token_usage_record"
     }
-    native = await asyncio.to_thread(service.context_records.read, machine_id, threads)
+    native = await service.database.run(service.context_records.read, machine_id, threads)
     if not records and not service.demo:
         from .developer_inputs import preview_inputs
 

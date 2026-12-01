@@ -759,7 +759,13 @@ async function refreshRequests() {
   renderList();
 }
 
-async function refreshAll() {
+let refreshAllTask;
+function refreshAll() {
+  if (!refreshAllTask) refreshAllTask = refreshAllNow().finally(() => { refreshAllTask = null; });
+  return refreshAllTask;
+}
+
+async function refreshAllNow() {
   await refreshMachines().catch(error => toast(error, true));
   const results = await Promise.allSettled([refreshThreads(), refreshRequests(), terminalBrowser.refresh()]);
   results.forEach(result => { if (result.status === 'rejected') toast(result.reason, true); });
@@ -2161,7 +2167,13 @@ function reconnectClient() {
   } else if ($('offline-screen').open) location.reload();
 }
 
-async function syncClient() {
+let syncClientTask;
+function syncClient() {
+  if (!syncClientTask) syncClientTask = syncClientNow().finally(() => { syncClientTask = null; });
+  return syncClientTask;
+}
+
+async function syncClientNow() {
   await refreshAll();
   accountLimits.refresh();
   if (groupChat.visible) await groupChat.refresh();

@@ -359,7 +359,7 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             return {}
 
         async def rpc(*args):
-            service.agent_limits.native_event(
+            await service.agent_limits.native_event(
                 "local", "thread/status/changed", {"threadId": key[1]}
             )
             await asyncio.sleep(0)

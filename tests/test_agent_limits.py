@@ -158,7 +158,7 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_goal_change_clears_automatic_resume_intent(self):
         self.state.update(switchGoal=True, resumeGoal=True)
-        self.control.goal_changed(*self.key)
+        await self.control.goal_changed(*self.key)
         self.assertNotIn("switchGoal", self.state)
         self.assertNotIn("resumeGoal", self.state)
 

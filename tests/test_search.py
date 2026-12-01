@@ -143,6 +143,7 @@ class SearchSyncTests(unittest.IsolatedAsyncioTestCase):
         self.database = Database(Path(self.directory.name))
         self.index = SearchIndex(self.database)
         self.history = History()
+        self.history.database = self.database
         self.sync = SearchSync(self.history, self.index)
 
     async def asyncTearDown(self):

@@ -156,7 +156,7 @@ class AgentMessaging:
         self.service.store.data.setdefault("groups", {})[name] = [
             {"machineId": item["machineId"], "threadId": item["threadId"]} for item in members
         ]
-        self.service.store.save()
+        await self.service.database.run(self.service.store.save)
         await self.service.events.publish(
             "", "nexus/group/updated", {"groupName": name, "members": members}
         )
@@ -185,7 +185,7 @@ class AgentMessaging:
                 self.address(item["machineId"], item["threadId"]) for item in groups[name]
             ]
         if changed:
-            self.service.store.save()
+            await self.service.database.run(self.service.store.save)
         for name, members in changed.items():
             await self.service.events.publish(
                 "", "nexus/group/updated", {"groupName": name, "members": members}
@@ -196,9 +196,9 @@ class AgentMessaging:
         groups = self.service.store.data.get("groups", {})
         if name not in groups:
             raise NexusError("找不到这个群", status_code=404)
-        self.messages.delete(name)
+        await self.service.database.run(self.messages.delete, name)
         del groups[name]
-        self.service.store.save()
+        await self.service.database.run(self.service.store.save)
         await self.service.events.publish("", "nexus/group/deleted", {"groupName": name})
         return {"deleted": True}
 
@@ -226,7 +226,8 @@ class AgentMessaging:
                 if body.get("input") is not None
                 else body.get("text", "")
             )
-            record, created = self.messages.create(
+            record, created = await self.service.database.run(
+                self.messages.create,
                 group,
                 "human" if human else "agent",
                 sender,
@@ -317,7 +318,9 @@ class AgentMessaging:
                 data.append(result)
         result = {"senderBotId": sender, "data": data, "errors": errors}
         if record:
-            record = self.messages.finish(record["id"], {"data": data, "errors": errors})
+            record = await self.service.database.run(
+                self.messages.finish, record["id"], {"data": data, "errors": errors}
+            )
             await self.service.events.publish(
                 "", "nexus/group/message", {"groupName": group, "message": record}
             )

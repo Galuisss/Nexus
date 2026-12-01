@@ -46,6 +46,18 @@ class SessionState:
         self.message_timings: dict[tuple[str, str, str], tuple[float, float] | None] = {}
         self.usage_bootstrapped: set[tuple[str, str]] = set()
 
+    async def apply_event(self, machine_id, method, params):
+        if method == "thread/deleted" and self.database:
+            await self.database.run(self.apply, machine_id, method, params)
+        else:
+            self.apply(machine_id, method, params)
+
+    async def apply_response(self, machine_id, method, params, result):
+        if method == "thread/delete" and self.database:
+            await self.database.run(self.apply_result, machine_id, method, params, result)
+        else:
+            self.apply_result(machine_id, method, params, result)
+
     def apply(self, machine_id: str, method: str, params: dict) -> None:
         thread_id = params.get("threadId") or params.get("thread", {}).get("id")
         key = (machine_id, thread_id)
@@ -234,6 +246,16 @@ class SessionState:
                         ON CONFLICT(machine_id, thread_id) DO UPDATE SET model=excluded.model""",
                         (*key, model),
                     )
+
+    async def remember_model(self, key, model):
+        if model != self.last_models.get(key):
+            self.last_models[key] = model
+            if self.database:
+                await self.database.execute(
+                    """INSERT INTO thread_models VALUES (?, ?, ?)
+                    ON CONFLICT(machine_id, thread_id) DO UPDATE SET model=excluded.model""",
+                    (*key, model),
+                )
 
     def clear_machine(self, machine_id: str) -> None:
         self.retrying_turns = {

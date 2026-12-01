@@ -537,7 +537,9 @@ class SearchSync:
                 )
                 page = result["data"]
                 threads.update((thread["id"], thread) for thread in page)
-                pending, updates = await asyncio.to_thread(self.index.remember, machine_id, page)
+                pending, updates = await self.service.database.run(
+                    self.index.remember, machine_id, page
+                )
                 needed.update(thread["id"] for thread in pending)
                 await self._publish_threads(machine_id, updates)
                 if full:
@@ -589,7 +591,7 @@ class SearchSync:
                     ):
                         threads.pop(thread_id, None)
                         needed.discard(thread_id)
-                        await asyncio.to_thread(self.index.remove, machine_id, thread_id)
+                        await self.service.database.run(self.index.remove, machine_id, thread_id)
                         removed.add(thread_id)
                         return
                     raise
@@ -602,7 +604,7 @@ class SearchSync:
                 ):
                     threads.pop(thread_id, None)
                     needed.discard(thread_id)
-                    await asyncio.to_thread(self.index.remove, machine_id, thread_id)
+                    await self.service.database.run(self.index.remove, machine_id, thread_id)
                     return
                 threads[thread_id] = {
                     **thread,
@@ -615,7 +617,7 @@ class SearchSync:
         )
         if any(isinstance(result, Exception) for result in reads):
             raise next(result for result in reads if isinstance(result, Exception))
-        pending, updates = await asyncio.to_thread(
+        pending, updates = await self.service.database.run(
             self.index.remember,
             machine_id,
             [threads[thread_id] for thread_id in dirty & threads.keys()],
@@ -623,7 +625,9 @@ class SearchSync:
         needed.update(thread["id"] for thread in pending)
         needed.update((rebuild | (content or set())) & threads.keys())
         if full:
-            removed.update(await asyncio.to_thread(self.index.prune, machine_id, set(threads)))
+            removed.update(
+                await self.service.database.run(self.index.prune, machine_id, set(threads))
+            )
             self.reconciled[machine_id] = monotonic()
         await self._publish_threads(machine_id, updates, removed)
         await self._publish(machine_id)
@@ -668,7 +672,7 @@ class SearchSync:
 
     async def _sync_thread(self, machine_id: str, thread: dict, rebuild: bool) -> None:
         thread_id = thread["id"]
-        rowid, indexed, versions = await asyncio.to_thread(
+        rowid, indexed, versions = await self.service.database.run(
             self.index.versions, machine_id, thread_id
         )
         fresh = self.service.sessions.fresh_threads.get((machine_id, thread_id))
@@ -708,7 +712,7 @@ class SearchSync:
                             machine_id, "thread/items/list", {**params, "turnId": turn_id}
                         )
                     )
-        updated = await asyncio.to_thread(
+        updated = await self.service.database.run(
             self.index.replace_turns,
             rowid,
             turns,

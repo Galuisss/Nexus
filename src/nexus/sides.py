@@ -113,11 +113,10 @@ class SideConversations:
         )
         context = await frozen_context(self.service, machine_id, thread, fallback)
         value = json.dumps(context, ensure_ascii=False)
-        with self.database.lock, self.database.connection as db:
-            db.execute(
-                "UPDATE side_conversations SET shared_context=?, context_version=1 WHERE machine_id=? AND thread_id=?",
-                (value, machine_id, thread_id),
-            )
+        await self.database.execute(
+            "UPDATE side_conversations SET shared_context=?, context_version=1 WHERE machine_id=? AND thread_id=?",
+            (value, machine_id, thread_id),
+        )
         row["shared_context"] = value
         row["context_version"] = 1
 
@@ -154,7 +153,7 @@ class SideConversations:
         except NexusError as exc:
             if exc.code != -32600 or exc.message != f"thread not found: {thread_id}":
                 raise
-            self.forget(machine_id, thread_id)
+            await self.database.run(self.forget, machine_id, thread_id)
         await self.service.events.publish(
             machine_id, "nexus/side/deleted", {"threadId": thread_id, "parentThreadId": parent_id}
         )
@@ -197,13 +196,12 @@ class SideConversations:
             "number": number,
             "context_version": 1,
         }
-        with self.database.lock, self.database.connection as db:
-            db.execute(
-                """INSERT INTO side_conversations
-                (machine_id, thread_id, parent_thread_id, inherited_turn_id, created_at, shared_context, number, context_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                tuple(row.values()),
-            )
+        await self.database.execute(
+            """INSERT INTO side_conversations
+            (machine_id, thread_id, parent_thread_id, inherited_turn_id, created_at, shared_context, number, context_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            tuple(row.values()),
+        )
         self.saved[(machine_id, thread_id)] = row
         result["thread"]["sideConversation"] = self.metadata(machine_id, thread_id)
         await self.service.events.publish(
