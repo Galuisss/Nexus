@@ -1,7 +1,7 @@
-import { errorText } from './feedback.js?v=169';
-import { api, query, threadPath } from './api.js?v=169';
-import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=169';
-import * as throughput from './throughput.js?v=169';
+import { errorText } from './feedback.js?v=170';
+import { api, query, threadPath } from './api.js?v=170';
+import { applyTurnEvent, mergeTurn } from './conversation-state.js?v=170';
+import * as throughput from './throughput.js?v=170';
 
 // Each pane owns a controller; selection changes and history invalidation
 // discard pending reads without changing drafts or other pane state.

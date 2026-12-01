@@ -1,14 +1,14 @@
-import { setFeedback } from './feedback.js?v=169';
-import { t } from './i18n.js?v=169';
-import { api, query, responseError } from './api.js?v=169';
-import { fileUrl, filePreviewUrl, localFilePath } from './files.js?v=169';
-import { icon } from './icons.js?v=169';
-import { h } from './views.js?v=169';
-import { markdown } from './markdown.js?v=169';
-import { mountMermaid } from './mermaid.js?v=169';
-import { setupMachineFilter } from './machine-filter.js?v=169';
-import { showContextMenu } from './context-menu.js?v=169';
-import { PDFPreview } from './pdf-viewer.js?v=169';
+import { setFeedback } from './feedback.js?v=170';
+import { t } from './i18n.js?v=170';
+import { api, query, responseError } from './api.js?v=170';
+import { fileUrl, filePreviewUrl, localFilePath } from './files.js?v=170';
+import { icon } from './icons.js?v=170';
+import { h } from './views.js?v=170';
+import { markdown } from './markdown.js?v=170';
+import { mountMermaid } from './mermaid.js?v=170';
+import { setupMachineFilter } from './machine-filter.js?v=170';
+import { showContextMenu } from './context-menu.js?v=170';
+import { PDFPreview } from './pdf-viewer.js?v=170';
 
 const $ = id => document.getElementById(id);
 const imagePattern = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;

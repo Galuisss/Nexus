@@ -1,8 +1,8 @@
-import { t } from './i18n.js?v=169';
-import { marked, Renderer } from './vendor/marked.js?v=169';
-import DOMPurify from './vendor/purify.js?v=169';
-import katex from './vendor/katex.js?v=169';
-import { localFileReference } from './files.js?v=169';
+import { t } from './i18n.js?v=170';
+import { marked, Renderer } from './vendor/marked.js?v=170';
+import DOMPurify from './vendor/purify.js?v=170';
+import katex from './vendor/katex.js?v=170';
+import { localFileReference } from './files.js?v=170';
 
 const delimiters = [
   { left: '$$', right: '$$', displayMode: true },

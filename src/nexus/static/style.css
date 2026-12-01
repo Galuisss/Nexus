@@ -353,6 +353,8 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .message-editor:focus-within { border-color: var(--muted); }
 .message-edit-error { margin-top: 8px; color: var(--red); font-size: .875rem; }
 .message-edit-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.message-edit-upload { margin-right: auto; }
+.message-editor .message-edit-attachments { margin: 10px 0 0; }
 .message-image-path { display: flex; gap: 6px; align-items: center; margin-top: 7px; font-size: .8125rem; color: var(--muted); }
 .message-image-path .icon { width: 14px; height: 14px; }
 .message-image { display: block; margin-top: 10px; max-width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; }

@@ -100,7 +100,14 @@ class MessageHistory:
         raise NexusError("找不到分叉前的原始历史文件", status_code=409)
 
     async def prefix(
-        self, machine_id: str, thread_id: str, turn_id: str, item_id: str, *, inclusive: bool
+        self,
+        machine_id: str,
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        *,
+        inclusive: bool,
+        item_type: str = "agentMessage",
     ) -> MessagePrefix:
         cursor = None
         while True:
@@ -125,12 +132,17 @@ class MessageHistory:
             (
                 i
                 for i, item in enumerate(turn["items"])
-                if item["id"] == item_id and item["type"] == "agentMessage"
+                if item["id"] == item_id and item["type"] == item_type
             ),
             None,
         )
         if index is None:
-            raise NexusError("找不到这条模型消息，请刷新会话", status_code=404)
+            message = (
+                "找不到这条用户消息，请刷新会话"
+                if item_type == "userMessage"
+                else "找不到这条模型消息，请刷新会话"
+            )
+            raise NexusError(message, status_code=404)
         turn = deepcopy(turn)
         selected = turn["items"][index]
         complete = inclusive and turn["status"] == "completed" and index == len(turn["items"]) - 1
@@ -165,17 +177,40 @@ class MessageHistory:
             path = await self.ancestor_path(machine_id, path, boundary["thread_id"])
             end = boundary["end_byte_offset"]
 
-        raw_index = next(
-            (
-                i
-                for i, record in enumerate(records)
-                if record["type"] == "response_item"
-                and record["payload"].get("type") == "message"
-                and record["payload"].get("role") == "assistant"
-                and record["payload"].get("id") == item_id
-            ),
-            None,
-        )
+        if item_type == "userMessage":
+            # User response IDs differ from the visible item_completed IDs.
+            completed = next(
+                (
+                    i
+                    for i, record in enumerate(records)
+                    if record["type"] == "event_msg"
+                    and record["payload"].get("type") == "item_completed"
+                    and record["payload"].get("item", {}).get("id") == item_id
+                ),
+                0,
+            )
+            raw_index = next(
+                (
+                    i
+                    for i in reversed(range(completed))
+                    if records[i]["type"] == "response_item"
+                    and records[i]["payload"].get("type") == "message"
+                    and records[i]["payload"].get("role") == "user"
+                ),
+                None,
+            )
+        else:
+            raw_index = next(
+                (
+                    i
+                    for i, record in enumerate(records)
+                    if record["type"] == "response_item"
+                    and record["payload"].get("type") == "message"
+                    and record["payload"].get("role") == "assistant"
+                    and record["payload"].get("id") == item_id
+                ),
+                None,
+            )
         if raw_index is None:
             raise NexusError("这条消息仍在保存中，请稍后重试", status_code=409)
         if inclusive:

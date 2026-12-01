@@ -1,7 +1,7 @@
-import { t } from './i18n.js?v=169';
-import { api } from './api.js?v=169';
-import { fileAttachment, uploadFiles } from './files.js?v=169';
-import { isRunning, isTurnRunning, itemText, messageDelivery, messageOrigin, requestCards } from './views.js?v=169';
+import { t } from './i18n.js?v=170';
+import { api } from './api.js?v=170';
+import { fileAttachment, uploadFiles } from './files.js?v=170';
+import { isRunning, isTurnRunning, itemText, messageDelivery, messageOrigin, requestCards } from './views.js?v=170';
 
 export const draftStorageKey = key => `nexus-draft:${key}`;
 
@@ -184,7 +184,8 @@ export class ConversationActions {
     const turn = this.conversation.turns.find(turn => turn.id === turnId);
     const item = turn?.items.find(item => item.id === itemId && item.type === 'userMessage');
     if (!item) return;
-    state.editing = { itemId, turnId, text: itemText(item), hasAttachments: item.content.some(part => part.type !== 'text'), saving: false, regenerating: regenerate, wholeTurn };
+    const originalAttachments = item.content.filter(part => part.type !== 'text');
+    state.editing = { itemId, turnId, text: itemText(item), originalAttachments, attachments: [], hasAttachments: Boolean(originalAttachments.length), saving: false, uploading: false, regenerating: regenerate, wholeTurn };
     const delivery = messageDelivery(item);
     if (delivery) state.editing.origin = { actor: messageOrigin(item).kind, actorName: messageOrigin(item).name, delivery };
     if (regenerate) return this.saveEditedMessage();
@@ -201,27 +202,29 @@ export class ConversationActions {
   async saveEditedMessage() {
     const state = this.state;
     const editing = state.editing;
-    if (!editing || editing.saving || state.sending || (!editing.text.trim() && !editing.hasAttachments)) return;
+    if (!editing || editing.saving || editing.uploading || state.sending || (!editing.text.trim() && !editing.hasAttachments)) return;
     const context = this.context();
     let path = editing.wholeTurn ? `${context.path}/turns/${encodeURIComponent(editing.turnId)}/regenerate` : `${context.path}/messages/${encodeURIComponent(editing.itemId)}/edit`;
     const text = (editing.origin?.delivery.promptPrefix || '') + editing.text;
     const body = { turnId: editing.turnId, text, actor: 'human', ...editing.origin };
+    const attachments = editing.attachments.map(file => file.input);
+    if (attachments.length) body.attachments = attachments;
     if (editing.recovery) {
       if (this.running) return;
       path = `${context.path}/messages`;
-      body.input = [...editing.recovery.inputPrefix, ...(text.trim() ? [{ type: 'text', text }] : []), ...editing.recovery.attachments];
+      body.input = [...editing.recovery.inputPrefix, ...(text.trim() ? [{ type: 'text', text }] : []), ...editing.recovery.attachments, ...attachments];
     }
     editing.saving = true;
     this.onChange();
     try {
-      await api(path, { method: 'POST', body, timeout: editing.wholeTurn ? 60_000 : 30_000 });
+      await api(path, { method: 'POST', body, timeout: 60_000 });
       if (this.current(context) && state.editing === editing) state.editing = null;
       await this.committed(context, {}, { reload: true });
     } catch (error) {
       editing.regenerating = false;
       editing.wholeTurn = false;
       editing.error = error;
-      if (error.detail?.data?.reverted) editing.recovery = error.detail.data;
+      if (error.detail?.data?.reverted) editing.recovery = { ...error.detail.data, attachments: editing.originalAttachments };
     } finally {
       editing.saving = false;
       if (this.current(context)) this.onChange();
@@ -258,19 +261,27 @@ export class ConversationActions {
     } finally { this.state.settingsSaving = false; this.onChange(); }
   }
 
-  async addFiles(files, kind = 'file') {
-    if (!this.key || this.state.sending || !files.length) return;
+  async addFiles(files, kind = 'file', editing = null) {
+    if (!this.key || this.state.sending || !files.length || editing?.saving || editing?.uploading) return;
     const context = this.context();
     const uploadId = [...crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, '0')).join('');
     const directory = `${this.thread().cwd.replace(/\/$/, '')}/.nexus/attachments/${uploadId}`;
-    this.state.uploadingFiles += 1;
+    if (editing) editing.uploading = true;
+    else this.state.uploadingFiles += 1;
     this.onChange();
     try {
       const result = await uploadFiles(context.selection.machineId, directory, [...files]);
-      const attachments = this.state.attachments.get(context.key) || [];
+      const attachments = editing ? editing.attachments : this.state.attachments.get(context.key) || [];
       attachments.push(...result.files.map(file => fileAttachment(context.selection.machineId, file, kind)));
-      this.state.attachments.set(context.key, attachments);
-    } finally { this.state.uploadingFiles -= 1; this.onChange(); }
+      if (editing) {
+        editing.hasAttachments = Boolean(editing.originalAttachments.length || attachments.length);
+        editing.error = '';
+      } else this.state.attachments.set(context.key, attachments);
+    } finally {
+      if (editing) editing.uploading = false;
+      else this.state.uploadingFiles -= 1;
+      this.onChange();
+    }
   }
 
   async answer(form) {
@@ -328,7 +339,24 @@ export class ConversationActions {
   }
 
   bindEditor() {
+    const uploadImages = files => {
+      const editing = this.state.editing;
+      if (!editing) return;
+      this.addFiles(files, 'image', editing).catch(error => {
+        editing.error = error;
+        this.onChange();
+      });
+    };
     this.transcript.addEventListener('click', event => {
+      const form = event.target.closest('[data-edit-form]');
+      if (event.target.closest('[data-edit-images]')) form.querySelector('[data-edit-image-input]').click();
+      const remove = event.target.closest('[data-remove-edit-attachment]');
+      const editing = this.state.editing;
+      if (remove && editing && !editing.saving && !editing.uploading) {
+        editing.attachments.splice(Number(remove.dataset.removeEditAttachment), 1);
+        editing.hasAttachments = Boolean(editing.originalAttachments.length || editing.attachments.length);
+        this.onChange();
+      }
       const retry = event.target.closest('[data-retry-message]');
       if (!retry) return;
       const submission = this.conversation.submissions.get(retry.dataset.retryMessage);
@@ -336,12 +364,31 @@ export class ConversationActions {
         if (this.key === submission.key) this.conversation.onError(error);
       });
     });
+    this.transcript.addEventListener('change', event => {
+      if (!event.target.matches('[data-edit-image-input]')) return;
+      const files = [...event.target.files];
+      event.target.value = '';
+      uploadImages(files);
+    });
+    this.transcript.addEventListener('paste', event => {
+      if (!event.target.matches('.message-edit-input')) return;
+      const files = [...(event.clipboardData?.items || [])].filter(item => item.kind === 'file' && item.type.startsWith('image/')).map(item => item.getAsFile());
+      if (files.length) { event.preventDefault(); uploadImages(files); }
+    });
+    this.transcript.addEventListener('dragover', event => {
+      if (event.target.closest('[data-edit-form]') && event.dataTransfer?.types.includes('Files')) event.preventDefault();
+    });
+    this.transcript.addEventListener('drop', event => {
+      if (!event.target.closest('[data-edit-form]')) return;
+      const files = [...(event.dataTransfer?.files || [])].filter(file => file.type.startsWith('image/'));
+      if (files.length) { event.preventDefault(); uploadImages(files); }
+    });
     this.transcript.addEventListener('input', event => {
       const editing = this.state.editing;
       if (!event.target.matches('.message-edit-input') || !editing) return;
       editing.text = event.target.value;
       editing.error = '';
-      event.target.form.querySelector('[type="submit"]').disabled = editing.saving || (!editing.text.trim() && !editing.hasAttachments) || (editing.recovery && this.running);
+      event.target.form.querySelector('[type="submit"]').disabled = editing.saving || editing.uploading || (!editing.text.trim() && !editing.hasAttachments) || (editing.recovery && this.running);
     });
     this.transcript.addEventListener('compositionstart', event => {
       if (event.target.matches('.message-edit-input') && this.state.editing) this.state.editing.composing = true;

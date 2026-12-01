@@ -1,4 +1,4 @@
-import english from './en.js?v=169';
+import english from './en.js?v=170';
 
 // Shared by the page, offline screen, and service worker.
 export function translate(language, message, ...values) {

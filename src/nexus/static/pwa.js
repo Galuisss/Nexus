@@ -1,5 +1,5 @@
-import { t, locale } from './i18n.js?v=169';
-import { api, ApiError } from './api.js?v=169';
+import { t, locale } from './i18n.js?v=170';
+import { api, ApiError } from './api.js?v=170';
 
 let installPrompt;
 

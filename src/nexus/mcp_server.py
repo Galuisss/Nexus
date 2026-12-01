@@ -583,16 +583,24 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         item_id: str,
         text: str,
         actor_name: str = "MCP",
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Replace a historical user message in the same conversation and regenerate from its turn.
+        """Replace a historical user message and continue from that message.
 
-        Stops the active turn and removes the edited turn and all later turns. Earlier user inputs
-        in the same turn and the message's attachments are retained. Files keep their current state.
+        Stops the active turn and removes the selected message and subsequent history. Earlier
+        same-turn context and the message's attachments are retained. Optional attachments add native
+        image or other non-text inputs. Files keep their current state.
         """
         return await api.request(
             "POST",
             f"{_thread_path(machine_id, thread_id)}/messages/{quote(item_id, safe='')}/edit",
-            json={"turnId": turn_id, "text": text, "actor": "agent", "actorName": actor_name},
+            json=_params(
+                turnId=turn_id,
+                text=text,
+                actor="agent",
+                actorName=actor_name,
+                attachments=attachments,
+            ),
         )
 
     @server.tool()

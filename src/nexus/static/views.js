@@ -1,9 +1,9 @@
-import { conversationStatus, machineLabel, outcomeLabel, errorText, errorDetail } from './feedback.js?v=169';
-import { t, locale } from './i18n.js?v=169';
-import { markdown } from './markdown.js?v=169';
-import { icon } from './icons.js?v=169';
-import * as throughput from './throughput.js?v=169';
-import { fileUrl } from './files.js?v=169';
+import { conversationStatus, machineLabel, outcomeLabel, errorText, errorDetail } from './feedback.js?v=170';
+import { t, locale } from './i18n.js?v=170';
+import { markdown } from './markdown.js?v=170';
+import { icon } from './icons.js?v=170';
+import * as throughput from './throughput.js?v=170';
+import { fileUrl } from './files.js?v=170';
 
 export const h = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 export { markdown };
@@ -294,7 +294,8 @@ function collabItem(item, agents) {
 }
 
 export function messageEditor(editing, running = false) {
-  return `<form class="message-editor" data-edit-form><textarea class="message-edit-input" data-item-id="${h(editing.itemId)}" aria-label="${t("编辑消息")}" rows="3" ${editing.saving ? 'disabled' : ''} data-i18n-aria-label="编辑消息">${h(editing.text)}</textarea>${editing.error ? `<div class="message-edit-error" role="alert">${h(errorText(editing.error))}</div>` : ''}<div class="message-edit-actions"><button class="button subtle" type="button" data-cancel-edit ${editing.saving ? 'disabled' : ''} data-i18n="取消">${t("取消")}</button><button class="button primary" type="submit" ${editing.saving || (!editing.text.trim() && !editing.hasAttachments) || (editing.recovery && running) ? 'disabled' : ''}>${editing.saving ? t("正在重新发送…") : running ? t("停止并重新发送") : t("重新发送")}</button></div></form>`;
+  const attachments = (editing.attachments || []).map((file, index) => `<div class="attachment-chip"><button type="button" class="attachment-preview" data-preview-image aria-label="${t("预览图片")}" data-i18n-aria-label="预览图片"><img src="${h(file.preview)}" alt="${h(file.name)}"></button><span>${h(file.name)}</span><button type="button" data-remove-edit-attachment="${index}" aria-label="${t("移除附件")}" ${editing.saving || editing.uploading ? 'disabled' : ''} data-i18n-aria-label="移除附件">${icon('x')}</button></div>`).join('');
+  return `<form class="message-editor" data-edit-form><textarea class="message-edit-input" data-item-id="${h(editing.itemId)}" aria-label="${t("编辑消息")}" rows="3" ${editing.saving ? 'disabled' : ''} data-i18n-aria-label="编辑消息">${h(editing.text)}</textarea>${attachments ? `<div class="attachment-chips message-edit-attachments">${attachments}</div>` : ''}${editing.error ? `<div class="message-edit-error" role="alert">${h(errorText(editing.error))}</div>` : ''}<input type="file" accept="image/*" multiple hidden data-edit-image-input><div class="message-edit-actions"><button class="icon-button message-edit-upload" type="button" data-edit-images aria-label="${t("上传图片")}" data-tooltip="${t("上传图片")}" ${editing.saving || editing.uploading ? 'disabled' : ''} data-i18n-aria-label="上传图片" data-i18n-data-tooltip="上传图片">${editing.uploading ? '<span class="spinner"></span>' : icon('image')}</button><button class="button subtle" type="button" data-cancel-edit ${editing.saving ? 'disabled' : ''} data-i18n="取消">${t("取消")}</button><button class="button primary" type="submit" ${editing.saving || editing.uploading || (!editing.text.trim() && !editing.hasAttachments) || (editing.recovery && running) ? 'disabled' : ''}>${editing.saving ? t("正在重新发送…") : running ? t("停止并重新发送") : t("重新发送")}</button></div></form>`;
 }
 
 function userContent(item, machineId, imageVersion) {

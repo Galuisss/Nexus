@@ -2021,8 +2021,8 @@ class SessionService:
         if not turn_id or not isinstance(text, str):
             raise NexusError("编辑消息需要 turnId 和 text")
         async with self.turn_locks[(machine_id, thread_id)]:
-            await self.thread_state(machine_id, thread_id)
-            cursor, inputs, original = None, [], None
+            state = await self.thread_state(machine_id, thread_id)
+            cursor, has_prefix, original = None, False, None
             while original is None:
                 page = await self.rpc(
                     machine_id,
@@ -2040,16 +2040,30 @@ class SessionService:
                     if item["id"] == item_id and item["type"] == "userMessage":
                         original = item
                         break
-                    if item["type"] == "userMessage":
-                        inputs.extend(deepcopy(item["content"]))
+                    has_prefix = True
                 cursor = page.get("nextCursor")
                 if not cursor and original is None:
                     raise NexusError("找不到这条用户消息，请刷新会话", status_code=404)
             attachments = [deepcopy(part) for part in original["content"] if part["type"] != "text"]
+            attachments.extend(deepcopy(body.get("attachments", [])))
             if not text.strip() and not attachments:
                 raise NexusError("消息内容不能为空")
-            prefix_length = len(inputs)
-            inputs.extend(([{"type": "text", "text": text}] if text.strip() else []) + attachments)
+            inputs = ([{"type": "text", "text": text}] if text.strip() else []) + attachments
+            prefix = None
+            if has_prefix:
+                prefix = await self.message_history.prefix(
+                    machine_id,
+                    thread_id,
+                    turn_id,
+                    item_id,
+                    inclusive=False,
+                    item_type="userMessage",
+                )
+            if state["thread"].get("archived"):
+                await self.rpc(machine_id, "thread/unarchive", {"threadId": thread_id})
+                await self.rpc(
+                    machine_id, "thread/resume", {"threadId": thread_id, "excludeTurns": True}
+                )
             if active := await self.active_turn_id(machine_id, thread_id):
                 after = self.events.sequence
                 await self.interrupt(machine_id, thread_id, active)
@@ -2057,9 +2071,14 @@ class SessionService:
                     await self._wait_turn_end(machine_id, thread_id, active, after)
                 except TimeoutError:
                     raise NexusError("当前轮仍在停止中，请稍后重新发送", status_code=409) from None
-            await self.rpc(
-                machine_id, "thread/revert", {"threadId": thread_id, "beforeTurnId": turn_id}
-            )
+            async with self.message_history.rewrite(machine_id, thread_id):
+                await self.rpc(
+                    machine_id, "thread/revert", {"threadId": thread_id, "beforeTurnId": turn_id}
+                )
+                if prefix:
+                    await self.message_history.append(
+                        machine_id, thread_id, prefix, state["settings"]
+                    )
             self.sessions.active_turns.pop((machine_id, thread_id), None)
             try:
                 return await self._send_message(
@@ -2068,7 +2087,7 @@ class SessionService:
             except NexusError as exc:
                 exc.data = {
                     "reverted": True,
-                    "inputPrefix": inputs[:prefix_length],
+                    "inputPrefix": [],
                     "attachments": attachments,
                 }
                 raise

@@ -1,15 +1,15 @@
-import { conversationFeedback, activityLabel, errorDetail, setFeedback } from './feedback.js?v=169';
-import { t, locale } from './i18n.js?v=169';
-import { api, threadPath, ApiError } from './api.js?v=169';
-import { icon } from './icons.js?v=169';
-import { ConversationRenderer } from './conversation.js?v=169';
-import { ConversationController } from './conversation-controller.js?v=169';
-import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=169';
-import * as view from './views.js?v=169';
-import * as composer from './composer.js?v=169';
-import { GoalPanel } from './goals.js?v=169';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=169';
-import { toolCompactControl } from './features.js?v=169';
+import { conversationFeedback, activityLabel, errorDetail, setFeedback } from './feedback.js?v=170';
+import { t, locale } from './i18n.js?v=170';
+import { api, threadPath, ApiError } from './api.js?v=170';
+import { icon } from './icons.js?v=170';
+import { ConversationRenderer } from './conversation.js?v=170';
+import { ConversationController } from './conversation-controller.js?v=170';
+import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js?v=170';
+import * as view from './views.js?v=170';
+import * as composer from './composer.js?v=170';
+import { GoalPanel } from './goals.js?v=170';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js?v=170';
+import { toolCompactControl } from './features.js?v=170';
 
 const $ = id => document.getElementById(`side-${id}`);
 

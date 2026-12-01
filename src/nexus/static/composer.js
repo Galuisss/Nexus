@@ -1,5 +1,5 @@
-import { t, locale } from './i18n.js?v=169';
-import { h } from './views.js?v=169';
+import { t, locale } from './i18n.js?v=170';
+import { h } from './views.js?v=170';
 
 export function submitOnEnter(event) {
   if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
