@@ -95,7 +95,7 @@ export class ConversationActions {
   }
 
   async committed(context, result, { reload = false } = {}) {
-    this.onCommit(context);
+    this.onCommit(context, result);
     if (!this.current(context)) return;
     if (reload) {
       this.state.tokenUsage = null;

@@ -24,6 +24,7 @@ JS_STATIC_LITERAL_RE = re.compile(r"""(?P<quote>['"])(?P<path>/static/[^'"?#]+)(
 HTML_ATTR_RE = re.compile(
     r"""(?P<attr>\b(?:src|href))=(?P<quote>["'])(?P<path>[^"'?#]+)(?P=quote)"""
 )
+CSS_URL_RE = re.compile(r"""url\(\s*(?P<quote>['"]?)(?P<path>[^)'"?#]+)(?P=quote)\s*\)""")
 SW_IMPORT_RE = re.compile(
     r"""(?P<prefix>\bfrom\s+)(?P<quote>['"])(?P<path>\./static/[^'"?#]+)(?P=quote)"""
 )
@@ -186,7 +187,7 @@ class FrontendAssets:
             name = entry.name
             if name == "sw.js":
                 continue
-            if entry.suffix == ".js" or name in {
+            if entry.suffix in {".js", ".css"} or name in {
                 "index.html",
                 "offline.html",
                 "manifest.webmanifest",
@@ -195,6 +196,9 @@ class FrontendAssets:
                 managed.add(name)
         vendor_dir = self.static_dir / "vendor"
         if vendor_dir.is_dir():
+            for entry in vendor_dir.iterdir():
+                if entry.is_file() and entry.suffix == ".css":
+                    managed.add(entry.relative_to(self.static_dir).as_posix())
             for viewer in vendor_dir.glob("pdfjs-*/web/viewer.html"):
                 if viewer.is_file():
                     managed.add(viewer.relative_to(self.static_dir).as_posix())
@@ -397,6 +401,19 @@ class FrontendAssets:
                 return f"{match.group('attr')}={match.group('quote')}{raw_path}?v={ver}{match.group('quote')}"
 
             return HTML_ATTR_RE.sub(replace_html_attr, text)
+
+        if rel.endswith(".css"):
+
+            def replace_css_url(match: re.Match) -> str:
+                raw_path = match.group("path").strip()
+                target = _normalize_rel(base_dir, raw_path)
+                ver = version_of(target) if target else None
+                if not ver:
+                    return match.group(0)
+                quote = match.group("quote")
+                return f"url({quote}{raw_path}?v={ver}{quote})"
+
+            return CSS_URL_RE.sub(replace_css_url, text)
 
         if rel.endswith(".webmanifest"):
             data = json.loads(text)

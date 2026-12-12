@@ -10,7 +10,9 @@ from uuid import uuid4
 from .errors import NexusError
 
 logger = logging.getLogger(__name__)
-ROLLOUT_ID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
+ROLLOUT_ID = re.compile(
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f-]+)?\.jsonl$"
+)
 
 
 class HistoryWatch:
@@ -151,6 +153,8 @@ class HistoryWatch:
                     ):
                         continue
                     observed = key in self.service.sessions.observed_threads
+                    if observed and key in getattr(self.service.sessions, "active_turns", {}):
+                        continue
                     self.service.search_sync.wake(machine_id, thread_id, external=not observed)
                 if full:
                     self.service.search_sync.wake(machine_id)

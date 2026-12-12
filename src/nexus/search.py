@@ -40,6 +40,7 @@ def turn_version(turn: dict) -> str:
 
 class SearchIndex:
     def __init__(self, database: Database):
+        self.database = database
         self.lock = database.lock
         self.db = database.connection
         self.db.executescript("""
@@ -93,6 +94,24 @@ class SearchIndex:
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS threads_scope ON threads(machine_id, cwd, archived, recency_at DESC)"
             )
+            self._threads_cache: dict[int, dict] = {}
+            self._reload_threads_cache()
+
+    def _reload_threads_cache(self) -> None:
+        self._threads_cache = {
+            row["id"]: {
+                "id": row["id"],
+                "machine_id": row["machine_id"],
+                "thread_id": row["thread_id"],
+                "cwd": row["cwd"],
+                "recency_at": row["recency_at"],
+                "archived": bool(row["archived"]),
+                "metadata": json.loads(row["metadata"]),
+            }
+            for row in self.db.execute(
+                "SELECT id, machine_id, thread_id, cwd, recency_at, archived, metadata FROM threads"
+            )
+        }
 
     def remember(self, machine_id: str, threads: list[dict]) -> tuple[list[dict], list[dict]]:
         pending, changed = [], []
@@ -154,6 +173,15 @@ class SearchIndex:
                 """,
                     (row["id"], title, title.casefold()),
                 )
+                self._threads_cache[row["id"]] = {
+                    "id": row["id"],
+                    "machine_id": machine_id,
+                    "thread_id": thread["id"],
+                    "cwd": thread["cwd"],
+                    "recency_at": thread_time(metadata),
+                    "archived": bool(thread.get("archived")),
+                    "metadata": metadata,
+                }
                 if (
                     row["indexed_version"] != version
                     or thread.get("status", {}).get("type") == "active"
@@ -164,49 +192,70 @@ class SearchIndex:
         return pending, changed
 
     def all_addresses(self) -> list[dict]:
-        with self.lock:
-            rows = self.db.execute("SELECT machine_id, metadata FROM threads").fetchall()
-        return [{**json.loads(row["metadata"]), "machineId": row["machine_id"]} for row in rows]
+        return [
+            {**entry["metadata"], "machineId": entry["machine_id"]}
+            for entry in list(self._threads_cache.values())
+        ]
 
     def completions(self, machine_id: str) -> dict[str, int]:
-        with self.lock:
-            return dict(
-                self.db.execute(
-                    "SELECT thread_id, json_extract(metadata, '$.lastCompletedAt') FROM threads WHERE machine_id=?",
-                    (machine_id,),
-                )
-            )
+        return {
+            entry["thread_id"]: entry["metadata"].get("lastCompletedAt")
+            for entry in list(self._threads_cache.values())
+            if entry["machine_id"] == machine_id
+        }
 
     def project_activity(self, machine_id: str) -> dict[str, int]:
-        with self.lock:
-            return dict(
-                self.db.execute(
-                    "SELECT cwd, max(recency_at) FROM threads WHERE machine_id=? GROUP BY cwd",
-                    (machine_id,),
-                )
-            )
+        activity: dict[str, float] = {}
+        for entry in list(self._threads_cache.values()):
+            if entry["machine_id"] != machine_id:
+                continue
+            cwd = entry["cwd"]
+            recency = entry["recency_at"]
+            if cwd not in activity or recency > activity[cwd]:
+                activity[cwd] = recency
+        return activity
 
     def find_addresses(self, identifier: str, machine_id: str | None = None) -> list[dict]:
-        with self.lock:
-            rows = self.db.execute(
-                "SELECT machine_id, metadata FROM threads WHERE (thread_id=? OR substr(thread_id, -6)=?)"
-                + (" AND machine_id=?" if machine_id else ""),
-                (identifier, identifier, machine_id) if machine_id else (identifier, identifier),
-            ).fetchall()
-        return [{**json.loads(row["metadata"]), "machineId": row["machine_id"]} for row in rows]
+        return [
+            {**entry["metadata"], "machineId": entry["machine_id"]}
+            for entry in list(self._threads_cache.values())
+            if (entry["thread_id"] == identifier or entry["thread_id"][-6:] == identifier)
+            and (not machine_id or entry["machine_id"] == machine_id)
+        ]
 
     def versions(self, machine_id: str, thread_id: str) -> tuple[int, bool, dict[str, str]]:
-        with self.lock:
-            row = self.db.execute(
+        with self.database.reader() as conn:
+            row = conn.execute(
                 "SELECT id, indexed_version FROM threads WHERE machine_id=? AND thread_id=?",
                 (machine_id, thread_id),
             ).fetchone()
             versions = dict(
-                self.db.execute(
+                conn.execute(
                     "SELECT turn_id, version FROM turns WHERE thread_rowid=?", (row["id"],)
                 )
             )
             return row["id"], row["indexed_version"] is not None, versions
+
+    def index_item(self, machine_id: str, thread_id: str, turn_id: str, item: dict) -> None:
+        text = message_text(item)
+        item_id = item.get("id")
+        if not text or not item_id or not turn_id:
+            return
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT id FROM threads WHERE machine_id=? AND thread_id=?",
+                (machine_id, thread_id),
+            ).fetchone()
+            if not row:
+                return
+            self.db.execute(
+                """INSERT INTO documents(thread_rowid, turn_id, item_id, kind, text, folded)
+                   VALUES (?, ?, ?, 'content', ?, ?)
+                   ON CONFLICT(thread_rowid, turn_id, item_id) DO UPDATE
+                   SET text=excluded.text, folded=excluded.folded
+                   WHERE documents.text != excluded.text""",
+                (row["id"], turn_id, item_id, text, text.casefold()),
+            )
 
     def replace_turns(
         self, rowid: int, turns: list[dict], entries: list[dict], changed: set[str], version: str
@@ -219,7 +268,8 @@ class SearchIndex:
                     "SELECT turn_id FROM turns WHERE thread_rowid=?", (rowid,)
                 )
             }
-            for turn_id in changed | (old - retained):
+            removed_turns = old - retained
+            for turn_id in removed_turns:
                 self.db.execute(
                     "DELETE FROM documents WHERE thread_rowid=? AND turn_id=? AND kind='content'",
                     (rowid, turn_id),
@@ -227,15 +277,37 @@ class SearchIndex:
                 self.db.execute(
                     "DELETE FROM turns WHERE thread_rowid=? AND turn_id=?", (rowid, turn_id)
                 )
+            desired_by_turn: dict[str, dict[str, str]] = defaultdict(dict)
             for entry in entries:
+                turn_id = entry["turnId"]
+                if turn_id not in retained:
+                    continue
                 item = entry["item"]
                 text = message_text(item)
-                if text and entry["turnId"] in retained:
+                if text:
+                    desired_by_turn[turn_id][item["id"]] = text
+            for turn_id in changed & retained:
+                existing = dict(
                     self.db.execute(
-                        """INSERT INTO documents(thread_rowid, turn_id, item_id, kind, text, folded)
-                                       VALUES (?, ?, ?, 'content', ?, ?)""",
-                        (rowid, entry["turnId"], item["id"], text, text.casefold()),
+                        "SELECT item_id, text FROM documents WHERE thread_rowid=? AND turn_id=? AND kind='content'",
+                        (rowid, turn_id),
                     )
+                )
+                desired = desired_by_turn.get(turn_id, {})
+                for item_id in existing.keys() - desired.keys():
+                    self.db.execute(
+                        "DELETE FROM documents WHERE thread_rowid=? AND turn_id=? AND item_id=? AND kind='content'",
+                        (rowid, turn_id, item_id),
+                    )
+                for item_id, text in desired.items():
+                    if existing.get(item_id) != text:
+                        self.db.execute(
+                            """INSERT INTO documents(thread_rowid, turn_id, item_id, kind, text, folded)
+                               VALUES (?, ?, ?, 'content', ?, ?)
+                               ON CONFLICT(thread_rowid, turn_id, item_id) DO UPDATE
+                               SET text=excluded.text, folded=excluded.folded""",
+                            (rowid, turn_id, item_id, text, text.casefold()),
+                        )
             self.db.executemany(
                 "INSERT OR REPLACE INTO turns VALUES (?, ?, ?)",
                 [(rowid, turn["id"], turn_version(turn)) for turn in turns],
@@ -248,10 +320,14 @@ class SearchIndex:
             if metadata.get("lastCompletedAt") == completed:
                 return None
             metadata["lastCompletedAt"] = completed
+            recency = thread_time(metadata)
             self.db.execute(
                 "UPDATE threads SET metadata=?, recency_at=? WHERE id=?",
-                (json.dumps(metadata, ensure_ascii=False), thread_time(metadata), rowid),
+                (json.dumps(metadata, ensure_ascii=False), recency, rowid),
             )
+            if cached := self._threads_cache.get(rowid):
+                cached["metadata"] = metadata
+                cached["recency_at"] = recency
             return metadata
 
     def prune(self, machine_id: str, retained: set[str]) -> list[str]:
@@ -261,6 +337,8 @@ class SearchIndex:
             ).fetchall()
             removed = [row for row in rows if row["thread_id"] not in retained]
             self.db.executemany("DELETE FROM threads WHERE id=?", [(row["id"],) for row in removed])
+            for row in removed:
+                self._threads_cache.pop(row["id"], None)
             return [row["thread_id"] for row in removed]
 
     def remove(self, machine_id: str, thread_id: str | None = None) -> None:
@@ -270,6 +348,11 @@ class SearchIndex:
                 + (" AND thread_id=?" if thread_id else ""),
                 (machine_id, thread_id) if thread_id else (machine_id,),
             )
+            for rid, entry in list(self._threads_cache.items()):
+                if entry["machine_id"] == machine_id and (
+                    thread_id is None or entry["thread_id"] == thread_id
+                ):
+                    self._threads_cache.pop(rid, None)
 
     def query(
         self,
@@ -285,6 +368,53 @@ class SearchIndex:
         if not projects or allowed == set() or not term and mode != "list":
             return {"data": [], "nextCursor": None}
         folded = term.casefold()
+        if mode in {"list", "id", "title"}:
+            project_set = set(projects)
+            cursor_key = None
+            if cursor:
+                try:
+                    recency, rowid = json.loads(base64.urlsafe_b64decode(cursor))
+                    cursor_key = (recency, rowid)
+                except (ValueError, TypeError) as exc:
+                    raise NexusError("搜索分页位置无效") from exc
+            matched = []
+            term_lower = term.lower()
+            for entry in list(self._threads_cache.values()):
+                if (entry["machine_id"], entry["cwd"]) not in project_set:
+                    continue
+                if allowed is not None and (entry["machine_id"], entry["thread_id"]) not in allowed:
+                    continue
+                if archived is not None and entry["archived"] != bool(archived):
+                    continue
+                if cursor_key is not None and (
+                    entry["recency_at"] > cursor_key[0]
+                    or (entry["recency_at"] == cursor_key[0] and entry["id"] >= cursor_key[1])
+                ):
+                    continue
+                meta = entry["metadata"]
+                if mode == "list" and term_lower:
+                    haystack = (
+                        f"{meta.get('name') or ''}\n{meta.get('preview') or ''}\n{entry['cwd']}"
+                    ).lower()
+                    if term_lower not in haystack:
+                        continue
+                elif mode == "id":
+                    if not entry["thread_id"].lower().endswith(folded):
+                        continue
+                elif mode == "title":
+                    if folded not in title_of(meta).casefold():
+                        continue
+                matched.append(entry)
+            matched.sort(key=lambda e: (e["recency_at"], e["id"]), reverse=True)
+            page = matched[: limit + 1]
+            data = [dict(entry["metadata"]) for entry in page[:limit]]
+            next_cursor = None
+            if len(page) > limit:
+                last = page[limit - 1]
+                next_cursor = base64.urlsafe_b64encode(
+                    json.dumps([last["recency_at"], last["id"]]).encode()
+                ).decode()
+            return {"data": data, "nextCursor": next_cursor}
         args: list = []
         if mode in {"id", "list"}:
             statement = "SELECT t.*, NULL AS text, NULL AS kind FROM threads t"
@@ -333,8 +463,8 @@ class SearchIndex:
             scope += " AND (t.recency_at < ? OR (t.recency_at=? AND t.id < ?))"
             args.extend([recency, recency, rowid])
         args.append(limit + 1)
-        with self.lock:
-            rows = self.db.execute(
+        with self.database.reader() as conn:
+            rows = conn.execute(
                 f"""
                 {statement}
                 WHERE {scope} ORDER BY t.recency_at DESC, t.id DESC LIMIT ?
@@ -576,10 +706,19 @@ class SearchSync:
                 dirty.add(thread_id)
         semaphore = asyncio.Semaphore(4)
 
+        canonical_dirty: set[str] = set()
+
         async def read_dirty(thread_id: str):
             async with semaphore:
                 try:
-                    thread = (await self.service.read_thread(machine_id, thread_id))["thread"]
+                    try:
+                        thread = (
+                            await self.service.read_thread(
+                                machine_id, thread_id, include_shared_context=False
+                            )
+                        )["thread"]
+                    except TypeError:
+                        thread = (await self.service.read_thread(machine_id, thread_id))["thread"]
                 except NexusError as exc:
                     if (
                         exc.status_code == 404
@@ -595,6 +734,7 @@ class SearchSync:
                         removed.add(thread_id)
                         return
                     raise
+                canonical_id = thread["id"]
                 if (
                     thread.get("cwd") not in machine.get("projects", [])
                     or thread.get("ephemeral")
@@ -603,14 +743,20 @@ class SearchSync:
                     and "subAgent" in thread["source"]
                 ):
                     threads.pop(thread_id, None)
+                    threads.pop(canonical_id, None)
                     needed.discard(thread_id)
-                    await self.service.database.run(self.index.remove, machine_id, thread_id)
+                    needed.discard(canonical_id)
+                    await self.service.database.run(self.index.remove, machine_id, canonical_id)
                     return
-                threads[thread_id] = {
+                if canonical_id != thread_id:
+                    threads.pop(thread_id, None)
+                    needed.discard(thread_id)
+                threads[canonical_id] = {
                     **thread,
                     "machineId": machine_id,
                     "machineName": machine["name"],
                 }
+                canonical_dirty.add(canonical_id)
 
         reads = await asyncio.gather(
             *(read_dirty(thread_id) for thread_id in dirty), return_exceptions=True
@@ -620,7 +766,7 @@ class SearchSync:
         pending, updates = await self.service.database.run(
             self.index.remember,
             machine_id,
-            [threads[thread_id] for thread_id in dirty & threads.keys()],
+            [threads[thread_id] for thread_id in canonical_dirty & threads.keys()],
         )
         needed.update(thread["id"] for thread in pending)
         needed.update((rebuild | (content or set())) & threads.keys())
@@ -636,7 +782,7 @@ class SearchSync:
             async with semaphore:
                 await self._sync_thread(machine_id, thread, thread["id"] in rebuild)
 
-        sync_ids = sorted(needed)
+        sync_ids = sorted(needed & threads.keys())
         results = await asyncio.gather(
             *(sync(threads[thread_id]) for thread_id in sync_ids), return_exceptions=True
         )
@@ -672,7 +818,7 @@ class SearchSync:
 
     async def _sync_thread(self, machine_id: str, thread: dict, rebuild: bool) -> None:
         thread_id = thread["id"]
-        rowid, indexed, versions = await self.service.database.run(
+        rowid, indexed, versions = await self.service.database.run_read(
             self.index.versions, machine_id, thread_id
         )
         fresh = self.service.sessions.fresh_threads.get((machine_id, thread_id))
@@ -689,12 +835,17 @@ class SearchSync:
                     "sortDirection": "asc",
                 },
             )
+            observed_active = (machine_id, thread_id) in getattr(
+                self.service.sessions, "observed_threads", set()
+            ) and (machine_id, thread_id) in getattr(self.service.sessions, "active_turns", {})
             changed = {
                 turn["id"]
                 for turn in turns
                 if rebuild
                 or versions.get(turn["id"]) != turn_version(turn)
-                or turn["status"] in {"inProgress", "active"}
+                or (
+                    turn["status"] in {"inProgress", "active"} and not (indexed and observed_active)
+                )
             }
             params = {
                 "threadId": thread_id,

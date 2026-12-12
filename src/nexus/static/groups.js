@@ -3,6 +3,7 @@ import { t, locale } from './i18n.js';
 import { api, query, threadPath, ApiError } from './api.js';
 import { icon } from './icons.js';
 import { h, markdown, basename, projectFilter, sessionSections, identicon } from './views.js';
+import { bindScrollTopLoad } from './scroll-older.js';
 
 const $ = id => document.getElementById(id);
 const path = name => `/groups/${encodeURIComponent(name)}`;
@@ -44,6 +45,13 @@ export class GroupChat {
       this.onNavigate(null);
     });
     $('group-history-more').addEventListener('click', () => this.history(this.selected, true));
+    this.scrollLoader = bindScrollTopLoad($('group-scroll'), {
+      canLoad: () => {
+        const cache = this.selected && this.cache.get(this.selected);
+        return Boolean(cache?.cursor && cache.loaded && !cache.loading && !cache.loadingMore);
+      },
+      load: () => this.history(this.selected, true),
+    });
     $('group-message-form').addEventListener('submit', event => { event.preventDefault(); this.send(); });
     $('group-message-input').addEventListener('input', () => {
       if (this.selected) {
@@ -138,6 +146,7 @@ export class GroupChat {
     this.renderList();
     this.renderHeader();
     this.renderMessages(true);
+    this.scrollLoader?.reset();
     this.controls();
     this.resizeInput();
     await this.history(name);
@@ -215,11 +224,11 @@ export class GroupChat {
     finally {
       cache.loading = false;
       cache.loadingMore = false;
-      if (this.selected === name) this.renderMessages(!older && !wasLoaded);
+      if (this.selected === name) this.renderMessages(!older && !wasLoaded, { preserveBottom: older });
     }
   }
 
-  renderMessages(forceBottom = false) {
+  renderMessages(forceBottom = false, { preserveBottom = false } = {}) {
     if (!this.selected) return;
     const cache = this.conversation(this.selected);
     const messages = [...cache.messages.values()].sort((a, b) => (a.sequence || Infinity) - (b.sequence || Infinity) || a.createdAt.localeCompare(b.createdAt));
@@ -229,7 +238,7 @@ export class GroupChat {
     const beforeTop = scroll.scrollTop;
     const anchor = root.querySelector('.group-message');
     const anchorTop = anchor?.offsetTop || 0;
-    const nearBottom = beforeHeight - beforeTop - scroll.clientHeight < 90;
+    const nearBottom = !preserveBottom && (beforeHeight - beforeTop - scroll.clientHeight < 90);
     const status = $('group-history-status');
     status.hidden = Boolean(messages.length) && !cache.error;
     setFeedback(status, cache.error || (cache.loaded ? messages.length ? '' : t("暂无消息") : t("正在读取消息…")));
@@ -302,6 +311,7 @@ export class GroupChat {
     this.sending.add(name);
     this.merge(name, [{ id, groupName: name, senderKind: 'human', text, createdAt: new Date().toISOString(), status: 'pending', revision: 0 }]);
     this.renderMessages(true);
+    this.scrollLoader?.reset();
     this.controls();
     try {
       const result = await api(`${path(name)}/messages`, { method: 'POST', body: { text, clientMessageId: id } });

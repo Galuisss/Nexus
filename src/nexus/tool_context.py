@@ -37,7 +37,7 @@ from .tool_call_protocol import (
     text_projection_supported,
     text_tokens,
 )
-from .upstream import UpstreamHTTPClient
+from .upstream import UpstreamHTTPClient, upstream_error
 
 logger = logging.getLogger(__name__)
 CALLS = {"function_call", "custom_tool_call"}
@@ -98,6 +98,8 @@ class ToolContext:
                     refetch INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token,call_id)
                 );
                 CREATE INDEX IF NOT EXISTS tool_context_ordinal ON tool_context_calls(token,ordinal);
+                CREATE INDEX IF NOT EXISTS tool_context_pending
+                    ON tool_context_calls(token,call_id) WHERE original IS NULL;
                 CREATE TABLE IF NOT EXISTS tool_context_marks (
                     token TEXT NOT NULL, item_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
                     PRIMARY KEY(token,item_id)
@@ -130,6 +132,18 @@ class ToolContext:
                 "UPDATE tool_context_compactions SET item=json_set(item,'$.status','interrupted','$.completedAtMs',?) WHERE json_extract(item,'$.status')='inProgress'",
                 (int(time.time() * 1000),),
             )
+            self._compaction_threads = {
+                (row["machine"], row["thread"])
+                for row in self.db.execute(
+                    "SELECT DISTINCT machine, thread FROM tool_context_compactions"
+                )
+            }
+            self._known_threads = {
+                (row["machine"], row["thread"])
+                for row in self.db.execute(
+                    "SELECT machine, thread FROM tool_context_threads WHERE thread IS NOT NULL"
+                )
+            }
 
     async def close(self):
         await asyncio.gather(*(socket.close() for socket in self.response_sockets.values()))
@@ -152,16 +166,21 @@ class ToolContext:
         )
         return self.features()
 
+    def has_thread(self, machine, thread):
+        return (machine, thread) in self._known_threads
+
     def thread(self, machine, thread):
-        with self.lock:
-            row = self.db.execute(
+        if thread is None or (machine, thread) not in self._known_threads:
+            return None
+        with self.database.reader() as conn:
+            row = conn.execute(
                 "SELECT * FROM tool_context_threads WHERE machine=? AND thread=?", (machine, thread)
             ).fetchone()
         return dict(row) if row else None
 
     def by_token(self, token):
-        with self.lock:
-            row = self.db.execute(
+        with self.database.reader() as conn:
+            row = conn.execute(
                 "SELECT * FROM tool_context_threads WHERE token=?", (token,)
             ).fetchone()
         if not row:
@@ -180,13 +199,18 @@ class ToolContext:
                 "INSERT INTO tool_context_threads(token,machine,thread,parent,compact,meta) VALUES (?,?,?,?,?,?)",
                 (token, machine, thread, parent, int(compact), encode(meta)),
             )
+            if thread is not None:
+                self._known_threads.add((machine, thread))
         return self.by_token(token)
 
     def bind(self, token, thread):
         with self.lock, self.db:
-            self.db.execute(
-                "UPDATE tool_context_threads SET thread=? WHERE token=?", (thread, token)
-            )
+            row = self.db.execute(
+                "UPDATE tool_context_threads SET thread=? WHERE token=? RETURNING machine",
+                (thread, token),
+            ).fetchone()
+            if row and thread is not None:
+                self._known_threads.add((row["machine"], thread))
 
     def discard(self, token):
         with self.lock, self.db:
@@ -306,11 +330,24 @@ class ToolContext:
         return settings
 
     def find_call(self, token, call_id):
-        with self.lock:
-            row = self.db.execute(
+        with self.database.reader() as conn:
+            row = conn.execute(
                 "SELECT * FROM tool_context_calls WHERE token=? AND call_id=?", (token, call_id)
             ).fetchone()
         return dict(row) if row else None
+
+    def _load_calls(self, token, call_ids):
+        calls = {}
+        ids = list(call_ids)
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self.db.execute(
+                f"SELECT * FROM tool_context_calls WHERE token=? AND call_id IN ({placeholders})",
+                (token, *chunk),
+            ):
+                calls[row["call_id"]] = dict(row)
+        return calls
 
     def ancestor_call(self, state, call_id):
         parent = state["parent"]
@@ -322,154 +359,224 @@ class ToolContext:
 
     @transaction
     def register_call(self, state, item, turn_id):
+        encoded = encode(item)
         if row := self.find_call(state["token"], item["call_id"]):
-            if row["item"] != encode(item):
-                with self.lock, self.db:
-                    self.db.execute(
-                        "UPDATE tool_context_calls SET item=? WHERE token=? AND call_id=?",
-                        (encode(item), state["token"], item["call_id"]),
-                    )
+            if row["item"] != encoded:
+                self.db.execute(
+                    "UPDATE tool_context_calls SET item=? WHERE token=? AND call_id=?",
+                    (encoded, state["token"], item["call_id"]),
+                )
+                row["item"] = encoded
             return row
-        with self.lock, self.db:
-            self.db.execute(
-                "UPDATE tool_context_threads SET counter=counter+1 WHERE token=?", (state["token"],)
-            )
-            number = self.db.execute(
-                "SELECT counter FROM tool_context_threads WHERE token=?", (state["token"],)
-            ).fetchone()[0]
-            self.db.execute(
-                "INSERT INTO tool_context_calls(token,call_id,ordinal,item,turn_id) VALUES (?,?,?,?,?)",
-                (state["token"], item["call_id"], number, encode(item), turn_id),
-            )
-        return self.find_call(state["token"], item["call_id"])
+        self.db.execute(
+            "UPDATE tool_context_threads SET counter=counter+1 WHERE token=?", (state["token"],)
+        )
+        number = self.db.execute(
+            "SELECT counter FROM tool_context_threads WHERE token=?", (state["token"],)
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO tool_context_calls(token,call_id,ordinal,item,turn_id) VALUES (?,?,?,?,?)",
+            (state["token"], item["call_id"], number, encoded, turn_id),
+        )
+        return {
+            "token": state["token"],
+            "call_id": item["call_id"],
+            "ordinal": number,
+            "item": encoded,
+            "original": None,
+            "projected": None,
+            "turn_id": turn_id,
+            "refetch": 0,
+        }
 
     @transaction
     def initialize_history(self, state, items):
         if state["initialized"] and not state["rebase"]:
             return
         token = state["token"]
-        for item in items:
-            if item.get("type") not in CALLS and not is_tool_output(item):
-                continue
-            if self.find_call(token, item["call_id"]):
-                continue
-            inherited = self.ancestor_call(state, item["call_id"])
-            if inherited:
-                with self.lock, self.db:
-                    self.db.execute(
-                        "INSERT INTO tool_context_calls VALUES (?,?,?,?,?,?,?,?)",
+        visible_ids = {
+            item["call_id"] for item in items if item.get("type") in CALLS or is_tool_output(item)
+        }
+        known = self._load_calls(token, visible_ids) if visible_ids else {}
+        missing = visible_ids - known.keys()
+        if missing and state["parent"]:
+            inherited_rows = []
+            parent = state["parent"]
+            while parent and missing:
+                found = self._load_calls(parent, missing)
+                for call_id, row in found.items():
+                    inherited_rows.append(
                         (
                             token,
-                            inherited["call_id"],
-                            inherited["ordinal"],
-                            inherited["item"],
-                            inherited["original"],
-                            inherited["projected"],
-                            inherited["turn_id"],
-                            inherited["refetch"],
-                        ),
+                            row["call_id"],
+                            row["ordinal"],
+                            row["item"],
+                            row["original"],
+                            row["projected"],
+                            row["turn_id"],
+                            row["refetch"],
+                        )
                     )
-        known = [
-            self.find_call(token, i["call_id"])
-            for i in items
-            if i.get("type") in CALLS or is_tool_output(i)
-        ]
-        boundary = max((r["ordinal"] for r in known if r), default=0)
+                    known[call_id] = {**row, "token": token}
+                missing -= found.keys()
+                if missing:
+                    parent = self.by_token(parent)["parent"]
+            if inherited_rows:
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO tool_context_calls VALUES (?,?,?,?,?,?,?,?)",
+                    inherited_rows,
+                )
+        boundary = max((r["ordinal"] for r in known.values()), default=0)
+        mark_keys = list(
+            {key for item in items if (key := item.get("encrypted_content") or item.get("id"))}
+        )
         parent = token if state["rebase"] else state["parent"]
-        while parent:
-            with self.lock:
-                for item in items:
-                    key = item.get("encrypted_content") or item.get("id")
-                    if not key:
-                        continue
-                    mark = self.db.execute(
-                        "SELECT ordinal FROM tool_context_marks WHERE token=? AND item_id=?",
-                        (parent, key),
-                    ).fetchone()
-                    if mark:
-                        boundary = max(boundary, mark[0])
+        while parent and mark_keys:
+            for start in range(0, len(mark_keys), 500):
+                chunk = mark_keys[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                row = self.db.execute(
+                    f"SELECT max(ordinal) FROM tool_context_marks WHERE token=? AND item_id IN ({placeholders})",
+                    (parent, *chunk),
+                ).fetchone()
+                if row and row[0] is not None:
+                    boundary = max(boundary, row[0])
             parent = self.by_token(parent)["parent"]
-        with self.lock, self.db:
-            if state["parent"] and boundary:
-                self.db.execute(
-                    "INSERT OR IGNORE INTO tool_context_calls SELECT ?,call_id,ordinal,item,original,projected,turn_id,refetch FROM tool_context_calls WHERE token=? AND ordinal<=?",
-                    (token, state["parent"], boundary),
-                )
-            if state["rebase"]:
-                self.db.execute(
-                    "DELETE FROM tool_context_calls WHERE token=? AND ordinal>?", (token, boundary)
-                )
+        if state["parent"] and boundary:
             self.db.execute(
-                "UPDATE tool_context_threads SET counter=?,initialized=1,rebase=0 WHERE token=?",
-                (boundary, token),
+                "INSERT OR IGNORE INTO tool_context_calls SELECT ?,call_id,ordinal,item,original,projected,turn_id,refetch FROM tool_context_calls WHERE token=? AND ordinal<=?",
+                (token, state["parent"], boundary),
             )
+        if state["rebase"]:
+            self.db.execute(
+                "DELETE FROM tool_context_calls WHERE token=? AND ordinal>?", (token, boundary)
+            )
+        self.db.execute(
+            "UPDATE tool_context_threads SET counter=?,initialized=1,rebase=0 WHERE token=?",
+            (boundary, token),
+        )
 
     @transaction
     def prepare_input(self, state, payload, turn_id):
-        items = deepcopy(payload.get("input", []))
-        self.initialize_history(state, items)
+        token = state["token"]
+        items = list(payload.get("input", []))
+        if not state["initialized"] or state["rebase"]:
+            self.initialize_history(state, items)
         visible_calls = {i["call_id"] for i in items if i.get("type") in CALLS or is_tool_output(i)}
-        with self.lock, self.db:
-            pending = self.db.execute(
-                "SELECT call_id FROM tool_context_calls WHERE token=? AND original IS NULL",
-                (state["token"],),
-            ).fetchall()
-            folded = any(i.get("type") == "compaction" for i in items)
-            abandoned = [r[0] for r in pending if r[0] not in visible_calls] if not folded else []
-            if abandoned:
-                self.db.executemany(
-                    "DELETE FROM tool_context_calls WHERE token=? AND call_id=?",
-                    [(state["token"], call_id) for call_id in abandoned],
-                )
-                self.db.execute(
-                    "UPDATE tool_context_threads SET counter=(SELECT coalesce(max(ordinal),0) FROM tool_context_calls WHERE token=?) WHERE token=?",
-                    (state["token"], state["token"]),
-                )
+        pending = self.db.execute(
+            "SELECT call_id FROM tool_context_calls WHERE token=? AND original IS NULL",
+            (token,),
+        ).fetchall()
+        folded = any(i.get("type") == "compaction" for i in items)
+        abandoned = [r[0] for r in pending if r[0] not in visible_calls] if not folded else []
+        if abandoned:
+            self.db.executemany(
+                "DELETE FROM tool_context_calls WHERE token=? AND call_id=?",
+                [(token, call_id) for call_id in abandoned],
+            )
+            self.db.execute(
+                "UPDATE tool_context_threads SET counter=(SELECT coalesce(max(ordinal),0) FROM tool_context_calls WHERE token=?) WHERE token=?",
+                (token, token),
+            )
+        calls_by_id = self._load_calls(token, visible_calls) if visible_calls else {}
+        counter = self.db.execute(
+            "SELECT counter FROM tool_context_threads WHERE token=?", (token,)
+        ).fetchone()[0]
+        initial_counter = counter
+        new_calls = []
+        item_updates = []
+        refetch_ids = set()
+        read_receipt = None
         for item in items:
-            if item.get("type") in CALLS:
-                self.register_call(state, item, turn_id)
-                code = item.get("input") or item.get("arguments") or ""
-                if item.get("name") == "read_original" or "read_original" in code:
-                    with self.lock, self.db:
-                        receipt = self.db.execute(
+            if item.get("type") not in CALLS:
+                continue
+            call_id = item["call_id"]
+            encoded = encode(item)
+            row = calls_by_id.get(call_id)
+            if row is not None:
+                if row["item"] != encoded:
+                    item_updates.append((encoded, token, call_id))
+                    row["item"] = encoded
+            else:
+                counter += 1
+                row = {
+                    "token": token,
+                    "call_id": call_id,
+                    "ordinal": counter,
+                    "item": encoded,
+                    "original": None,
+                    "projected": None,
+                    "turn_id": turn_id,
+                    "refetch": 0,
+                }
+                calls_by_id[call_id] = row
+                new_calls.append((token, call_id, counter, encoded, turn_id))
+            code = item.get("input") or item.get("arguments") or ""
+            if item.get("name") == "read_original" or "read_original" in code:
+                if read_receipt is None:
+                    read_receipt = bool(
+                        self.db.execute(
                             "SELECT 1 FROM tool_context_reads WHERE token=? AND turn_id=? LIMIT 1",
-                            (state["token"], turn_id),
+                            (token, turn_id),
                         ).fetchone()
-                        if receipt:
-                            self.db.execute(
-                                "UPDATE tool_context_calls SET refetch=1 WHERE token=? AND call_id=?",
-                                (state["token"], item["call_id"]),
-                            )
+                    )
+                if read_receipt and not row["refetch"]:
+                    row["refetch"] = 1
+                    refetch_ids.add(call_id)
+        if counter != initial_counter:
+            self.db.execute(
+                "UPDATE tool_context_threads SET counter=? WHERE token=?", (counter, token)
+            )
+        if new_calls:
+            self.db.executemany(
+                "INSERT INTO tool_context_calls(token,call_id,ordinal,item,turn_id) VALUES (?,?,?,?,?)",
+                new_calls,
+            )
+        if item_updates:
+            self.db.executemany(
+                "UPDATE tool_context_calls SET item=? WHERE token=? AND call_id=?",
+                item_updates,
+            )
+        if refetch_ids:
+            self.db.executemany(
+                "UPDATE tool_context_calls SET refetch=1 WHERE token=? AND call_id=?",
+                [(token, call_id) for call_id in refetch_ids],
+            )
         candidates = []
+        output_updates = []
         for index, item in enumerate(items):
             if not is_tool_output(item):
                 continue
-            row = self.find_call(state["token"], item["call_id"])
+            row = calls_by_id.get(item["call_id"])
             if not row:
                 continue
             sid = f"r{row['ordinal']}"
             if row["original"] is None:
                 marked = format_tool_output(item, sid)
-                with self.lock, self.db:
-                    self.db.execute(
-                        "UPDATE tool_context_calls SET original=?,projected=? WHERE token=? AND call_id=?",
-                        (encode(item), encode(marked), state["token"], item["call_id"]),
-                    )
-                row = self.find_call(state["token"], item["call_id"])
+                orig_enc = encode(item)
+                proj_enc = encode(marked)
+                row["original"] = orig_enc
+                row["projected"] = proj_enc
+                output_updates.append((orig_enc, proj_enc, token, item["call_id"]))
                 if (
                     not row["refetch"]
                     and text_projection_supported(item)
                     and text_tokens(text_body(item)) >= MIN_TOKENS
                 ):
                     candidates.append({"source_id": sid, "item_index": index, "original": item})
-            items[index] = json.loads(row["projected"])
+                items[index] = marked
+            else:
+                items[index] = json.loads(row["projected"])
+        if output_updates:
+            self.db.executemany(
+                "UPDATE tool_context_calls SET original=?,projected=? WHERE token=? AND call_id=?",
+                output_updates,
+            )
         first_call = next(
-            (self.find_call(state["token"], i["call_id"]) for i in items if i.get("type") in CALLS),
+            (calls_by_id.get(i["call_id"]) for i in items if i.get("type") in CALLS),
             None,
         )
-        offset = (
-            first_call["ordinal"] - 1 if first_call else self.by_token(state["token"])["counter"]
-        )
+        offset = first_call["ordinal"] - 1 if first_call else counter
         if offset:
             checkpoint = {
                 "type": "message",
@@ -596,9 +703,11 @@ class ToolContext:
         return item
 
     def annotate(self, machine, thread, turns):
+        if (machine, thread) not in self._compaction_threads:
+            return
         state = self.thread(machine, thread)
-        with self.lock:
-            rows = self.db.execute(
+        with self.database.reader() as conn:
+            rows = conn.execute(
                 "SELECT * FROM tool_context_compactions WHERE machine=? AND thread=? ORDER BY rowid",
                 (machine, thread),
             ).fetchall()
@@ -616,8 +725,8 @@ class ToolContext:
 
     def compaction_item(self, state, item):
         sources = item["sources"]
-        with self.lock:
-            rows = self.db.execute(
+        with self.database.reader() as conn:
+            rows = conn.execute(
                 f"SELECT ordinal,item,original,projected FROM tool_context_calls WHERE token=? AND ordinal IN ({','.join('?' for _ in sources)})",
                 (state["token"], *(int(sid.removeprefix("r")) for sid in sources)),
             ).fetchall()
@@ -696,7 +805,7 @@ class ToolContext:
         try:
             yield result
         except BaseException as error:
-            result["error"] = type(error).__name__
+            result["error"] = result["error"] or type(error).__name__
             raise
         finally:
             await self.database.run(self.finish_request, request_id, result, started)
@@ -748,6 +857,7 @@ class ToolContext:
             "INSERT INTO tool_context_compactions(id,machine,thread,turn_id,item) VALUES (?,?,?,?,?)",
             (item["id"], state["machine"], state["thread"], turn_id, encode(item)),
         )
+        self._compaction_threads.add((state["machine"], state["thread"]))
         await self.service.events.publish(
             state["machine"],
             "item/started",
@@ -873,7 +983,7 @@ class ToolContext:
         await self.service.events.publish(state["machine"], "nexus/upstream/changed", params)
 
     async def proxy_route(self, token, path, request):
-        route = await self.database.run(self.by_token, token)
+        route = await self.database.run_read(self.by_token, token)
         meta = json.loads(route["meta"])
         if not meta.get("upstream"):
             meta["upstream"] = await self.default_upstream(route["machine"])
@@ -924,8 +1034,20 @@ class ToolContext:
                 )
 
     async def observe_event(self, state, event, turn_id):
-        if event["type"] in {"response.output_item.added", "response.output_item.done"}:
-            await self.database.run(self.observe_output, state, event, turn_id)
+        event_type = event["type"]
+        if event_type in {"response.output_item.added", "response.output_item.done"}:
+            item = event["item"]
+            item_type = item.get("type")
+            if item_type in CALLS or (
+                event_type == "response.output_item.done"
+                and item_type == "compaction"
+                and (item.get("encrypted_content") or item.get("id"))
+            ):
+                await self.database.run(self.observe_output, state, event, turn_id)
+        elif event_type in {"error", "response.failed"}:
+            payload = event.get("response") or event
+            status = event.get("status", event.get("status_code"))
+            await self.upstream_changed(state, turn_id, upstream_error(payload, status))
 
     @transaction
     def mark_compaction(self, state, items):
@@ -974,16 +1096,20 @@ class ToolContext:
                 if (
                     suffix == "responses"
                     and candidates
-                    and (await self.database.run(self.by_token, state["token"]))["compact"]
+                    and (await self.database.run_read(self.by_token, state["token"]))["compact"]
                 ):
                     payload = await self.while_connected(
                         request, self.compact(state, payload, candidates, headers, url, turn_id)
                     )
                     if payload is None:
                         return Response(status_code=499)
-                await self.database.run(
-                    self.service.context_records.record_items, state["machine"], payload["input"]
-                )
+                records = self.service.context_records
+                if hasattr(records, "enqueue_items"):
+                    records.enqueue_items(state["machine"], payload["input"])
+                else:
+                    await self.database.run(
+                        records.record_items, state["machine"], payload["input"]
+                    )
                 body = encode(payload).encode()
         if await request.is_disconnected():
             return Response(status_code=499)
@@ -1011,19 +1137,12 @@ class ToolContext:
             raise NexusError(
                 "上游连接失败（{0}）", status_code=status, values=(type(error).__name__,)
             ) from error
-        if model_request:
-            if upstream.status_code >= 500 or upstream.status_code == 429:
-                await self.upstream_changed(
-                    state,
-                    turn_id,
-                    {"statusCode": upstream.status_code, "message": upstream.reason_phrase},
+        if model_request and upstream.is_success:
+            if model := payload.get("model"):
+                await self.service.sessions.remember_model(
+                    (state["machine"], state["thread"]), model
                 )
-            elif upstream.is_success:
-                if model := payload.get("model"):
-                    await self.service.sessions.remember_model(
-                        (state["machine"], state["thread"]), model
-                    )
-                await self.upstream_changed(state, turn_id)
+            await self.upstream_changed(state, turn_id)
         response_headers = {
             k: v
             for k, v in upstream.headers.items()
@@ -1039,6 +1158,16 @@ class ToolContext:
                 content = await upstream.aread()
             finally:
                 await cleanup.aclose()
+            if model_request and upstream.is_error:
+                try:
+                    body = upstream.json()
+                except ValueError:
+                    body = {}
+                await self.upstream_changed(
+                    state,
+                    turn_id,
+                    upstream_error(body, upstream.status_code, upstream.reason_phrase),
+                )
             if upstream.status_code < 400 and suffix == "responses/compact":
                 compacted = json.loads(content)
                 await self.database.run(self.mark_compaction, state, compacted.get("output", []))

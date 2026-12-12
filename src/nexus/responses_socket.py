@@ -188,9 +188,10 @@ class ResponsesSocket:
                 "stream",
             }
         }
-        request = {**payload, "type": "response.create"}
-        request.pop("stream", None)
-        request.pop("previous_response_id", None)
+        full_request = {**payload, "type": "response.create"}
+        full_request.pop("stream", None)
+        full_request.pop("previous_response_id", None)
+        request = full_request
         previous = self.previous
         baseline = [continuation_item(item) for item in payload["input"]]
         if (
@@ -199,8 +200,11 @@ class ResponsesSocket:
             and previous["properties"] == properties
             and baseline[: len(previous["input"])] == previous["input"]
         ):
-            request["previous_response_id"] = previous["id"]
-            request["input"] = payload["input"][len(previous["input"]) :]
+            request = {
+                **full_request,
+                "previous_response_id": previous["id"],
+                "input": payload["input"][len(previous["input"]) :],
+            }
         elif previous:
             changed = properties.keys() | previous["properties"].keys()
             changed = [k for k in changed if properties.get(k) != previous["properties"].get(k)]
@@ -219,11 +223,12 @@ class ResponsesSocket:
                         )
                         break
         self.previous = None
-        # An expired connection-local response is retried once with the canonical input.
+        # Retry a rejected continuation on a fresh connection with the full input.
         for attempt in range(2):
             body = encode(request)
             completed = False
             cancelled = False
+            emitted_event = False
             response_id = None
             outputs = {}
             async with self.context.track_request(
@@ -258,9 +263,12 @@ class ResponsesSocket:
                                 "input": baseline + [continuation_item(item) for item in output],
                             }
                     if event_type in TERMINAL_EVENTS:
-                        record["status_code"] = event.get("status", 200)
-                        if not response_boundary(event):
-                            record["error"] = event.get("error", {}).get("code") or event_type
+                        if response_boundary(event):
+                            record["status_code"] = event.get("status", 200)
+                        else:
+                            error = (event.get("response") or event).get("error") or {}
+                            record["status_code"] = event.get("status", event.get("status_code"))
+                            record["error"] = error.get("code") or event_type
 
                 try:
                     await self.socket.send(body)
@@ -273,19 +281,19 @@ class ResponsesSocket:
                         if (
                             event_type == "error"
                             and attempt == 0
+                            and not emitted_event
                             and request.get("previous_response_id")
                             and event.get("error", {}).get("code") == "previous_response_not_found"
                         ):
                             record["status_code"] = event.get("status", 400)
                             record["error"] = "previous_response_not_found"
-                            request = {**payload, "type": "response.create"}
-                            request.pop("stream", None)
-                            request.pop("previous_response_id", None)
+                            request = full_request
                             completed = True
                             break
                         observe(event)
                         if event_type in TERMINAL_EVENTS:
                             completed = True
+                        emitted_event = True
                         yield event
                         if completed:
                             return
@@ -298,6 +306,8 @@ class ResponsesSocket:
                             await self.finish_interruption(state, turn_id, response_id, observe)
                         else:
                             await self.close()
+            await self.close()
+            await self.open()
 
 
 async def proxy_http(context, request, state, payload, url, turn_id):
@@ -380,15 +390,17 @@ async def proxy_http(context, request, state, payload, url, turn_id):
             {**payload, "client_metadata": {**metadata, **payload.get("client_metadata", {})}},
             turn_id,
         )
-        if candidates and (await context.database.run(context.by_token, token))["compact"]:
+        if candidates and (await context.database.run_read(context.by_token, token))["compact"]:
             prepared = await context.while_connected(
                 request, context.compact(state, prepared, candidates, {}, url, turn_id, connection)
             )
             if prepared is None:
                 return Response(status_code=499)
-        await context.database.run(
-            context.service.context_records.record_items, state["machine"], prepared["input"]
-        )
+        records = context.service.context_records
+        if hasattr(records, "enqueue_items"):
+            records.enqueue_items(state["machine"], prepared["input"])
+        else:
+            await context.database.run(records.record_items, state["machine"], prepared["input"])
         events = await cleanup.enter_async_context(
             aclosing(connection.stream(state, prepared, turn_id))
         )
@@ -413,17 +425,6 @@ async def proxy_http(context, request, state, payload, url, turn_id):
                         (state["machine"], state["thread"]), model
                     )
                 await context.upstream_changed(state, turn_id)
-            if event["type"] == "error":
-                status = event.get("status", 500)
-                if status == 429 or status >= 500:
-                    await context.upstream_changed(
-                        state,
-                        turn_id,
-                        {
-                            "statusCode": status,
-                            "message": event.get("error", {}).get("message", "Upstream error"),
-                        },
-                    )
 
         await observe(first)
         if first["type"] == "error":
@@ -546,18 +547,20 @@ async def proxy_websocket(context, websocket, token, path):
                     )
                     if (
                         candidates
-                        and (await context.database.run(context.by_token, state["token"]))[
+                        and (await context.database.run_read(context.by_token, state["token"]))[
                             "compact"
                         ]
                     ):
                         prepared = await context.compact(
                             state, prepared, candidates, {}, url, turn_id, connection
                         )
-                    await context.database.run(
-                        context.service.context_records.record_items,
-                        state["machine"],
-                        prepared["input"],
-                    )
+                    records = context.service.context_records
+                    if hasattr(records, "enqueue_items"):
+                        records.enqueue_items(state["machine"], prepared["input"])
+                    else:
+                        await context.database.run(
+                            records.record_items, state["machine"], prepared["input"]
+                        )
                 outputs = {}
                 async with aclosing(connection.stream(state, prepared, turn_id)) as events:
                     async for event in events:
@@ -576,18 +579,6 @@ async def proxy_websocket(context, websocket, token, path):
                                 "output", []
                             )
                             raw_input = raw + output
-                        status = event.get("status", 500)
-                        if event["type"] == "error" and (status == 429 or status >= 500):
-                            await context.upstream_changed(
-                                state,
-                                turn_id,
-                                {
-                                    "statusCode": event.get("status", 502),
-                                    "message": event.get("error", {}).get(
-                                        "message", "Upstream error"
-                                    ),
-                                },
-                            )
                         await websocket.send_json(event)
             except TRANSPORT_ERRORS as error:
                 await connection.close()

@@ -62,18 +62,18 @@ document.addEventListener('toggle', event => {
   }
 }, true);
 
-function itemSegments(turn, rendered) {
+function itemSegments(turn, isEmpty) {
   const segments = [];
   let items = [];
   const flush = closed => {
     if (!items.length) return;
-    const firstTool = items.find(item => toolTypes.has(item.type) && rendered.get(item.id).node.hasChildNodes());
+    const firstTool = items.find(item => toolTypes.has(item.type) && !isEmpty(item));
     const complete = items.every(item => !(item._active ?? ['inProgress', 'running'].includes(item.status)));
     segments.push({ items, groupId: closed && complete && firstTool ? firstTool.id : null });
     items = [];
   };
   for (const item of turn.items || []) {
-    const empty = !rendered.get(item.id).node.hasChildNodes();
+    const empty = isEmpty(item);
     if (toolTypes.has(item.type) || item.type === 'reasoning' || empty) items.push(item);
     else {
       flush(true);
@@ -82,6 +82,18 @@ function itemSegments(turn, rendered) {
   }
   flush(!isTurnRunning(turn));
   return segments;
+}
+
+function itemAlwaysEmpty(item) {
+  if (item.type === 'collabAgentToolCall') {
+    if (['sendMessage', 'followupTask', 'interruptAgent', 'listAgents'].includes(item.tool)) return true;
+    if (item.status === 'inProgress' && ['spawnAgent', 'sendInput', 'closeAgent'].includes(item.tool)) return true;
+  }
+  if (item.type === 'reasoning') {
+    const parts = [...(item.summary || []), ...(item.content || [])];
+    return !parts.some(part => (typeof part === 'string' ? part : part?.text || '').trim());
+  }
+  return false;
 }
 
 function context(turns, threads) {
@@ -201,12 +213,20 @@ export class ConversationRenderer {
     this.container = container;
     this.turns = new Map();
     this.dirty = new Map();
+    this.hasQuestions = false;
+    this.hasCompactionTimers = false;
+    this.lastGlobalKey = '';
+    this.lastTurnLayout = '';
+    this.lastRenderArgs = null;
     this.recovery = document.createElement('div');
     this.recovery.className = 'conversation-item';
   }
 
   tick(now = Date.now()) {
-    for (const timer of this.container.querySelectorAll('.compaction-duration[data-started-at]')) {
+    if (!this.hasCompactionTimers) return;
+    const timers = this.container.querySelectorAll('.compaction-duration[data-started-at]');
+    if (!timers.length) { this.hasCompactionTimers = false; return; }
+    for (const timer of timers) {
       const text = `· ${formatDuration(Math.max(0, now - Number(timer.dataset.startedAt)))}`;
       if (timer.textContent !== text) timer.textContent = text;
     }
@@ -221,8 +241,98 @@ export class ConversationRenderer {
     }
   }
 
+  _renderItemEntry(entry, item, agents, pendingQuestions, agentLabels, options, turnRunning) {
+    let rendered = entry.items.get(item.id);
+    if (!rendered) {
+      const node = document.createElement('div');
+      node.className = 'conversation-item';
+      rendered = { node, imageVersion: newImageVersion() };
+      entry.items.set(item.id, rendered);
+    }
+    const editing = options.editing?.itemId === item.id ? options.editing : null;
+    const questionPending = !options.readOnly && pendingQuestions.has(item.id);
+    const controls = ['userMessage', 'agentMessage'].includes(item.type);
+    const signature = JSON.stringify([
+      locale(), options.machineId, options.cwd,
+      editing, controls && options.busy, controls && options.running, controls && Boolean(options.editing), controls && options.editing?.saving, turnRunning, questionPending, options.readOnly,
+      ['subAgentActivity', 'collabAgentToolCall'].includes(item.type) ? agentLabels : '',
+    ]);
+    const dirty = this.dirty.has(entry.turnId) && (!this.dirty.get(entry.turnId) || this.dirty.get(entry.turnId).has(item.id));
+    let updated = false;
+    if (dirty || rendered.item !== item || rendered.signature !== signature) {
+      const itemOptions = { ...options, questionPending, turnRunning, imageVersion: rendered.imageVersion };
+      patchContents(rendered.node, renderItem(item, agents, itemOptions), itemOptions);
+      rendered.item = item;
+      rendered.signature = signature;
+      updated = true;
+      if (['contextCompaction', 'toolCallCompaction'].includes(item.type) && item.completedAtMs == null) {
+        this.hasCompactionTimers = true;
+      }
+      if (questionPending) this.hasQuestions = true;
+      if (rendered.node.querySelector('.mermaid-block[data-mermaid-source]')) mountMermaid(rendered.node);
+      if (rendered.node.querySelector('[data-visualization-path]')) mountVisualizations(rendered.node, options);
+    }
+    return { rendered, editing: Boolean(editing), updated };
+  }
+
+  _hydrateGroup(entry, group) {
+    if (!group.pendingItems || !this.lastRenderArgs) return;
+    const { agents, pendingQuestions, agentLabels, options } = this.lastRenderArgs;
+    const items = group.pendingItems;
+    group.pendingItems = null;
+    let previousTool = null;
+    for (const item of items) {
+      const { rendered } = this._renderItemEntry(entry, item, agents, pendingQuestions, agentLabels, options, false);
+      previousTool = placeAfter(group.content, rendered.node, previousTool);
+    }
+  }
+
   render(turns, threads, options) {
-    const { agents, pendingQuestions, agentLabels } = context(turns, threads);
+    // Fast incremental path for streaming deltas when only specific already-mounted items changed.
+    const fastKey = JSON.stringify([
+      locale(), options.machineId, options.cwd, options.busy, options.running,
+      Boolean(options.editing), options.editing?.itemId, options.editing?.saving, options.readOnly,
+    ]);
+    const turnLayout = turns.map(turn => `${turn.id}:${turn.status}:${turn.items?.length || 0}`).join('|');
+    if (
+      this.dirty.size > 0
+      && !options.editing
+      && fastKey === this.lastGlobalKey
+      && turnLayout === this.lastTurnLayout
+      && this.lastRenderArgs
+    ) {
+      let canFastPath = true;
+      const targets = [];
+      for (const [turnId, itemIds] of this.dirty) {
+        if (!itemIds) { canFastPath = false; break; }
+        const entry = this.turns.get(turnId);
+        const turn = turns.find(candidate => candidate.id === turnId);
+        if (!entry || !turn) { canFastPath = false; break; }
+        for (const itemId of itemIds) {
+          const item = (turn.items || []).find(candidate => candidate.id === itemId);
+          const rendered = entry.items.get(itemId);
+          if (!item || !rendered || !rendered.node.isConnected) { canFastPath = false; break; }
+          if (item.type === 'subAgentActivity' || item.questions?.length) { canFastPath = false; break; }
+          targets.push({ entry, turn, item });
+        }
+        if (!canFastPath) break;
+      }
+      if (canFastPath && targets.length) {
+        const { agents, pendingQuestions, agentLabels } = this.lastRenderArgs;
+        for (const { entry, turn, item } of targets) {
+          this._renderItemEntry(entry, item, agents, pendingQuestions, agentLabels, options, isTurnRunning(turn));
+        }
+        this.dirty.clear();
+        return;
+      }
+    }
+
+    const ctx = context(turns, threads);
+    const { agents, pendingQuestions, agentLabels } = ctx;
+    this.hasQuestions = pendingQuestions.size > 0;
+    this.lastGlobalKey = fastKey;
+    this.lastTurnLayout = turnLayout;
+    this.lastRenderArgs = { agents, pendingQuestions, agentLabels, options };
     const retained = new Set();
     let nextTurn = this.container.firstChild;
     let editingFound = false;
@@ -236,41 +346,19 @@ export class ConversationRenderer {
         const footer = document.createElement('div');
         footer.className = 'conversation-item';
         node.append(footer);
-        entry = { node, footer, items: new Map(), groups: new Map() };
+        entry = { turnId: turn.id, node, footer, items: new Map(), groups: new Map() };
         this.turns.set(turn.id, entry);
       }
       nextTurn = place(this.container, entry.node, nextTurn);
-      const items = new Set();
+      const items = new Set((turn.items || []).map(item => item.id));
       const turnRunning = isTurnRunning(turn);
-      for (const item of turn.items || []) {
-        items.add(item.id);
-        let rendered = entry.items.get(item.id);
-        if (!rendered) {
-          const node = document.createElement('div');
-          node.className = 'conversation-item';
-          rendered = { node, imageVersion: newImageVersion() };
-          entry.items.set(item.id, rendered);
-        }
-        const editing = options.editing?.itemId === item.id ? options.editing : null;
-        editingFound ||= Boolean(editing);
-        const questionPending = !options.readOnly && pendingQuestions.has(item.id);
-        const controls = ['userMessage', 'agentMessage'].includes(item.type);
-        const signature = JSON.stringify([
-          locale(), options.machineId, options.cwd,
-          editing, controls && options.busy, controls && options.running, controls && Boolean(options.editing), controls && options.editing?.saving, turnRunning, questionPending, options.readOnly,
-          ['subAgentActivity', 'collabAgentToolCall'].includes(item.type) ? agentLabels : '',
-        ]);
-        const dirty = this.dirty.has(turn.id) && (!this.dirty.get(turn.id) || this.dirty.get(turn.id).has(item.id));
-        if (dirty || rendered.item !== item || rendered.signature !== signature) {
-          const itemOptions = { ...options, questionPending, turnRunning, imageVersion: rendered.imageVersion };
-          patchContents(rendered.node, renderItem(item, agents, itemOptions), itemOptions);
-          rendered.item = item;
-          rendered.signature = signature;
-        }
-      }
+      const segments = itemSegments(turn, item => {
+        const rendered = entry.items.get(item.id);
+        return rendered ? !rendered.node.hasChildNodes() : itemAlwaysEmpty(item);
+      });
       const groups = new Set();
       let previous = null;
-      for (const segment of itemSegments(turn, entry.items)) {
+      for (const segment of segments) {
         if (segment.groupId) {
           groups.add(segment.groupId);
           let group = entry.groups.get(segment.groupId);
@@ -279,14 +367,30 @@ export class ConversationRenderer {
             node.className = 'tool-item tool-group';
             node.dataset.toolGroup = segment.groupId;
             node.innerHTML = `<summary>${icon('chevron-right', 'tool-chevron')}${icon('terminal', 'tool-icon')}<span class="tool-title" data-i18n="运行了命令">${t("运行了命令")}</span></summary><div class="tool-group-items"></div>`;
-            group = { node, content: node.querySelector('.tool-group-items') };
+            group = { node, content: node.querySelector('.tool-group-items'), pendingItems: null };
+            node.addEventListener('toggle', () => {
+              if (node.open) this._hydrateGroup(entry, group);
+            });
             entry.groups.set(segment.groupId, group);
           }
-          let previousTool = null;
-          for (const item of segment.items) previousTool = placeAfter(group.content, entry.items.get(item.id).node, previousTool);
+          if (group.node.open) {
+            group.pendingItems = null;
+            let previousTool = null;
+            for (const item of segment.items) {
+              const { rendered, editing } = this._renderItemEntry(entry, item, agents, pendingQuestions, agentLabels, options, turnRunning);
+              editingFound ||= editing;
+              previousTool = placeAfter(group.content, rendered.node, previousTool);
+            }
+          } else {
+            group.pendingItems = segment.items;
+          }
           previous = placeAfter(entry.node, group.node, previous);
         } else {
-          for (const item of segment.items) previous = placeAfter(entry.node, entry.items.get(item.id).node, previous);
+          for (const item of segment.items) {
+            const { rendered, editing } = this._renderItemEntry(entry, item, agents, pendingQuestions, agentLabels, options, turnRunning);
+            editingFound ||= editing;
+            previous = placeAfter(entry.node, rendered.node, previous);
+          }
         }
       }
       for (const [id, group] of entry.groups) if (!groups.has(id)) {
@@ -317,7 +421,5 @@ export class ConversationRenderer {
     } else this.recovery.remove();
     this.recoveryHTML = recoveryHTML;
     this.dirty.clear();
-    mountMermaid(this.container);
-    mountVisualizations(this.container, options);
   }
 }

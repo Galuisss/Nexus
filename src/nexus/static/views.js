@@ -345,6 +345,11 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
       const text = reasoningText(item);
       return text.trim() ? toolItem(item, t("推理摘要"), 'brain', `<div class="markdown">${markdown(text, { streaming: Boolean(item._active) })}</div>`) : '';
     }
+    case 'sleep': {
+      const running = item.completedAtMs == null && (item._active ?? turnRunning);
+      const duration = formatDuration(item.durationMs);
+      return `<div class="sleep-item" data-item-id="${h(item.id)}" role="status">${running ? '<span class="spinner"></span>' : icon('clock')}<span>${running ? t("正在等待 {0}", duration) : t("等待 {0}", duration)}</span></div>`;
+    }
     case 'commandExecution': {
       const input = [item.command, item.cwd].filter(Boolean).join('\n');
       const output = item.aggregatedOutput || item.exitCode != null || toolFinished(item)

@@ -14,6 +14,8 @@ English terminology follows the [Codex App Server](https://learn.chatgpt.com/doc
 
 ## Layout and composer
 
+Model and effort menus load the execution machine's current runtime catalog before opening. New-session creation, session selection and reconnection also refresh it. Concurrent requests share the same fetch. Persistent uses native `effort:persistent` and follows the model's supported reasoning efforts.
+
 Main and side panes use the same status and activity rules: connection, archive, model retry, requested input, agent stop/pause, subagent activity, running turn and idle state. Model retries identify the cause and automatic retry, including capacity, account usage, request rate, response interruption and service failure. Machine and terminal connection labels name their connection scope. Snapshots retain the complete native retry error; recovery and turn termination clear it. Concurrent command output preserves the retry state. Thinking is shown while a reasoning item is active; otherwise a running turn without an active item shows Processing. Failed, declined, cancelled and interrupted operations have distinct outcomes.
 
 Main and side composers display the native Goal above the input. The primary action stops a running turn, pauses an idle active goal, or resumes an inactive goal. The action menu contains editing, clearing and, during a running turn, pausing/resuming the goal. Stop pauses the goal before interrupting its turn. An unfinished goal uses Goal controls in place of ordinary turn recovery controls. `/goal`, `/goal <objective>`, `/goal pause|resume|stop|clear` use the same operations. Native notifications and ordered snapshots synchronize clients; each side conversation owns its goal.

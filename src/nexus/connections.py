@@ -19,7 +19,7 @@ class MachineConnections:
         self.connect_tasks: dict[str, asyncio.Task] = {}
         self.locks = defaultdict(asyncio.Lock)
 
-    async def connect(self, machine_id: str) -> dict:
+    async def connect(self, machine_id: str, *, silent: bool = False) -> dict:
         self.service.machine(machine_id)
         self.wanted.add(machine_id)
         if (
@@ -30,7 +30,8 @@ class MachineConnections:
         task = self.connect_tasks.get(machine_id)
         if task is None:
             task = asyncio.create_task(
-                self._connect_with_timeout(machine_id), name=f"nexus-connect-{machine_id}"
+                self._connect_with_timeout(machine_id, silent=silent),
+                name=f"nexus-connect-{machine_id}",
             )
             self.connect_tasks[machine_id] = task
             task.add_done_callback(lambda done: self._connect_done(machine_id, done))
@@ -44,17 +45,20 @@ class MachineConnections:
         if not task.cancelled():
             task.exception()
 
-    async def _connect_with_timeout(self, machine_id: str) -> dict:
+    async def _connect_with_timeout(self, machine_id: str, *, silent: bool = False) -> dict:
         try:
-            return await self._connect(machine_id)
+            return await self._connect(machine_id, silent=silent)
         except TimeoutError as exc:
             error = NexusError("连接机器超时", status_code=504)
-            self.status[machine_id] = {
+            next_status = {
                 "status": "reconnecting",
                 "error": str(error),
                 "errorDetail": error.detail(),
             }
-            await self.service._machine_event(machine_id)
+            changed = self.status.get(machine_id) != next_status
+            self.status[machine_id] = next_status
+            if changed:
+                await self.service._machine_event(machine_id)
             self._schedule_reconnect(machine_id)
             raise error from exc
 
@@ -69,7 +73,7 @@ class MachineConnections:
             raise NexusError(state.get("error") or message, status_code=503)
         return self.connections[machine_id]
 
-    async def _connect(self, machine_id: str) -> dict:
+    async def _connect(self, machine_id: str, *, silent: bool = False) -> dict:
         machine = self.service.machine(machine_id)
         async with self.locks[machine_id]:
             if self.service.demo:
@@ -79,8 +83,10 @@ class MachineConnections:
                 return self.service._machine_view(machine)
             if machine_id in self.connections:
                 return self.service._machine_view(machine)
-            self.status[machine_id] = {"status": "connecting"}
-            await self.service._machine_event(machine_id)
+            previous_status = self.status.get(machine_id)
+            if not silent or previous_status is None:
+                self.status[machine_id] = {"status": "connecting"}
+                await self.service._machine_event(machine_id)
             connection = RuntimeConnection(
                 machine,
                 lambda method, params: self.service._enqueue(
@@ -99,14 +105,17 @@ class MachineConnections:
                 self.connections.pop(machine_id, None)
                 await connection.close()
                 await self.service._clear_requests(machine_id)
-                self.status[machine_id] = {
+                next_status = {
                     "status": "reconnecting",
                     "error": str(exc),
                     "errorDetail": exc.detail()
                     if isinstance(exc, NexusError)
                     else {"message": str(exc)},
                 }
-                await self.service._machine_event(machine_id)
+                changed = previous_status != next_status
+                self.status[machine_id] = next_status
+                if not silent or changed:
+                    await self.service._machine_event(machine_id)
                 if not isinstance(exc, asyncio.CancelledError):
                     self._schedule_reconnect(machine_id)
                 raise
@@ -136,7 +145,7 @@ class MachineConnections:
             while machine_id in self.wanted and not self.service.closing:
                 await asyncio.sleep(delay)
                 try:
-                    await self.connect(machine_id)
+                    await self.connect(machine_id, silent=True)
                     return
                 except Exception:
                     delay = min(delay * 2, 30)

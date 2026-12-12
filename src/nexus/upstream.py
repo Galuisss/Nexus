@@ -12,6 +12,37 @@ logger = logging.getLogger(__name__)
 CONNECT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.PoolTimeout)
 
 
+def upstream_error(payload, status=None, fallback="Upstream error"):
+    """Extract displayable diagnostics without forwarding the raw response or headers."""
+    error = payload.get("error", payload) if isinstance(payload, dict) else payload
+    if isinstance(error, str):
+        error = {"message": error}
+    if not isinstance(error, dict):
+        error = {}
+    message = error.get("message")
+    if not isinstance(message, str) or not message:
+        message = fallback
+    lines = []
+    for key in ("reason", "detail", "details", "additionalDetails", "additional_details"):
+        value = error.get(key)
+        if isinstance(value, dict):
+            value = value.get("reason") or value.get("message")
+        if isinstance(value, str) and value and value != message:
+            lines.append(value)
+    for code in (error.get("code"), error.get("type")):
+        if isinstance(code, str) and code and code not in (message, "error"):
+            lines.append(code)
+    param = error.get("param")
+    if isinstance(param, str) and param:
+        lines.append(f"param={param}")
+    result = {"message": message}
+    if status is not None:
+        result["statusCode"] = status
+    if lines:
+        result["additionalDetails"] = "\n".join(dict.fromkeys(lines))
+    return result
+
+
 class UpstreamHTTPClient:
     def __init__(self):
         self._client = self._new_client()

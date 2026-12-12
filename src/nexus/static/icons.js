@@ -1,4 +1,5 @@
 const paths = {
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   history: '<path d="M3 11a9 9 0 1 1 2.6 6.4M3 4v7h7m2-4v5l3 2"/>',
   'messages': '<path d="M21 11a7 7 0 0 1-7 7H7l-5 3 2-6a7 7 0 0 1-1-4 8 8 0 0 1 9-8 8 8 0 0 1 9 8Z"/><path d="M8 9h8m-8 4h5"/>',
   users: '<circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3m1-16a3 3 0 0 1 0 6m2 4a5 5 0 0 1 3 4v2"/>',

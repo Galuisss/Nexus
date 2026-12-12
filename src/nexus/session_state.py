@@ -35,6 +35,7 @@ class SessionState:
         self.observed_threads: set[tuple[str, str]] = set()
         self.recovering_turns: dict[tuple[str, str], str] = {}
         self.retrying_turns: dict[tuple[str, str], dict] = {}
+        self.upstream_errors: dict[tuple[str, str], dict] = {}
         self.thread_details: dict[tuple[str, str], dict] = {}
         self.fresh_threads: dict[tuple[str, str], dict] = {}
         self.thread_settings: dict[tuple[str, str], dict] = {}
@@ -58,15 +59,32 @@ class SessionState:
         else:
             self.apply_result(machine_id, method, params, result)
 
+    def clear_retry(self, key):
+        self.retrying_turns.pop(key, None)
+        self.upstream_errors.pop(key, None)
+
+    def add_upstream_details(self, key, turn_id, error):
+        upstream = self.upstream_errors.get(key)
+        if not error or not upstream or upstream["turnId"] != turn_id:
+            return
+        details = error.get("additionalDetails") or ""
+        for part in (upstream.get("message"), upstream.get("additionalDetails")):
+            if part and part not in (error.get("message") or "") and part not in details:
+                details = f"{details}\n{part}" if details else part
+        if details:
+            error["additionalDetails"] = details
+
     def apply(self, machine_id: str, method: str, params: dict) -> None:
         thread_id = params.get("threadId") or params.get("thread", {}).get("id")
         key = (machine_id, thread_id)
         if method == "nexus/upstream/changed":
             if params.get("error"):
                 self.retrying_turns[key] = {"turnId": params["turnId"], **params["error"]}
+                self.upstream_errors[key] = self.retrying_turns[key]
             else:
-                self.retrying_turns.pop(key, None)
+                self.clear_retry(key)
         elif method == "error":
+            self.add_upstream_details(key, params.get("turnId"), params.get("error"))
             if params.get("willRetry"):
                 previous = self.retrying_turns.get(key, {})
                 if previous.get("turnId") != params.get("turnId"):
@@ -77,6 +95,7 @@ class SessionState:
                     "turnId": params.get("turnId"),
                 }
             else:
+                # The failed turn follows the error notification and needs the same diagnostics.
                 self.retrying_turns.pop(key, None)
         elif (
             method
@@ -99,9 +118,11 @@ class SessionState:
                 "item/reasoning/textDelta",
             }
         ):
-            self.retrying_turns.pop(key, None)
+            if method == "turn/completed":
+                self.add_upstream_details(key, params["turn"]["id"], params["turn"].get("error"))
+            self.clear_retry(key)
         if method == "thread/status/changed" and params["status"].get("type") != "active":
-            self.retrying_turns.pop(key, None)
+            self.clear_retry(key)
         # thread/started is broadcast to other connections as well. Only our
         # successful start/resume/fork response establishes an observation.
         if method == "turn/started":
@@ -187,7 +208,7 @@ class SessionState:
 
     def remember_thread(self, machine_id: str, thread: dict) -> None:
         if thread.get("status", {}).get("type") in {"idle", "notLoaded", "systemError"}:
-            self.retrying_turns.pop((machine_id, thread["id"]), None)
+            self.clear_retry((machine_id, thread["id"]))
         details = self.thread_details.setdefault((machine_id, thread["id"]), {})
         thread["lastCompletedAt"] = max(
             details.get("lastCompletedAt") or 0, thread.get("lastCompletedAt") or 0
@@ -217,7 +238,7 @@ class SessionState:
                 turn.get("status") != "inProgress"
                 and self.retrying_turns.get((machine_id, thread_id), {}).get("turnId") == turn["id"]
             ):
-                self.retrying_turns.pop((machine_id, thread_id))
+                self.clear_retry((machine_id, thread_id))
 
     def remember_settings(self, key: tuple[str, str], source: dict, initial: bool = False) -> None:
         settings = self.thread_settings.setdefault(key, {})
@@ -258,9 +279,9 @@ class SessionState:
                 )
 
     def clear_machine(self, machine_id: str) -> None:
-        self.retrying_turns = {
-            key: value for key, value in self.retrying_turns.items() if key[0] != machine_id
-        }
+        for key in self.retrying_turns.keys() | self.upstream_errors.keys():
+            if key[0] == machine_id:
+                self.clear_retry(key)
         self.goals = {key: value for key, value in self.goals.items() if key[0] != machine_id}
         self.goal_support = {
             key: value for key, value in self.goal_support.items() if key[0] != machine_id
@@ -317,7 +338,7 @@ class SessionState:
                 thread["archived"] = bool(params.get("archived"))
                 self.remember_thread(machine_id, thread)
         if method == "turn/start" and result.get("turn"):
-            self.retrying_turns.pop(key, None)
+            self.clear_retry(key)
             if params.get("summary") is not None:
                 self.remember_settings(key, {"summary": params["summary"]})
             self.active_turns[(machine_id, params["threadId"])] = result["turn"]["id"]

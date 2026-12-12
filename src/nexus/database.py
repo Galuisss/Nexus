@@ -7,10 +7,14 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 operation_name = contextvars.ContextVar("database_operation", default="direct")
+read_connection_var: contextvars.ContextVar[sqlite3.Connection | None] = contextvars.ContextVar(
+    "database_read_connection", default=None
+)
 
 
 def timed(phase, started, detail=""):
@@ -85,13 +89,42 @@ class Database:
         self.path = directory / "search.sqlite"
         self.lock = threading.RLock()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nexus-db")
+        self.read_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nexus-db-ro")
+        self._read_local = threading.local()
+        self._read_connections: list[sqlite3.Connection] = []
+        self._read_connections_lock = threading.Lock()
         self.connection = sqlite3.connect(self.path, check_same_thread=False, factory=Connection)
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=0;"
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"
+            " PRAGMA wal_autocheckpoint=0; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;"
+            " PRAGMA busy_timeout=5000;"
         )
         self.stopped = threading.Event()
         self.checkpointer = None
+
+    def _get_read_connection(self) -> sqlite3.Connection:
+        conn = getattr(self._read_local, "connection", None)
+        if conn is None:
+            conn = sqlite3.connect(self.path, check_same_thread=False, factory=Connection)
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32768;"
+                " PRAGMA busy_timeout=5000;"
+            )
+            self._read_local.connection = conn
+            with self._read_connections_lock:
+                self._read_connections.append(conn)
+        return conn
+
+    @contextmanager
+    def reader(self):
+        conn = read_connection_var.get()
+        if conn is not None:
+            yield conn
+            return
+        with self.lock:
+            yield self.connection
 
     def start(self):
         self.checkpointer = threading.Thread(
@@ -123,6 +156,18 @@ class Database:
             timed("operation", started)
             operation_name.reset(token)
 
+    def _call_read(self, function, args, kwargs, queued):
+        token = operation_name.set(getattr(function, "__qualname__", type(function).__name__))
+        timed("queue_wait", queued)
+        started = time.monotonic()
+        conn_token = read_connection_var.set(self._get_read_connection())
+        try:
+            return function(*args, **kwargs)
+        finally:
+            timed("operation", started)
+            read_connection_var.reset(conn_token)
+            operation_name.reset(token)
+
     async def run(self, function, *args, **kwargs):
         context = contextvars.copy_context()
         future = asyncio.wrap_future(
@@ -135,6 +180,15 @@ class Database:
             await future
             raise
 
+    async def run_read(self, function, *args, **kwargs):
+        context = contextvars.copy_context()
+        future = asyncio.wrap_future(
+            self.read_executor.submit(
+                context.run, self._call_read, function, args, kwargs, time.monotonic()
+            )
+        )
+        return await future
+
     async def execute(self, sql, parameters=()):
         def write():
             with self.connection:
@@ -143,7 +197,11 @@ class Database:
         await self.run(write)
 
     async def fetchone(self, sql, parameters=()):
-        return await self.run(lambda: self.connection.execute(sql, parameters).fetchone())
+        def read():
+            with self.reader() as conn:
+                return conn.execute(sql, parameters).fetchone()
+
+        return await self.run_read(read)
 
     async def executemany(self, sql, parameters):
         def write():
@@ -157,5 +215,10 @@ class Database:
         if self.checkpointer:
             self.checkpointer.join()
         self.executor.shutdown(wait=True)
+        self.read_executor.shutdown(wait=True)
+        with self._read_connections_lock:
+            for conn in self._read_connections:
+                conn.close()
+            self._read_connections.clear()
         with self.lock:
             self.connection.close()

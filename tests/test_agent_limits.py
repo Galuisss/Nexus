@@ -4,7 +4,7 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from nexus.agent_limits import LIMIT_KEY, V2_LIMIT_KEY, AgentLimits
 from nexus.database import Database
@@ -127,6 +127,44 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state["execution"], "enabled")
         with self.assertRaisesRegex(NexusError, "切换"):
             await self.control.set_limit(*self.key, 2)
+
+    async def test_retained_child_is_released_and_restored(self):
+        idle = {"status": {"type": "idle"}}
+        self.control.loaded_tree = AsyncMock(return_value={"child": idle})
+        self.control._loaded_ids = AsyncMock(side_effect=[["child"], []])
+        self.service.rpc.side_effect = [{"thread": idle}, {}, {"thread": {"archived": True}}, {}]
+        with patch("nexus.agent_limits.UNLOAD_GRACE_SECONDS", 0):
+            await self.control._wait_unloaded(self.key, {"child"})
+        self.assertEqual(
+            self.service.rpc.await_args_list,
+            [
+                call("local", method, {"threadId": "child"})
+                for method in ("thread/read", "thread/archive", "thread/read", "thread/unarchive")
+            ],
+        )
+        self.assertNotIn("restoreChild", self.state)
+
+    async def test_retained_root_reopens_input_and_delivers_queued_message(self):
+        self.state.update(phase="switching", target=5, targetOverride=5)
+        body = {"text": "continue", "clientUserMessageId": "latest"}
+        await self.control.gate_message(*self.key, body)
+        self.service.demo = False
+        self.service.runtime = SimpleNamespace(status={"local": {"status": "connected"}})
+        self.control.loaded_tree = AsyncMock(return_value={"root": {"status": {"type": "idle"}}})
+        self.control._loaded_ids = AsyncMock(return_value=["root"])
+        with (
+            patch("nexus.agent_limits.UNLOAD_GRACE_SECONDS", 0),
+            self.assertLogs("nexus.agent_limits"),
+        ):
+            await self.control._run(self.key)
+        await asyncio.gather(*self.service.observer_tasks)
+        self.service.send_message.assert_awaited_once_with(*self.key, body)
+        self.assertFalse(self.control.suppressed(*self.key))
+        self.assertEqual((self.state["current"], self.state["target"]), (3, 3))
+        self.assertTrue(self.state["error"])
+        self.service.rpc.assert_awaited_once_with(
+            "local", "thread/unsubscribe", {"threadId": "root"}
+        )
 
     async def test_validation(self):
         for invalid in (0, -1, True, 1.5, "3"):

@@ -1070,3 +1070,108 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["data"]), 150)
         self.assertEqual(result["eventCursor"]["id"], 42)
         self.assertEqual(result["nextCursor"], "remaining")
+
+    async def test_item_paginated_snapshot_and_history_and_lazy_side_context(self):
+        service = self.service
+        key = ("local", "side-1")
+        service.sessions.remember_thread("local", {"id": "side-1", "cwd": "/project"})
+        service.sessions.observed_threads.add(key)
+        service.sessions.thread_settings[key] = {"summary": "auto"}
+        service.sessions.goals[key] = None
+        await service.sides.record(
+            "local",
+            {"thread": {"id": "side-1", "cwd": "/project"}},
+            "parent-1",
+            None,
+            [
+                {
+                    "id": "p-turn",
+                    "items": [
+                        {"id": "p1", "type": "userMessage"},
+                        {"id": "p2", "type": "agentMessage"},
+                        {"id": "p3", "type": "commandExecution"},
+                    ],
+                }
+            ],
+            1,
+        )
+        self.assertNotIn("shared_context", service.sides.saved[key])
+
+        async def rpc(method, params, *, on_response):
+            if method == "thread/turns/list":
+                res = {"data": [{"id": "t2", "status": "completed"}], "nextCursor": None}
+            elif method == "thread/items/list":
+                if not params.get("cursor"):
+                    res = {
+                        "data": [
+                            {"turnId": "t2", "item": {"id": "i3", "type": "agentMessage"}},
+                            {"turnId": "t2", "item": {"id": "i2", "type": "commandExecution"}},
+                        ],
+                        "nextCursor": "raw-cur-1",
+                    }
+                else:
+                    res = {
+                        "data": [{"turnId": "t2", "item": {"id": "i1", "type": "userMessage"}}],
+                        "nextCursor": None,
+                    }
+            else:
+                res = {}
+            on_response(res)
+            return res
+
+        service.runtime.connections["local"] = SimpleNamespace(rpc=rpc, close=AsyncMock())
+        service.runtime.status["local"] = {"status": "connected"}
+        snap = await service.snapshot("local", "side-1", item_limit=2, include_shared_context=False)
+        self.assertEqual(snap["nextCursor"], "items:raw-cur-1")
+        self.assertTrue(snap["data"][0]["partial"])
+        self.assertEqual([i["id"] for i in snap["data"][0]["items"]], ["i2", "i3"])
+        self.assertTrue(snap["thread"]["sideConversation"]["hasSharedContext"])
+        self.assertNotIn("sharedContext", snap["thread"]["sideConversation"])
+
+        older = await service.history("local", "side-1", cursor=snap["nextCursor"], item_limit=2)
+        self.assertIsNone(older["nextCursor"])
+        self.assertEqual([i["id"] for i in older["data"][0]["items"]], ["i1"])
+
+        page1 = await service.sides.shared_context("local", "side-1", limit=2)
+        self.assertTrue(page1["hasMore"])
+        self.assertEqual(page1["nextBefore"], 1)
+        self.assertEqual([i["id"] for i in page1["data"][0]["items"]], ["p2", "p3"])
+        page2 = await service.sides.shared_context(
+            "local", "side-1", limit=2, before=page1["nextBefore"]
+        )
+        self.assertFalse(page2["hasMore"])
+        self.assertEqual([i["id"] for i in page2["data"][0]["items"]], ["p1"])
+
+    async def test_event_broker_filters_view_only_events_to_active_views(self):
+        from nexus.events import EventBroker
+
+        broker = EventBroker()
+        received = []
+
+        async def collect():
+            async for event in broker.subscribe(views={("local", "viewed")}):
+                received.append((event["method"], event["params"].get("threadId")))
+                if len(received) == 3:
+                    break
+
+        task = asyncio.create_task(collect())
+        await asyncio.sleep(0)
+        await broker.publish(
+            "local", "item/agentMessage/delta", {"threadId": "other", "delta": "x"}
+        )
+        await broker.publish(
+            "local", "item/agentMessage/delta", {"threadId": "viewed", "delta": "y"}
+        )
+        await broker.publish(
+            "local", "thread/status/changed", {"threadId": "other", "status": {"type": "active"}}
+        )
+        await broker.publish("local", "nexus/machine/updated", {"machine": {"id": "local"}})
+        await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(
+            received,
+            [
+                ("item/agentMessage/delta", "viewed"),
+                ("thread/status/changed", "other"),
+                ("nexus/machine/updated", None),
+            ],
+        )

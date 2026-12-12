@@ -8,6 +8,28 @@ from datetime import datetime, timezone
 from typing import AsyncIterator
 from uuid import uuid4
 
+VIEW_ONLY_EVENTS = frozenset(
+    {
+        "item/agentMessage/delta",
+        "item/reasoning/summaryTextDelta",
+        "item/reasoning/summaryPartAdded",
+        "item/reasoning/textDelta",
+        "item/commandExecution/outputDelta",
+        "item/fileChange/outputDelta",
+        "item/plan/delta",
+        "item/started",
+        "item/completed",
+        "thread/tokenUsage/updated",
+        "thread/settings/updated",
+        "nexus/thread/settings/updated",
+        "thread/goal/updated",
+        "thread/goal/cleared",
+        "nexus/upstream/changed",
+        "nexus/history/changed",
+        "error",
+    }
+)
+
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -51,6 +73,7 @@ class EventBroker:
         machine_id: str | None = None,
         thread_id: str | None = None,
         epoch: str | None = None,
+        views: set[tuple[str, str]] | None = None,
     ) -> AsyncIterator[dict]:
         cursor = self.sequence if after is None else after
         while not self.closed:
@@ -89,4 +112,7 @@ class EventBroker:
                 event_thread = params.get("threadId") or params.get("thread", {}).get("id")
                 if thread_id and event_thread != thread_id:
                     continue
+                if views is not None and event["method"] in VIEW_ONLY_EVENTS:
+                    if not event_thread or (event["machineId"], event_thread) not in views:
+                        continue
                 yield event

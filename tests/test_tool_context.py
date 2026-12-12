@@ -212,31 +212,44 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_http_expired_continuation_retries_full_input(self):
+        stale = {
+            "type": "error",
+            "status": 400,
+            "error": {"code": "previous_response_not_found"},
+        }
+
         def respond(payload, number):
-            if number == 2:
-                return [
-                    {
-                        "type": "error",
-                        "status": 400,
-                        "error": {"code": "previous_response_not_found"},
-                    }
-                ]
+            if number > 1:
+                return [stale]
             return [
                 {"type": "response.completed", "response": {"id": f"resp-{number}", "output": []}}
             ]
 
         socket, requests = self.socket(respond)
-        history = [{"role": "user", "content": "first"}]
-        with patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)):
-            for _ in range(2):
+        replacement, retried = self.socket(
+            lambda payload, number: [
+                {"type": "response.completed", "response": {"id": f"new-{number}", "output": []}}
+            ]
+        )
+        history = [{"role": "user", "content": text} for text in ("first", "second", "third")]
+        with patch(
+            "nexus.responses_socket.connect", AsyncMock(side_effect=[socket, replacement])
+        ) as connect:
+            for length in range(1, 4):
                 request = self.request(True)
-                request._body = json.dumps({"stream": True, "input": history}).encode()
+                request._body = json.dumps({"stream": True, "input": history[:length]}).encode()
                 response = await self.context.proxy(self.state["token"], "responses", request)
-                _ = [chunk async for chunk in response.body_iterator]
-                history = history + [{"role": "user", "content": "next"}]
+                self.assertEqual(response.status_code, 200)
+                chunks = [chunk async for chunk in response.body_iterator]
+                self.assertIn(b'"response.completed"', chunks[-1])
+            self.assertEqual(connect.await_count, 2)
+        socket.close.assert_awaited_once()
+        self.assertEqual(len(requests), 2)
         self.assertEqual(requests[1]["previous_response_id"], "resp-1")
-        self.assertNotIn("previous_response_id", requests[2])
-        self.assertEqual(len(requests[2]["input"]), 2)
+        self.assertNotIn("previous_response_id", retried[0])
+        self.assertEqual(retried[0]["input"], history[:2])
+        self.assertEqual(retried[1]["previous_response_id"], "new-1")
+        self.assertEqual(retried[1]["input"], history[2:])
 
     async def test_http_cancellation_interrupts_and_preserves_incremental_session(self):
         reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "evidence"}

@@ -84,3 +84,13 @@ class HistoryWatchTests(unittest.IsolatedAsyncioTestCase):
             await watcher.close()
         self.assertFalse(watcher.tasks)
         self.assertFalse(watcher.watches)
+
+    def test_rollout_regex_extracts_primary_thread_id_from_suffixed_filename(self):
+        from nexus.history_watch import ROLLOUT_ID
+
+        primary = "01a26750-89fb-70a2-8bf2-1fbebd5bee8c"
+        suffix = "01a267c4-aa24-73f0-bdd8-f11956c49e5d"
+        name = f"rollout-2026-12-12T01-01-11-{primary}_{suffix}.jsonl"
+        match = ROLLOUT_ID.search(name)
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], primary)

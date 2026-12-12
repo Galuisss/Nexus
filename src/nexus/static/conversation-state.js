@@ -3,17 +3,23 @@ import * as throughput from './throughput.js';
 export function mergeTurn(existing, snapshot) {
   if (!existing) return snapshot;
   const inProgress = ['inProgress', 'active'].includes(snapshot.status);
-  const full = snapshot.itemsView === 'full' || (!snapshot.itemsView && !inProgress);
+  const partial = Boolean(snapshot.partial);
+  const full = !partial && (snapshot.itemsView === 'full' || (!snapshot.itemsView && !inProgress));
   const oldItems = new Map((existing.items || []).map(item => [item.id, item]));
   const snapshotItems = new Map((snapshot.items || []).map(item => [item.id, item]));
-  // Summaries group items by type; only full snapshots define message order.
-  const orderedItems = full ? snapshot.items || [] : [
+  // Summaries group items by type; only full snapshots define complete message order.
+  // Partial tail snapshots retain any earlier items already loaded for the same turn.
+  const orderedItems = partial ? [
+    ...(existing.items || []).filter(item => !snapshotItems.has(item.id)),
+    ...(snapshot.items || []),
+  ] : full ? snapshot.items || [] : [
     ...(existing.items || []).map(item => snapshotItems.get(item.id) || item),
     ...(snapshot.items || []).filter(item => !oldItems.has(item.id)),
   ];
   const items = orderedItems.map(item => {
     const old = oldItems.get(item.id);
     if (!old) return item;
+    if (partial && !snapshotItems.has(item.id)) return old;
     if (!inProgress) {
       throughput.finish(old);
       const merged = { ...item, ...(old._throughput ? { _throughput: old._throughput } : {}), ...(old.nexusTps && !Object.hasOwn(item, 'nexusTps') ? { nexusTps: old.nexusTps } : {}) };
@@ -38,7 +44,7 @@ export function mergeTurn(existing, snapshot) {
       ids.add(item.id);
     }
   }
-  const merged = { ...existing, ...snapshot, items };
+  const merged = { ...existing, ...snapshot, partial: partial ? (existing.partial ?? true) : false, items };
   const { items: oldItemsList, ...before } = existing;
   const { items: newItemsList, ...after } = merged;
   return items.length === (existing.items || []).length && items.every((item, index) => item === existing.items[index])

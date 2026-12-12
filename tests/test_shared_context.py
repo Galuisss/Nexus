@@ -154,3 +154,52 @@ class SharedContextTests(unittest.IsolatedAsyncioTestCase):
             result = await frozen_usage(service, "local", {"path": "parent.jsonl"})
         self.assertEqual(result["total"]["totalTokens"], 15)
         self.assertEqual(result["modelContextWindow"], 1000)
+
+    async def test_frozen_context_uses_paginated_items_for_huge_turn(self):
+        records = [
+            {"type": "session_meta", "payload": {"id": "parent"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "huge-turn"}},
+        ]
+        for idx in range(250):
+            records.append(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "huge-turn",
+                        "item": {"id": f"item-{idx}", "status": "completed"},
+                    },
+                }
+            )
+        parent = jsonl(*records)
+        side = jsonl(
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": "side",
+                    "history_base": {"thread_id": "parent", "end_byte_offset": len(parent)},
+                },
+            }
+        )
+        history = SimpleNamespace(
+            read=AsyncMock(side_effect=[("side.jsonl", side), ("parent.jsonl", parent)]),
+            ancestor_path=AsyncMock(return_value="parent.jsonl"),
+        )
+        rpc_calls = []
+
+        async def rpc(machine_id, method, params):
+            rpc_calls.append((method, params))
+            return {
+                "data": [
+                    {"id": f"item-{idx}", "type": "agentMessage", "text": f"m{idx}"}
+                    for idx in reversed(range(50, 250))
+                ]
+            }
+
+        service = SimpleNamespace(message_history=history, rpc=rpc)
+        context = await frozen_context(service, "local", {"id": "side", "path": "side.jsonl"}, [])
+        self.assertEqual(rpc_calls[0][0], "thread/items/list")
+        self.assertEqual(rpc_calls[0][1]["limit"], 200)
+        self.assertEqual(len(context[0]["items"]), 200)
+        self.assertEqual(context[0]["items"][0]["id"], "item-50")
+        self.assertEqual(context[0]["items"][-1]["id"], "item-249")

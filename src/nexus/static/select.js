@@ -4,8 +4,14 @@ import { h } from './views.js';
 
 const controls = new WeakMap();
 const optionMarkup = new WeakMap();
+const loaders = new WeakMap();
 let active;
+let opening;
 let menuId = 0;
+
+export function setSelectLoader(select, loader) {
+  loaders.set(select, loader);
+}
 
 export function updateSelectOptions(select, markup) {
   if (optionMarkup.get(select) === markup) return;
@@ -20,6 +26,7 @@ export function setSettingsDisabled(control, unavailable, saving) {
 }
 
 export function closeSelectMenu(restoreFocus = false) {
+  opening = null;
   if (!active) return;
   const { button, menu } = active;
   menu.hidePopover();
@@ -71,9 +78,14 @@ function enhanceSelect(select) {
     if (button.disabled !== select.disabled) button.disabled = select.disabled;
     if (active === instance && (changed || button.disabled)) closeSelectMenu();
   };
-  const open = (edge) => {
+  const open = async (edge) => {
     if (button.disabled) return;
     closeSelectMenu();
+    opening = instance;
+    const loader = loaders.get(select);
+    if (loader) await loader();
+    if (opening !== instance || !select.isConnected || button.disabled) return;
+    opening = null;
     menu.innerHTML = [...select.options].map((option, index) => `<button type="button" role="option" tabindex="-1" data-option-index="${index}"${tooltips && option.dataset.tooltip ? ` data-tooltip="${h(option.dataset.tooltip)}"` : ''} aria-selected="${option.selected}" ${option.disabled ? 'disabled' : ''}><span>${h(option.label)}</span>${option.selected ? icon('check') : ''}</button>`).join('');
     active = instance;
     button.setAttribute('aria-expanded', 'true');
@@ -93,7 +105,7 @@ function enhanceSelect(select) {
     target?.focus({ preventScroll: true });
     target?.scrollIntoView({ block: 'nearest' });
   };
-  button.addEventListener('click', () => active === instance ? closeSelectMenu() : open());
+  button.addEventListener('click', () => active === instance || opening === instance ? closeSelectMenu() : open());
   button.addEventListener('keydown', event => {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
@@ -130,7 +142,11 @@ export function enhanceSelects(root = document) {
 }
 
 document.addEventListener('pointerdown', event => {
-  if (active && !active.button.contains(event.target) && !active.menu.contains(event.target)) closeSelectMenu();
+  const current = active || opening;
+  if (current && !current.button.contains(event.target) && !current.menu.contains(event.target)) closeSelectMenu();
+});
+document.addEventListener('keydown', event => {
+  if (opening && event.key === 'Escape') closeSelectMenu();
 });
 window.addEventListener('resize', () => closeSelectMenu());
 document.addEventListener('scroll', event => {

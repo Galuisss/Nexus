@@ -24,7 +24,7 @@ export class ConversationController {
     const path = selection && threadPath(selection.machineId, selection.threadId);
     const cached = path && this.cache.get(path);
     if (cached) this.cache.delete(path);
-    if (this.cache.size > 10) this.cache.delete(this.cache.keys().next().value);
+    if (this.cache.size > 4) this.cache.delete(this.cache.keys().next().value);
     this.invalidate();
     this.selection = selection;
     this.turns = [];
@@ -41,6 +41,7 @@ export class ConversationController {
     if (cached) Object.assign(this, cached);
     this.loaded = Boolean(cached);
     this.loading = Boolean(selection) && !cached;
+    this.loadingOlder = false;
     this.buffering = Boolean(selection);
     return selection;
   }
@@ -86,6 +87,7 @@ export class ConversationController {
     clearTimeout(this.refreshTimer);
     this.generation += 1;
     this.request = null;
+    this.loadingOlder = false;
     this.buffering = true;
     if (clear) {
       this.loaded = false;
@@ -106,7 +108,7 @@ export class ConversationController {
   async readSnapshot(generation, initial) {
     let changed = false;
     try {
-      const result = await api(`${this.path}/snapshot${query({ limit: Math.max(30, this.turns.length) })}`);
+      const result = await api(`${this.path}/snapshot${query({ limit: Math.max(30, this.turns.length), itemLimit: 100, includeSharedContext: false })}`);
       if (generation !== this.generation) return;
       const settingsChanged = JSON.stringify(this.settings) !== JSON.stringify(result.settings);
       const retryingChanged = JSON.stringify(this.retrying) !== JSON.stringify(result.retrying ?? null);
@@ -115,13 +117,20 @@ export class ConversationController {
       this.goal = result.goal ?? null;
       this.goalSupported = result.goalSupported !== false;
       const previous = new Map(this.turns.map(turn => [turn.id, turn]));
-      const turns = [...result.data].reverse().map(turn => mergeTurn(previous.get(turn.id), turn));
-      changed = settingsChanged || retryingChanged || result.nextCursor !== this.cursor || turns.length !== this.turns.length
+      const incoming = [...result.data].reverse().map(turn => mergeTurn(previous.get(turn.id), turn));
+      const incomingIds = new Set(incoming.map(turn => turn.id));
+      const retainedEarlier = result.nextCursor?.startsWith('items:')
+        ? this.turns.filter(turn => !incomingIds.has(turn.id))
+        : [];
+      const turns = [...retainedEarlier, ...incoming];
+      const keepCursor = retainedEarlier.length > 0 && this.cursor !== undefined;
+      const nextCursor = keepCursor ? this.cursor : result.nextCursor;
+      changed = settingsChanged || retryingChanged || nextCursor !== this.cursor || turns.length !== this.turns.length
         || turns.some((turn, index) => turn !== this.turns[index]);
       this.turns = turns;
       this.reconcileSubmissions();
       this.compactions = new Set(result.compactionIds);
-      this.cursor = result.nextCursor;
+      this.cursor = nextCursor;
       this.eventCursor = result.eventCursor;
       this.epoch = result.eventCursor.epoch;
       this.loaded = true;
@@ -151,19 +160,47 @@ export class ConversationController {
   }
 
   async older() {
-    if (!this.selection || !this.cursor || this.buffering) return false;
+    if (!this.selection || !this.cursor || this.buffering || this.loadingOlder) return false;
     const generation = this.generation;
+    this.loadingOlder = true;
     try {
-      const result = await api(`${this.path}/history${query({ cursor: this.cursor, limit: 30 })}`);
+      const params = this.cursor.startsWith('items:')
+        ? { cursor: this.cursor, itemLimit: 100 }
+        : { cursor: this.cursor, limit: 30 };
+      const result = await api(`${this.path}/history${query(params)}`);
       if (generation !== this.generation) return false;
-      const ids = new Set(this.turns.map(turn => turn.id));
-      this.turns.unshift(...[...result.data].reverse().filter(turn => !ids.has(turn.id)));
+      const byId = new Map(this.turns.map(turn => [turn.id, turn]));
+      const prepend = [];
+      for (const turn of [...result.data].reverse()) {
+        const existing = byId.get(turn.id);
+        if (existing) {
+          const existingIds = new Set((existing.items || []).map(item => item.id));
+          const earlier = (turn.items || []).filter(item => !existingIds.has(item.id));
+          if (earlier.length) {
+            const index = this.turns.indexOf(existing);
+            this.turns[index] = {
+              ...existing,
+              partial: Boolean(turn.partial),
+              items: [...earlier, ...(existing.items || [])],
+            };
+          } else if (!turn.partial && existing.partial) {
+            const index = this.turns.indexOf(existing);
+            this.turns[index] = { ...existing, partial: false };
+          }
+        } else {
+          prepend.push(turn);
+          byId.set(turn.id, turn);
+        }
+      }
+      if (prepend.length) this.turns.unshift(...prepend);
       this.cursor = result.nextCursor;
-      this.onChange({ initial: false, changed: true });
+      this.onChange({ initial: false, changed: true, older: true });
       return true;
     } catch (error) {
       if (generation === this.generation) throw error;
       return false;
+    } finally {
+      if (generation === this.generation) this.loadingOlder = false;
     }
   }
 
@@ -196,7 +233,11 @@ export class ConversationController {
     this.eventCursor = { epoch: event.epoch, id: event.id };
     if (event.origin && p.item) p.item.origin = event.origin;
     const wasEnabled = throughput.enabled(this.settings);
-    if (['thread/settings/updated', 'nexus/thread/settings/updated'].includes(event.method)) this.settings = { ...this.settings, ...p.threadSettings };
+    if (['thread/settings/updated', 'nexus/thread/settings/updated'].includes(event.method)) {
+      const control = p.threadSettings?.agentControl;
+      if (this.settings.agentControl?.phase === 'switching' && control?.error) this.onError(control.error);
+      this.settings = { ...this.settings, ...p.threadSettings };
+    }
     if (event.method === 'thread/goal/updated') { this.goal = p.goal; this.goalSupported = true; }
     if (event.method === 'thread/goal/cleared') this.goal = null;
     if (wasEnabled && !throughput.enabled(this.settings)) {

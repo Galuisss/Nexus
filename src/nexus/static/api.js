@@ -98,6 +98,7 @@ export function openEvents(onEvent, onConnection = () => {}) {
   function connect() {
     source?.close();
     const params = new URLSearchParams(views);
+    params.set('scoped', '1');
     if (cursor) { params.set('after', cursor.id); params.set('epoch', cursor.epoch); }
     const current = source = new EventSource(`/api/events${params.size ? `?${params}` : ''}`);
     const active = () => !closed && source === current;

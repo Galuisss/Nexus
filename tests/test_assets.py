@@ -124,6 +124,14 @@ class FrontendAssetsTests(unittest.TestCase):
                 for item in snap.immutable_assets
             )
         )
+        # Vendor KaTeX fonts stay out of precache, are versioned inside katex.css, and stay immutable.
+        self.assertFalse(any("vendor/fonts/" in item for item in snap.precache_assets))
+        self.assertTrue(
+            any("vendor/fonts/KaTeX_AMS-Regular.woff2?v=" in item for item in snap.immutable_assets)
+        )
+        katex_css = snap.assets["vendor/katex.css"].content.decode("utf-8")
+        font_ver = snap.assets["vendor/fonts/KaTeX_AMS-Regular.woff2"].version
+        self.assertIn(f"url(fonts/KaTeX_AMS-Regular.woff2?v={font_ver})", katex_css)
 
         sw_source = snap.assets["sw.js"].content.decode("utf-8")
         self.assertIn(f"const BUILD = '{snap.build_version}';", sw_source)

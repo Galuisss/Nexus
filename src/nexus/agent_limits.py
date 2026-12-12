@@ -14,6 +14,7 @@ from .network import REVERSE_PORT
 
 LIMIT_KEY = "agents.max_concurrent_threads_per_session"
 V2_LIMIT_KEY = "features.multi_agent_v2.max_concurrent_threads_per_session"
+UNLOAD_GRACE_SECONDS = 2
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +43,7 @@ class AgentLimits:
         self.flushing: set[tuple[str, str]] = set()
         self.switching: set[tuple[str, str]] = set()
         self.parents: dict[tuple[str, str], str] = {}
+        self._activity_tasks: dict[tuple[str, str], asyncio.Task] = {}
         with self.database.lock, self.database.connection as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS agent_trees (
                 machine_id TEXT, thread_id TEXT, state TEXT NOT NULL,
@@ -282,7 +284,11 @@ class AgentLimits:
         if await self._approve_hooks(key, config):
             state["config"] = config
             await self.database.run(self._save, key, state)
-            await self._switch(key, await self.loaded_tree(key))
+            try:
+                await self._switch(key, await self.loaded_tree(key))
+            except Exception as error:
+                await self._switch_failed(key, error)
+                raise
 
     async def _approve_hooks(self, key, config):
         result = await self.service.rpc(key[0], "hooks/list", {"threadId": key[1]})
@@ -304,7 +310,7 @@ class AgentLimits:
     async def ensure(self, machine_id, thread_id):
         key = await self.root_key(machine_id, thread_id)
         if key not in self.trees:
-            thread = (await self.service.read_thread(*key))["thread"]
+            thread = (await self.service.read_thread(*key, include_shared_context=False))["thread"]
             base = (await self.service.rpc(machine_id, "config/read", {"cwd": thread["cwd"]}))[
                 "config"
             ]
@@ -344,14 +350,16 @@ class AgentLimits:
             *(self.service.rpc(key[0], "thread/read", {"threadId": thread_id}) for thread_id in ids)
         )
         by_id = {item["thread"]["id"]: item["thread"] for item in threads}
-        members = {key[1]}
+        # A parent may unload while another client still observes its descendants.
+        state = self.trees[key]
+        known = {key[1], *state["members"]}
+        members = known.copy()
         while (
             children := {tid for tid, thread in by_id.items() if parent_id(thread) in members}
             - members
         ):
             members.update(children)
-        state = self.trees[key]
-        added = members - {key[1]} - set(state["members"])
+        added = members - known
         if added:
             state["members"].extend(sorted(added))
             await self.database.run(self._save, key, state)
@@ -375,7 +383,9 @@ class AgentLimits:
             raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
         async with self.service.turn_locks[key]:
             if value is None:
-                thread = (await self.service.read_thread(*key))["thread"]
+                thread = (await self.service.read_thread(*key, include_shared_context=False))[
+                    "thread"
+                ]
                 base = (await self.service.rpc(machine_id, "config/read", {"cwd": thread["cwd"]}))[
                     "config"
                 ]
@@ -442,11 +452,24 @@ class AgentLimits:
         self.schedule(key)
         return self.settings(*key)
 
+    async def _refresh_activity(self, key):
+        try:
+            if not self._connected(key[0]) or key not in self.trees:
+                return
+            await self._activity(key, await self.loaded_tree(key))
+            self.schedule(key)
+        except Exception:
+            logger.debug("Could not refresh agent tree activity for %s/%s", *key, exc_info=True)
+        finally:
+            self._activity_tasks.pop(key, None)
+
     async def hook(self, machine_id, thread_id, event, tool_name="", tool_input=None):
         key, state = await self.ensure(machine_id, thread_id)
         if event == "PostToolUse":
-            await self._activity(key, await self.loaded_tree(key))
-            self.schedule(key)
+            if key not in self._activity_tasks or self._activity_tasks[key].done():
+                self._activity_tasks[key] = asyncio.create_task(
+                    self._refresh_activity(key), name=f"agent-activity-{key[1]}"
+                )
             return {}
         blocked = state["execution"] != "enabled" or state["phase"] == "switching"
         reason = "代理树已暂停或正在切换子代理上限"
@@ -603,19 +626,23 @@ class AgentLimits:
             else:
                 self.schedule(key)
 
+    def _connected(self, machine_id):
+        return self.service.demo or (
+            self.service.runtime.status.get(machine_id, {}).get("status") == "connected"
+        )
+
     def schedule(self, key):
         state = self.trees[key]
         ready = state["current"] != state["target"] and (
             state["phase"] != "draining" or state["handoffComplete"]
         )
-        if (
-            self.service.closing
-            or (
-                not self.service.demo
-                and self.service.runtime.status.get(key[0], {}).get("status") != "connected"
-            )
-            or key in self.switching
-            or (not ready and state["phase"] != "switching" and not state.get("activeSubagents"))
+        if self.service.closing or not self._connected(key[0]) or key in self.switching:
+            return
+        if not (
+            ready
+            or state["phase"] == "switching"
+            or state.get("activeSubagents")
+            or state.get("restoreChild")
         ):
             return
         if key not in self.tasks or self.tasks[key].done():
@@ -628,6 +655,8 @@ class AgentLimits:
                 if not state:
                     return
                 async with self.service.turn_locks[key]:
+                    if state.get("restoreChild"):
+                        await self._restore_child(key)
                     threads = await self.loaded_tree(key)
                     await self._activity(key, threads)
                     pending = state["current"] != state["target"] or state["phase"] == "switching"
@@ -637,22 +666,77 @@ class AgentLimits:
                         return
                     if (not pending or not ready) and not state.get("activeSubagents"):
                         return
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.5 if pending else 2.0)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             logger.exception("Could not switch agent tree %s/%s", *key)
             if key in self.trees:
-                self.trees[key]["error"] = str(error)
-                await self.database.run(self._save, key, self.trees[key])
-                await self._emit(key)
+                await self._switch_failed(key, error)
+
+    async def _switch_failed(self, key, error):
+        state = self.trees[key]
+        state["error"] = str(error)
+        # Reconnection resumes an interrupted replacement. A failed replacement on
+        # a live connection must release the input gate at the previous limit.
+        rollback = state["phase"] == "switching" and self._connected(key[0])
+        if rollback:
+            state.update(
+                phase="normal",
+                target=state["current"],
+                targetOverride=state["override"],
+                handoffComplete=False,
+            )
+        await self.database.run(self._save, key, state)
+        await self._emit(key)
+        if rollback:
+            self.flush(*key)
+            await self._release_goal(key, state)
+
+    async def _restore_child(self, key):
+        state = self.trees[key]
+        params = {"threadId": state["restoreChild"]}
+        thread = (await self.service.rpc(key[0], "thread/read", params))["thread"]
+        if thread.get("archived"):
+            await self.service.rpc(key[0], "thread/unarchive", params)
+        del state["restoreChild"]
+        await self.database.run(self._save, key, state)
 
     async def _wait_unloaded(self, key, ids):
-        while True:
-            loaded = await self._loaded_ids(key[0])
-            if not set(loaded).intersection(ids):
+        if not ids:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + UNLOAD_GRACE_SECONDS
+        while remaining := ids.intersection(await self._loaded_ids(key[0])):
+            if loop.time() >= deadline:
+                await self._unload_retained(key, remaining)
                 return
             await asyncio.sleep(0.1)
+
+    async def _unload_retained(self, key, remaining):
+        # Codex auto-subscribes other clients to spawned agents. Unsubscribe only
+        # detaches Nexus. Archive closes the idle runtime across all connections.
+        if key[1] in remaining:
+            raise NexusError("主会话仍被其他客户端占用，请关闭后重试")
+        threads = await self.loaded_tree(key)
+        if not self._idle(threads):
+            raise NexusError("代理树已开始执行，请在空闲后重试")
+        state = self.trees[key]
+        for child in remaining:
+            params = {"threadId": child}
+            thread = (await self.service.rpc(key[0], "thread/read", params))["thread"]
+            if thread["status"]["type"] == "notLoaded":
+                continue
+            if thread["status"]["type"] != "idle" or thread.get("archived"):
+                raise NexusError("子代理仍被占用，请稍后重试")
+            state["restoreChild"] = child
+            await self.database.run(self._save, key, state)
+            try:
+                await self.service.rpc(key[0], "thread/archive", params)
+            finally:
+                await self._restore_child(key)
+        if remaining.intersection(await self._loaded_ids(key[0])):
+            raise NexusError("子代理仍被占用，请稍后重试")
 
     async def _activity(self, key, threads):
         state = self.trees[key]
@@ -686,16 +770,10 @@ class AgentLimits:
         fresh = self.service.sessions.fresh_threads.get(key)
         empty = fresh is not None and not fresh["turns"]
         if not self.service.demo:
-            if (
-                key in self.service.sessions.fresh_threads
-                and not self.service.sessions.fresh_threads[key]["turns"]
-            ):
+            if empty:
                 await self._inject(key)
             children = set(threads) - {key[1]}
             for child in children:
-                await self.service.rpc(
-                    key[0], "thread/resume", {"threadId": child, "excludeTurns": True}
-                )
                 await self.service.rpc(key[0], "thread/unsubscribe", {"threadId": child})
             await self._wait_unloaded(key, children)
             if key[1] in threads:
@@ -821,6 +899,7 @@ class AgentLimits:
         }
 
     async def close(self):
-        for task in self.tasks.values():
+        all_tasks = [*self.tasks.values(), *self._activity_tasks.values()]
+        for task in all_tasks:
             task.cancel()
-        await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+        await asyncio.gather(*all_tasks, return_exceptions=True)

@@ -1,6 +1,6 @@
 import { conversationFeedback, activityLabel, errorDetail, setFeedback } from './feedback.js';
 import { t, locale } from './i18n.js';
-import { api, threadPath, ApiError } from './api.js';
+import { api, query, threadPath, ApiError } from './api.js';
 import { icon } from './icons.js';
 import { ConversationRenderer } from './conversation.js';
 import { ConversationController } from './conversation-controller.js';
@@ -10,6 +10,7 @@ import * as composer from './composer.js';
 import { GoalPanel } from './goals.js';
 import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js';
 import { toolCompactControl } from './features.js';
+import { bindScrollTopLoad } from './scroll-older.js';
 
 const $ = id => document.getElementById(`side-${id}`);
 
@@ -22,17 +23,38 @@ export class SidePanel {
     this.conversation = new ConversationController({
       onSnapshot: result => {
         this.thread = result.thread;
-        this.sharedContext = result.thread.sideConversation?.sharedContext || [];
+        const sideMeta = result.thread.sideConversation;
+        const inlineContext = sideMeta?.sharedContext;
+        this.hasSharedContext = Boolean(sideMeta?.hasSharedContext ?? inlineContext?.length);
+        if (Array.isArray(inlineContext)) {
+          this.sharedContext = inlineContext;
+          this.sharedContextLoaded = true;
+          this.sharedContextNextBefore = null;
+          this.sharedContextDirty = true;
+        } else if (!this.hasSharedContext) {
+          this.sharedContext = [];
+          this.sharedContextLoaded = true;
+          this.sharedContextNextBefore = null;
+          this.sharedContextDirty = true;
+        }
         this.settings = result.settings;
         this.tokenUsage = result.tokenUsage ?? this.tokenUsage;
         this.names.set(this.id, result.thread.name);
         this.error();
+        if ($('shared').open && this.hasSharedContext && !this.sharedContextLoaded) {
+          this.loadSharedContext().catch(error => this.error(error));
+        }
       },
       onEvent: (event, turnChanged) => this.applyEvent(event, turnChanged),
-      onChange: ({ initial }) => this.render(initial),
+      onChange: ({ initial, older }) => this.render(initial, undefined, { preserveBottom: Boolean(older) }),
       onError: error => this.error(error),
     });
     this.sharedContext = [];
+    this.hasSharedContext = false;
+    this.sharedContextLoaded = false;
+    this.sharedContextLoading = false;
+    this.sharedContextNextBefore = null;
+    this.sharedContextDirty = false;
     this.goalPanel = new GoalPanel({
       element: $('goal-panel'), button: $('goal'), conversation: this.conversation, openModal, closeModal,
     });
@@ -44,7 +66,10 @@ export class SidePanel {
       conversation: this.conversation, state: this, input: $('input'), transcript: $('conversation'),
       thread: () => this.thread,
       onChange: bottom => bottom ? this.resize(true) : this.render(),
-      onCommit: context => { if (context.selection === this.conversation.selection) this.error(); },
+      onCommit: (context, result) => {
+        if (context.selection === this.conversation.selection) this.error();
+        if (result?.queued) this.toast("消息已排队");
+      },
       onSettings: result => { this.settings = result.settings; },
       refreshRequests,
     });
@@ -68,7 +93,9 @@ export class SidePanel {
     const scroll = $('scroll');
     this.conversation.viewState = {
       thread: this.thread, settings: this.settings, tokenUsage: this.tokenUsage,
-      sharedContext: this.sharedContext, sharedOpen: $('shared').open,
+      sharedContext: this.sharedContext, hasSharedContext: this.hasSharedContext,
+      sharedContextLoaded: this.sharedContextLoaded, sharedContextNextBefore: this.sharedContextNextBefore,
+      sharedOpen: $('shared').open,
       renderer: this.renderer, contextRenderer: this.contextRenderer,
       scrollTop: scroll.clientHeight ? scroll.scrollTop : this.conversation.viewState?.scrollTop ?? 0,
       atBottom: scroll.clientHeight ? scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140 : this.conversation.viewState?.atBottom ?? true,
@@ -108,6 +135,11 @@ export class SidePanel {
     this.parent = parent;
     this.ids = [];
     this.sharedContext = [];
+    this.hasSharedContext = false;
+    this.sharedContextLoaded = false;
+    this.sharedContextLoading = false;
+    this.sharedContextNextBefore = null;
+    this.sharedContextDirty = false;
     this.tokenUsage = null;
     this.thread = null;
     this.editing = null;
@@ -174,6 +206,11 @@ export class SidePanel {
       this.id = null;
       this.conversation.select(null);
       this.sharedContext = [];
+      this.hasSharedContext = false;
+      this.sharedContextLoaded = false;
+      this.sharedContextLoading = false;
+      this.sharedContextNextBefore = null;
+      this.sharedContextDirty = false;
       this.tokenUsage = null;
       this.thread = null;
       this.settings = {};
@@ -207,6 +244,11 @@ export class SidePanel {
       this.restoreRenderers();
       this.id = null;
       this.sharedContext = [];
+      this.hasSharedContext = false;
+      this.sharedContextLoaded = false;
+      this.sharedContextLoading = false;
+      this.sharedContextNextBefore = null;
+      this.sharedContextDirty = false;
       this.thread = null;
       this.settings = {};
       this.tokenUsage = null;
@@ -278,6 +320,11 @@ export class SidePanel {
     this.restoreRenderers(cached);
     $('shared').open = cached?.sharedOpen || false;
     this.sharedContext = cached?.sharedContext || [];
+    this.hasSharedContext = cached?.hasSharedContext ?? Boolean(this.sharedContext.length);
+    this.sharedContextLoaded = cached?.sharedContextLoaded ?? Boolean(this.sharedContext.length);
+    this.sharedContextLoading = false;
+    this.sharedContextNextBefore = cached?.sharedContextNextBefore ?? null;
+    this.sharedContextDirty = Boolean($('shared').open && this.sharedContext.length);
     this.settings = cached?.settings || {};
     this.tokenUsage = cached?.tokenUsage ?? null;
     this.thread = cached?.thread || null;
@@ -286,6 +333,8 @@ export class SidePanel {
     this.show();
     $('input').value = localStorage.getItem(this.draftKey()) || '';
     this.render(cached?.atBottom ?? true, cached?.scrollTop);
+    this.scrollLoader?.reset();
+    this.sharedScrollLoader?.reset();
     await this.refresh();
   }
 
@@ -310,10 +359,10 @@ export class SidePanel {
   }
 
   async older() {
-    const height = $('scroll').scrollHeight;
+    if (!this.conversation.cursor || this.conversation.loading || this.conversation.buffering || this.conversation.loadingOlder) return false;
     $('older').disabled = true;
     try {
-      if (await this.conversation.older()) requestAnimationFrame(() => { $('scroll').scrollTop += $('scroll').scrollHeight - height; });
+      return await this.conversation.older();
     } finally { $('older').disabled = false; }
   }
 
@@ -373,20 +422,86 @@ export class SidePanel {
     tabs.scrollLeft = left;
   }
 
-  render(bottom = false, restoredScrollTop) {
+  async loadSharedContext({ older = false } = {}) {
+    if (!this.id || !this.parent || this.sharedContextLoading) return;
+    if (older && this.sharedContextNextBefore == null) return;
+    const targetId = this.id;
+    const scroller = $('shared-body');
+    this.sharedContextLoading = true;
+    $('shared-older').disabled = true;
+    try {
+      const params = older
+        ? { limit: 100, before: this.sharedContextNextBefore }
+        : { limit: 100 };
+      const result = await api(`${this.path}/shared-context${query(params)}`);
+      if (targetId !== this.id) return;
+      const incoming = result.data || [];
+      if (older && this.sharedContext.length && incoming.length) {
+        const merged = [...this.sharedContext];
+        for (const turn of [...incoming].reverse()) {
+          const existing = merged.find(candidate => candidate.id === turn.id);
+          if (existing) {
+            const ids = new Set(existing.items.map(item => item.id));
+            const earlier = turn.items.filter(item => !ids.has(item.id));
+            if (earlier.length) {
+              const index = merged.indexOf(existing);
+              merged[index] = { ...existing, items: [...earlier, ...existing.items] };
+            }
+          } else {
+            merged.unshift(turn);
+          }
+        }
+        this.sharedContext = merged;
+      } else if (!older) {
+        this.sharedContext = incoming;
+      }
+      this.sharedContextLoaded = true;
+      this.sharedContextNextBefore = result.hasMore ? result.nextBefore : null;
+      this.sharedContextDirty = true;
+      const oldHeight = older ? scroller.scrollHeight : 0;
+      const oldTop = older ? scroller.scrollTop : 0;
+      this.renderSharedContext();
+      if (older && targetId === this.id) {
+        scroller.scrollTop = oldTop + (scroller.scrollHeight - oldHeight);
+      }
+    } finally {
+      if (targetId === this.id) {
+        this.sharedContextLoading = false;
+        $('shared-older').disabled = false;
+        $('shared-older').hidden = this.sharedContextNextBefore == null;
+      }
+    }
+  }
+
+  renderSharedContext() {
+    $('shared-older').hidden = this.sharedContextNextBefore == null;
+    if (!$('shared').open || !this.sharedContext.length) return;
+    if (!this.sharedContextDirty && this.contextLocale === locale()) return;
+    this.sharedContextDirty = false;
+    this.contextLocale = locale();
+    this.contextRenderer.render(this.sharedContext, this.threads(), {
+      machineId: this.parent?.machineId, cwd: this.thread?.cwd, readOnly: true,
+    });
+    const contextKey = JSON.stringify([this.id, this.sharedContext.map(turn => [turn.id, turn.items.length, turn.items.at(-1)?.id])]);
+    if (contextKey !== this.contextKey) {
+      const wasEmpty = !this.contextKey || !this.contextKey.startsWith(`["${this.id}"`);
+      this.contextKey = contextKey;
+      if (wasEmpty) requestAnimationFrame(() => { $('shared-body').scrollTop = $('shared-body').scrollHeight; });
+    }
+  }
+
+  render(bottom = false, restoredScrollTop, { preserveBottom = false } = {}) {
     const scroll = $('scroll');
-    const nearBottom = bottom || (restoredScrollTop === undefined && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140);
+    const oldHeight = scroll.scrollHeight;
+    const oldTop = scroll.scrollTop;
+    const nearBottom = !preserveBottom && (bottom || (restoredScrollTop === undefined && oldHeight - oldTop - scroll.clientHeight < 140));
     const pending = !this.id && this.opening?.submission;
     const turns = pending ? [{ id: `local:${pending.item.id}`, status: 'pending', items: [pending.item], _local: true }] : this.conversation.visibleTurns;
     this.renderTabs();
-    $('shared').hidden = this.conversation.loading || !this.sharedContext.length;
-    $('boundary').hidden = this.conversation.loading || !this.sharedContext.length;
-    this.contextRenderer.render(this.sharedContext, this.threads(), { machineId: this.parent?.machineId, cwd: this.thread?.cwd, readOnly: true });
-    const contextKey = JSON.stringify([this.id, this.sharedContext.map(turn => [turn.id, turn.items.length, turn.items.at(-1)?.id])]);
-    if (contextKey !== this.contextKey) {
-      this.contextKey = contextKey;
-      requestAnimationFrame(() => { $('context').scrollTop = $('context').scrollHeight; });
-    }
+    const showShared = !this.conversation.loading && (this.hasSharedContext || Boolean(this.sharedContext.length));
+    $('shared').hidden = !showShared;
+    $('boundary').hidden = !showShared;
+    this.renderSharedContext();
     if (!this.editing?.composing && !$('conversation').querySelector('[data-composing]')) {
       this.renderer.render(turns, this.threads(), { settings: this.settings, machineId: this.parent?.machineId, cwd: this.thread?.cwd, running: this.running, busy: this.sending || this.creating || Boolean(this.deleting), editing: this.editing });
     }
@@ -419,11 +534,14 @@ export class SidePanel {
     this.tick();
     this.renderControls();
     this.renderRequests();
-    $('conversation').querySelectorAll('[data-question-item]').forEach(form => setQuestionBusy(form, this.sending || this.editing?.saving));
+    if (this.renderer.hasQuestions) {
+      $('conversation').querySelectorAll('[data-question-item]').forEach(form => setQuestionBusy(form, this.sending || this.editing?.saving));
+    }
     $('attachments').hidden = !attachments.length;
     $('attachments').innerHTML = attachments.map((file, index) => `<div class="attachment-chip">${file.preview ? `<button type="button" class="attachment-preview" data-side-preview="${index}" aria-label="${t("预览 {0}", view.h(file.name))}"><img src="${view.h(file.preview)}" alt="${view.h(file.name)}"></button>` : icon('file-code')}<span>${view.h(file.name)}</span><button type="button" data-side-remove="${index}" aria-label="${t("移除附件")}" data-i18n-aria-label="移除附件">${icon('x')}</button></div>`).join('');
     const selection = this.conversation.selection;
-    if (nearBottom && !this.editing) requestAnimationFrame(() => { if (selection === this.conversation.selection) scroll.scrollTop = scroll.scrollHeight; });
+    if (preserveBottom) scroll.scrollTop = oldTop + (scroll.scrollHeight - oldHeight);
+    else if (nearBottom && !this.editing) requestAnimationFrame(() => { if (selection === this.conversation.selection) scroll.scrollTop = scroll.scrollHeight; });
     else if (restoredScrollTop !== undefined) scroll.scrollTop = restoredScrollTop;
   }
 
@@ -513,8 +631,22 @@ export class SidePanel {
     $('close').addEventListener('click', () => { this.saveDraft(); this.show(false); document.getElementById('message-input').focus(); });
     $('new').addEventListener('click', this.run(() => this.open({ fresh: true })));
     $('delete').addEventListener('click', this.run(() => this.deleteCurrent()));
-    $('shared').addEventListener('toggle', () => {
-      if ($('shared').open) $('context').scrollTop = $('context').scrollHeight;
+    $('shared').addEventListener('toggle', this.run(async () => {
+      if (!$('shared').open) return;
+      if (this.hasSharedContext && !this.sharedContextLoaded) {
+        await this.loadSharedContext();
+      } else {
+        this.sharedContextDirty = true;
+        this.renderSharedContext();
+        $('shared-body').scrollTop = $('shared-body').scrollHeight;
+      }
+    }));
+    $('shared-older').addEventListener('click', this.run(() => this.loadSharedContext({ older: true })));
+    this.sharedScrollLoader = bindScrollTopLoad($('shared-body'), {
+      threshold: 60,
+      canLoad: () => Boolean(this.id && $('shared').open && this.sharedContextNextBefore != null) && !this.sharedContextLoading,
+      load: () => this.loadSharedContext({ older: true }),
+      onError: error => this.error(error),
     });
     $('context').addEventListener('click', event => {
       const image = event.target.closest('[data-preview-image]')?.querySelector('img');
@@ -529,6 +661,11 @@ export class SidePanel {
       return this.select(this.ids[next]).then(() => $('tabs').querySelector('[aria-selected="true"]')?.focus());
     }));
     $('older').addEventListener('click', this.run(() => this.older()));
+    this.scrollLoader = bindScrollTopLoad($('scroll'), {
+      canLoad: () => Boolean(this.id && this.conversation.cursor) && !this.conversation.loading && !this.conversation.buffering && !this.conversation.loadingOlder,
+      load: () => this.older(),
+      onError: error => this.error(error),
+    });
     $('form').addEventListener('submit', this.run(event => { event.preventDefault(); return this.send(); }));
     $('input').addEventListener('input', () => { this.saveDraft(); this.resize(); });
     $('model').addEventListener('change', this.run(() => this.patch({ model: $('model').value })));

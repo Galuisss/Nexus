@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import os
@@ -38,6 +39,90 @@ from .responses_socket import proxy_websocket
 from .terminals import TerminalRequest
 
 logger = logging.getLogger(__name__)
+
+
+class FastGZipMiddleware:
+    """Compress large non-streaming HTTP responses while leaving SSE and proxies untouched."""
+
+    def __init__(self, app, minimum_size: int = 1024, compresslevel: int = 1):
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        if path == "/api/events" or path.startswith("/api/tool-context/"):
+            return await self.app(scope, receive, send)
+        accepts_gzip = False
+        for key, value in scope.get("headers", ()):
+            if key.lower() == b"accept-encoding" and b"gzip" in value.lower():
+                accepts_gzip = True
+                break
+        if not accepts_gzip:
+            return await self.app(scope, receive, send)
+
+        initial_message = None
+        passthrough = False
+        body_chunks: list[bytes] = []
+
+        async def send_wrapper(message):
+            nonlocal initial_message, passthrough
+            if message["type"] == "http.response.start":
+                headers = message.get("headers", [])
+                content_type = ""
+                encoded = False
+                for k, v in headers:
+                    kl = k.lower()
+                    if kl == b"content-type":
+                        content_type = v.decode("latin-1").lower()
+                    elif kl == b"content-encoding":
+                        encoded = True
+                if (
+                    encoded
+                    or "text/event-stream" in content_type
+                    or content_type.startswith(("image/", "audio/", "video/", "font/"))
+                    or message["status"] in {204, 304}
+                ):
+                    passthrough = True
+                    await send(message)
+                else:
+                    initial_message = message
+                return
+            if message["type"] == "http.response.body":
+                if passthrough or initial_message is None:
+                    await send(message)
+                    return
+                body_chunks.append(message.get("body", b""))
+                if message.get("more_body", False):
+                    return
+                raw = b"".join(body_chunks)
+                body_chunks.clear()
+                headers = list(initial_message.get("headers", []))
+                if len(raw) >= self.minimum_size:
+                    compressed = gzip.compress(raw, compresslevel=self.compresslevel)
+                    headers = [
+                        (k, v)
+                        for k, v in headers
+                        if k.lower() not in {b"content-length", b"content-encoding"}
+                    ]
+                    headers.append((b"content-encoding", b"gzip"))
+                    headers.append((b"content-length", str(len(compressed)).encode()))
+                    if not any(k.lower() == b"vary" for k, _ in headers):
+                        headers.append((b"vary", b"Accept-Encoding"))
+                    await send({**initial_message, "headers": headers})
+                    await send(
+                        {"type": "http.response.body", "body": compressed, "more_body": False}
+                    )
+                else:
+                    await send(initial_message)
+                    await send({"type": "http.response.body", "body": raw, "more_body": False})
+                initial_message = None
+                return
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 def create_app(
@@ -80,6 +165,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.service = service
+    app.add_middleware(FastGZipMiddleware)
     app.add_middleware(EntryAccessMiddleware, security=security)
     app.add_middleware(RequestDiagnostics)
 
@@ -547,8 +633,11 @@ def create_app(
         thread_id: str,
         cursor: str | None = None,
         limit: int = 30,
+        itemLimit: int | None = Query(default=None, ge=1, le=500),
     ):
-        return await service.history(machine_id, thread_id, cursor=cursor, limit=limit)
+        return await service.history(
+            machine_id, thread_id, cursor=cursor, limit=limit, item_limit=itemLimit
+        )
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/goal")
     async def read_goal(machine_id: str, thread_id: str):
@@ -577,8 +666,10 @@ def create_app(
             )
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/state")
-    async def thread_state(machine_id: str, thread_id: str):
-        return await service.thread_state(machine_id, thread_id)
+    async def thread_state(machine_id: str, thread_id: str, includeSharedContext: bool = True):
+        return await service.thread_state(
+            machine_id, thread_id, include_shared_context=includeSharedContext
+        )
 
     @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/hook")
     async def agent_control_hook(machine_id: str, thread_id: str, body: dict = Body(...)):
@@ -611,9 +702,28 @@ def create_app(
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/snapshot")
     async def thread_snapshot(
-        machine_id: str, thread_id: str, limit: int = Query(default=30, ge=1)
+        machine_id: str,
+        thread_id: str,
+        limit: int = Query(default=30, ge=1),
+        itemLimit: int | None = Query(default=None, ge=1, le=500),
+        includeSharedContext: bool = True,
     ):
-        return await service.snapshot(machine_id, thread_id, limit)
+        return await service.snapshot(
+            machine_id,
+            thread_id,
+            limit,
+            item_limit=itemLimit,
+            include_shared_context=includeSharedContext,
+        )
+
+    @app.get("/api/machines/{machine_id}/threads/{thread_id}/shared-context")
+    async def thread_shared_context(
+        machine_id: str,
+        thread_id: str,
+        limit: int = Query(default=100, ge=1, le=500),
+        before: int | None = Query(default=None, ge=0),
+    ):
+        return await service.sides.shared_context(machine_id, thread_id, limit=limit, before=before)
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/wait")
     async def wait_thread(
@@ -797,9 +907,47 @@ def create_app(
     async def respond_request(request_id: str, body: dict = Body(...)):
         return await service.respond_request(request_id, body["result"])
 
+    models_cache: dict[str, tuple[float, dict]] = {}
+    models_inflight: dict[str, asyncio.Task] = {}
+    models_fresh_ttl = 300.0
+    models_stale_ttl = 3600.0
+
+    def _refresh_models_task(machine_id: str) -> asyncio.Task:
+        task = models_inflight.get(machine_id)
+        if task is not None and not task.done():
+            return task
+
+        async def fetch() -> dict:
+            result = await service.rpc(machine_id, "model/list", {})
+            models_cache[machine_id] = (time.monotonic(), result)
+            return result
+
+        task = asyncio.create_task(fetch())
+        models_inflight[machine_id] = task
+        task.add_done_callback(
+            lambda done: (
+                models_inflight.pop(machine_id, None)
+                if models_inflight.get(machine_id) is done
+                else None
+            )
+        )
+        return task
+
     @app.get("/api/machines/{machine_id}/models")
     async def models(machine_id: str):
-        return await service.rpc(machine_id, "model/list", {})
+        now = time.monotonic()
+        cached = models_cache.get(machine_id)
+        if cached:
+            age = now - cached[0]
+            if age < models_fresh_ttl:
+                return cached[1]
+            if age < models_stale_ttl:
+                task = _refresh_models_task(machine_id)
+                task.add_done_callback(
+                    lambda done: done.exception() if not done.cancelled() else None
+                )
+                return cached[1]
+        return await _refresh_models_task(machine_id)
 
     @app.post("/api/machines/{machine_id}/rpc")
     async def rpc(machine_id: str, body: dict = Body(...)):
@@ -812,6 +960,7 @@ def create_app(
         threadId: str | None = None,
         after: int | None = None,
         epoch: str | None = None,
+        scoped: bool = False,
         view: list[str] = Query(default=[]),
     ):
         last_id = request.headers.get("last-event-id")
@@ -842,6 +991,7 @@ def create_app(
                 machine_id=machineId,
                 thread_id=threadId,
                 epoch=cursor["epoch"],
+                views=views if (scoped or views) else None,
             )
             pending = asyncio.create_task(anext(iterator))
             with service.view_threads(views):

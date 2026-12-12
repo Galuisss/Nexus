@@ -224,3 +224,25 @@ class SearchSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.sync.stop("machine")
         self.assertEqual(self.history.list_calls, [])
         self.assertEqual(self.history.item_calls, ["1"])
+
+    async def test_aliased_dirty_thread_id_syncs_under_canonical_id_without_key_error(self):
+        self.history.threads = {"canonical": self.history.threads["0"]}
+        self.history.threads["canonical"]["id"] = "canonical"
+        original_read = self.history.read_thread
+
+        async def read_alias(machine_id, thread_id):
+            if thread_id == "alias":
+                return await original_read(machine_id, "canonical")
+            return await original_read(machine_id, thread_id)
+
+        self.history.read_thread = read_alias
+        await self.sync._sync("machine", {"alias"}, set(), full=False, scan=False)
+        self.assertEqual(self.history.item_calls, ["canonical"])
+        self.index.index_item(
+            "machine",
+            "canonical",
+            "turn",
+            {"id": "msg-2", "type": "agentMessage", "text": "incremental needle"},
+        )
+        found = self.index.query("incremental needle", "content", [("machine", "/project")])
+        self.assertEqual(found["data"][0]["id"], "canonical")

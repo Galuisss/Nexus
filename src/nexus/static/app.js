@@ -8,7 +8,7 @@ import { ConversationController } from './conversation-controller.js';
 import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInputs, renderRequestCards } from './conversation-actions.js';
 import * as composer from './composer.js';
 import { GoalPanel } from './goals.js';
-import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js';
+import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled, setSelectLoader } from './select.js';
 import { featuresPanel, bindFeatures, toolCompactControl } from './features.js';
 import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js';
 import { FileBrowser } from './file-browser.js';
@@ -17,6 +17,7 @@ import { TerminalBrowser } from './terminals.js';
 import { GroupChat } from './groups.js';
 import * as throughput from './throughput.js';
 import { RightPanel, setupPaneResizing } from './layout.js';
+import { bindScrollTopLoad } from './scroll-older.js';
 import { setupMachineFilter } from './machine-filter.js';
 import { SidePanel } from './side.js';
 import { DeveloperPanel } from './developer.js';
@@ -75,8 +76,8 @@ const conversation = new ConversationController({
     updateThread(state.detail);
   },
   onEvent: handleThreadEvent,
-  onChange: ({ initial, changed }) => {
-    if (initial || changed) renderConversation(initial);
+  onChange: ({ initial, changed, older }) => {
+    if (initial || changed) renderConversation(initial, undefined, { preserveBottom: Boolean(older) });
     else refreshComposer();
     renderList();
     if (initial && state.tasksOpen) refreshTasks().catch(() => {});
@@ -87,9 +88,10 @@ const actions = new ConversationActions({
   conversation, state, input: $('message-input'), transcript: $('conversation'),
   thread: () => state.detail,
   onChange: bottom => { if (bottom) resizeComposer(); renderConversation(bottom); },
-  onCommit: context => {
+  onCommit: (context, result) => {
     if (context.archived) applyArchived(context.selection.machineId, context.selection.threadId, false);
     if (context.selection === conversation.selection) showThreadError();
+    if (result?.queued) toast("消息已排队");
     scheduleListRefresh();
   },
   onSettings: applySessionState,
@@ -226,6 +228,9 @@ const accountLimits = new AccountLimits(openModal);
 
 hydrateIcons();
 enhanceSelects();
+for (const id of ['composer-model', 'composer-effort', 'side-model', 'side-effort']) {
+  setSelectLoader($(id), run(() => loadModels(state.selected.machineId)));
+}
 setupPaneResizing();
 const machineFilter = setupMachineFilter(run(() => changeFilter('sessions')));
 setupPWA();
@@ -349,7 +354,7 @@ function updateSummaries(machineId, summaries) {
       const existed = source.data.some(item => view.threadKey(item) === key);
       const oldest = [...source.data].sort(view.byRecent).at(-1);
       source.data = source.data.filter(item => view.threadKey(item) !== key);
-      if (source.machineId === machineId && source.archived === Boolean(thread.archived)
+      if (source.machineId === machineId && (source.archived === undefined || source.archived === Boolean(thread.archived))
           && (existed || !source.cursor || !oldest || view.byRecent(thread, oldest) <= 0)) {
         source.data = mergeThreads(source.data, [thread]);
       }
@@ -448,7 +453,9 @@ function refreshComposer() {
   $('working-state').hidden = (!running && !resumable) || conversation.loading;
   $('working-state').classList.toggle('resumable', resumable);
   $('working-state').classList.toggle('retrying', Boolean(conversation.retrying));
-  $('conversation').querySelectorAll('[data-question-item]').forEach(form => setQuestionBusy(form, state.sending || state.editing?.saving));
+  if (conversationRenderer.hasQuestions) {
+    $('conversation').querySelectorAll('[data-question-item]').forEach(form => setQuestionBusy(form, state.sending || state.editing?.saving));
+  }
   $('activity-label').textContent = activityLabel();
   $('activity-label').title = errorDetail(conversation.retrying);
   refreshTurnTimer();
@@ -561,11 +568,13 @@ function renderHeader() {
   $('archive-action').innerHTML = `${icon('archive')}<span>${state.selected.archived ? t("取消归档") : t("归档会话")}</span>`;
 }
 
-function renderConversation(forceBottom = false, restoredScrollTop) {
+function renderConversation(forceBottom = false, restoredScrollTop, { preserveBottom = false } = {}) {
   if (state.editing?.composing || $('conversation').querySelector('[data-question-form][data-composing]')) return;
   const scroller = $('conversation-scroll');
-  const nearBottom = forceBottom || (restoredScrollTop === undefined && !state.editing && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140);
-  const scrollTop = restoredScrollTop ?? scroller.scrollTop;
+  const oldHeight = scroller.scrollHeight;
+  const oldTop = scroller.scrollTop;
+  const nearBottom = !preserveBottom && (forceBottom || (restoredScrollTop === undefined && !state.editing && oldHeight - oldTop - scroller.clientHeight < 140));
+  const scrollTop = restoredScrollTop ?? oldTop;
   const running = view.isRunning(state.detail) || conversation.turns.some(view.isTurnRunning);
   conversationRenderer.render(conversation.loading ? [] : conversation.visibleTurns, state.threads, {
     settings: state.settings,
@@ -576,7 +585,8 @@ function renderConversation(forceBottom = false, restoredScrollTop) {
   refreshComposer();
   renderHeader();
   const selection = conversation.selection;
-  if (nearBottom) requestAnimationFrame(() => { if (selection === conversation.selection) scroller.scrollTop = scroller.scrollHeight; });
+  if (preserveBottom) scroller.scrollTop = oldTop + (scroller.scrollHeight - oldHeight);
+  else if (nearBottom) requestAnimationFrame(() => { if (selection === conversation.selection) scroller.scrollTop = scroller.scrollHeight; });
   else scroller.scrollTop = scrollTop;
 }
 
@@ -673,9 +683,11 @@ async function refreshThreads() {
   list.loading = true;
   renderList();
   const project = currentProject();
-  const machines = project ? [machine(project.machineId)] : machineFilter.selectedMachines();
-  const limit = project ? 50 : 10;
-  const sources = machines.flatMap(machine => [false, true].map(archived =>
+  const machines = (project ? [machine(project.machineId)] : machineFilter.selectedMachines())
+    .filter(item => item && item.projects?.length);
+  const limit = project ? 50 : Math.max(20, state.recentLimit + 10);
+  const buckets = project ? [false, true] : [undefined];
+  const sources = machines.flatMap(machine => buckets.map(archived =>
     list.sources.find(source => source.machineId === machine.id && source.archived === archived)
     || { machineId: machine.id, archived, data: [], cursor: null, paged: false }));
   list.sources = sources;
@@ -694,7 +706,7 @@ async function refreshThreads() {
         if (list !== state.list) return;
         errors.push(...(result.errors || []));
         source.data = source.paged ? mergeThreads(source.data, result.data) : result.data;
-        source.data = source.data.filter(thread => Boolean(thread.archived) === source.archived);
+        if (source.archived !== undefined) source.data = source.data.filter(thread => Boolean(thread.archived) === source.archived);
         if (!source.paged) source.cursor = result.nextCursor;
         result.data.forEach(thread => updateThread(thread, { live: false }));
         renderList();
@@ -890,6 +902,7 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   showThreadError();
   renderList();
   renderConversation(cached?.atBottom ?? true, cached?.scrollTop);
+  conversationScrollLoader.reset();
   renderRequests();
   hideNavigation();
   loadModels(machineId).catch(() => {});
@@ -901,20 +914,27 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
 }
 
 async function loadOlderHistory() {
-  const scroll = $('conversation-scroll');
-  const oldHeight = scroll.scrollHeight;
+  if (!conversation.cursor || conversation.loading || conversation.buffering || conversation.loadingOlder) return false;
   $('older-history').disabled = true;
   try {
-    if (await conversation.older()) requestAnimationFrame(() => { scroll.scrollTop += scroll.scrollHeight - oldHeight; });
+    return await conversation.older();
   } finally { $('older-history').disabled = false; }
 }
 
-async function loadModels(machineId) {
-  if (!state.models.has(machineId)) state.models.set(machineId, (await api(`/machines/${encodeURIComponent(machineId)}/models`)).data);
-  if (state.selected?.machineId !== machineId) return;
-  state.currentModels = state.models.get(machineId);
-  renderSessionControls();
-  sidePanel.renderControls();
+const modelRequests = new Map();
+function loadModels(machineId) {
+  if (!modelRequests.has(machineId)) {
+    modelRequests.set(machineId, api(`/machines/${encodeURIComponent(machineId)}/models`).then(({ data }) => {
+      state.models.set(machineId, data);
+      if (state.selected?.machineId === machineId) {
+        state.currentModels = data;
+        renderSessionControls();
+        sidePanel.renderControls();
+      }
+      return data;
+    }).finally(() => modelRequests.delete(machineId)));
+  }
+  return modelRequests.get(machineId);
 }
 
 async function setModel() {
@@ -1299,9 +1319,8 @@ async function newThreadModal({ machineId, cwd } = {}) {
         try {
           const [saved, models] = await Promise.all([
             defaultsRequest,
-            state.models.get(id) || api(`/machines/${encodeURIComponent(id)}/models`).then(result => result.data),
+            loadModels(id),
           ]);
-          state.models.set(id, models);
           if (!machineSelect.isConnected || !$('modal').open || machineSelect.value !== id) return;
           defaults = saved;
           const preset = models.find(model => composer.modelId(model) === defaults.model);
@@ -1369,7 +1388,10 @@ function infoModal() {
 
 async function modelModal(effortOnly = false) {
   const key = selectedKey();
-  const defaults = effortOnly ? { models: {} } : await api('/session-defaults');
+  const [defaults] = await Promise.all([
+    effortOnly ? { models: {} } : api('/session-defaults'),
+    loadModels(state.selected.machineId),
+  ]);
   if (key !== selectedKey()) return;
   const model = state.settings.model;
   const effort = state.settings.reasoningEffort;
@@ -1631,13 +1653,43 @@ function handleEvent(event) {
     return;
   }
   if (method === 'nexus/machine/updated') {
-    const previousStatus = machine(p.machine?.id)?.status;
-    if (p.machine?.status === 'connected' && previousStatus !== 'connected') scheduleListRefresh();
-    refreshMachines().then(() => {
-      if (p.machine?.id === state.selected?.machineId) {
+    const updated = p.machine;
+    const previous = updated && machine(updated.id);
+    const previousStatus = previous?.status;
+    if (updated && previous) {
+      const beforeProjects = previous.projects || [];
+      const afterProjects = updated.projects || [];
+      const projectsChanged = beforeProjects.length !== afterProjects.length || beforeProjects.some(cwd => !afterProjects.includes(cwd));
+      state.machines = state.machines.map(item => item.id === updated.id ? updated : item);
+      terminalBrowser.setMachines(state.machines);
+      machineFilter.update(state.machines);
+      if (projectsChanged) {
+        state.list = { sources: [], loading: false, loadingMore: false };
+        scheduleListRefresh();
+      } else if (updated.status === 'connected' && previousStatus !== 'connected') {
+        scheduleListRefresh();
+      }
+      renderNavigation();
+      if ($('modal').open && $('machines-list')) $('machines-list').innerHTML = view.machineCards(state.machines, state.machineActions);
+      if (updated.id === state.selected?.machineId) {
         renderHeader();
-        if (p.machine.status === 'connected' && previousStatus !== 'connected') conversation.refresh({ reload: true }).catch(error => showThreadError(error));
-        if (p.machine.status === 'connected' && previousStatus !== 'connected') sidePanel.run(() => sidePanel.refresh({ reload: true }))();
+        if (updated.status === 'connected' && previousStatus !== 'connected') {
+          loadModels(updated.id).catch(() => {});
+          conversation.refresh({ reload: true }).catch(error => showThreadError(error));
+          sidePanel.run(() => sidePanel.refresh({ reload: true }))();
+        }
+      }
+      return;
+    }
+    if (updated?.status === 'connected' && previousStatus !== 'connected') scheduleListRefresh();
+    refreshMachines().then(() => {
+      if (updated?.id === state.selected?.machineId) {
+        renderHeader();
+        if (updated.status === 'connected' && previousStatus !== 'connected') {
+          loadModels(updated.id).catch(() => {});
+          conversation.refresh({ reload: true }).catch(error => showThreadError(error));
+          sidePanel.run(() => sidePanel.refresh({ reload: true }))();
+        }
       }
     }).catch(() => {});
     return;
@@ -1751,7 +1803,7 @@ function applyArchived(machineId, threadId, archived) {
   if (archived) state.liveThreads = state.liveThreads.filter(thread => view.threadKey(thread) !== key);
   for (const source of state.list.sources) {
     source.data = source.data.filter(thread => view.threadKey(thread) !== key);
-    if (thread && source.machineId === machineId && source.archived === archived) source.data.push({ ...thread, archived });
+    if (thread && source.machineId === machineId && (source.archived === undefined || source.archived === archived)) source.data.push({ ...thread, archived });
   }
   if (key === selectedKey()) {
     state.selected.archived = archived;
@@ -1894,6 +1946,11 @@ $('refresh-list').addEventListener('click', run(async () => {
   await refreshAll();
 }));
 $('older-history').addEventListener('click', run(loadOlderHistory));
+const conversationScrollLoader = bindScrollTopLoad($('conversation-scroll'), {
+  canLoad: () => Boolean(conversation.cursor) && !conversation.loading && !conversation.buffering && !conversation.loadingOlder,
+  load: loadOlderHistory,
+  onError: error => toast(error, true),
+});
 $('toggle-side').addEventListener('click', run(() => sidePanel.opened ? sidePanel.show(false) : sidePanel.open()));
 $('message-form').addEventListener('submit', run(sendMessage));
 $('message-input').addEventListener('input', () => { saveDraft(); resizeComposer(); });
@@ -2139,10 +2196,14 @@ $('offline-screen').addEventListener('cancel', event => event.preventDefault());
 $('offline-reconnect').addEventListener('click', reconnectClient);
 window.addEventListener('offline', () => setConnection(false));
 window.addEventListener('online', reconnectClient);
+let lastVisibilitySync = 0;
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && events) {
     if (!state.online) reconnectClient();
-    else syncClient().catch(error => showThreadError(error));
+    else if (Date.now() - lastVisibilitySync > 5000) {
+      lastVisibilitySync = Date.now();
+      syncClient().catch(error => showThreadError(error));
+    }
   }
 });
 window.addEventListener('beforeunload', () => { sidePanel.saveDraft(); events?.close(); clearInterval(turnTimer); });
@@ -2178,6 +2239,7 @@ async function syncClientNow() {
   accountLimits.refresh();
   if (groupChat.visible) await groupChat.refresh();
   if (state.selected && machine(state.selected.machineId)?.status === 'connected') {
+    loadModels(state.selected.machineId).catch(() => {});
     await conversation.refresh({ reload: true });
     await sidePanel.refresh({ reload: true });
     await developerPanel.refresh();
