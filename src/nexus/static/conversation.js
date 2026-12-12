@@ -311,7 +311,7 @@ export class ConversationRenderer {
         for (const itemId of itemIds) {
           const item = (turn.items || []).find(candidate => candidate.id === itemId);
           const rendered = entry.items.get(itemId);
-          if (!item || !rendered || !rendered.node.isConnected) { canFastPath = false; break; }
+          if (!item || !item._active || !rendered || !rendered.node.isConnected) { canFastPath = false; break; }
           if (item.type === 'subAgentActivity' || item.questions?.length) { canFastPath = false; break; }
           targets.push({ entry, turn, item });
         }
@@ -383,6 +383,10 @@ export class ConversationRenderer {
             }
           } else {
             group.pendingItems = segment.items;
+            for (const item of segment.items) {
+              const rendered = entry.items.get(item.id);
+              if (rendered && rendered.node.parentNode !== group.content) rendered.node.remove();
+            }
           }
           previous = placeAfter(entry.node, group.node, previous);
         } else {

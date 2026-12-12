@@ -1,5 +1,20 @@
 import * as throughput from './throughput.js';
 
+function mergePartialItems(existingItems, snapshotItemsList, snapshotItems) {
+  if (!existingItems.length) return snapshotItemsList;
+  const firstOverlap = existingItems.findIndex(item => snapshotItems.has(item.id));
+  if (firstOverlap === -1) return [...existingItems, ...snapshotItemsList];
+  let lastOverlap = firstOverlap;
+  for (let index = existingItems.length - 1; index >= firstOverlap; index -= 1) {
+    if (snapshotItems.has(existingItems[index].id)) { lastOverlap = index; break; }
+  }
+  return [
+    ...existingItems.slice(0, firstOverlap),
+    ...snapshotItemsList,
+    ...existingItems.slice(lastOverlap + 1),
+  ];
+}
+
 export function mergeTurn(existing, snapshot) {
   if (!existing) return snapshot;
   const inProgress = ['inProgress', 'active'].includes(snapshot.status);
@@ -8,14 +23,13 @@ export function mergeTurn(existing, snapshot) {
   const oldItems = new Map((existing.items || []).map(item => [item.id, item]));
   const snapshotItems = new Map((snapshot.items || []).map(item => [item.id, item]));
   // Summaries group items by type; only full snapshots define complete message order.
-  // Partial tail snapshots retain any earlier items already loaded for the same turn.
-  const orderedItems = partial ? [
-    ...(existing.items || []).filter(item => !snapshotItems.has(item.id)),
-    ...(snapshot.items || []),
-  ] : full ? snapshot.items || [] : [
-    ...(existing.items || []).map(item => snapshotItems.get(item.id) || item),
-    ...(snapshot.items || []).filter(item => !oldItems.has(item.id)),
-  ];
+  // Partial tail snapshots retain earlier loaded items before the window and newer live items after it.
+  const orderedItems = partial
+    ? mergePartialItems(existing.items || [], snapshot.items || [], snapshotItems)
+    : full ? snapshot.items || [] : [
+      ...(existing.items || []).map(item => snapshotItems.get(item.id) || item),
+      ...(snapshot.items || []).filter(item => !oldItems.has(item.id)),
+    ];
   const items = orderedItems.map(item => {
     const old = oldItems.get(item.id);
     if (!old) return item;
