@@ -162,3 +162,215 @@ class ResponsesInterruptTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_incomplete_response_keeps_continuation(self):
         await self.check_interrupt(incomplete=True)
+
+    async def test_mid_response_error_forwards_following_response_failed_and_resets_upstream(self):
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        first_upstream, second_upstream = asyncio.Queue(), asyncio.Queue()
+        first_requests, second_requests = [], []
+
+        async def send_first(body):
+            payload = json.loads(body)
+            first_requests.append(payload)
+            await first_upstream.put(
+                json.dumps({"type": "response.created", "response": {"id": "resp-1"}})
+            )
+            await first_upstream.put(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {"code": "invalid_request_error", "message": "Request blocked."},
+                    }
+                )
+            )
+            await first_upstream.put(
+                json.dumps(
+                    {
+                        "type": "response.failed",
+                        "response": {
+                            "id": "resp-1",
+                            "status": "failed",
+                            "error": {
+                                "code": "invalid_request_error",
+                                "message": "Request blocked.",
+                            },
+                        },
+                    }
+                )
+            )
+
+        async def send_second(body):
+            payload = json.loads(body)
+            second_requests.append(payload)
+            await second_upstream.put(
+                json.dumps({"type": "response.created", "response": {"id": "resp-2"}})
+            )
+            await second_upstream.put(
+                json.dumps(
+                    {"type": "response.completed", "response": {"id": "resp-2", "output": []}}
+                )
+            )
+
+        first_socket = SimpleNamespace(
+            send=AsyncMock(side_effect=send_first),
+            recv=first_upstream.get,
+            close=AsyncMock(),
+            state=State.OPEN,
+            response=SimpleNamespace(headers=Headers()),
+        )
+        second_socket = SimpleNamespace(
+            send=AsyncMock(side_effect=send_second),
+            recv=second_upstream.get,
+            close=AsyncMock(),
+            state=State.OPEN,
+            response=SimpleNamespace(headers=Headers()),
+        )
+
+        records = []
+
+        @asynccontextmanager
+        async def track_request(*args):
+            record = {"status_code": None, "error": None}
+            records.append(record)
+            yield record
+
+        async def run(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        state = {"token": "token", "machine": "local", "thread": "thread"}
+        context = SimpleNamespace(
+            database=SimpleNamespace(run=run),
+            proxy_route=AsyncMock(
+                return_value=(state, {}, "responses", "https://example/responses")
+            ),
+            request_state=Mock(return_value=(state, "turn")),
+            serving_locks=defaultdict(asyncio.Lock),
+            prepare_input=lambda state, payload, turn: (payload, []),
+            observe_event=AsyncMock(),
+            upstream_changed=AsyncMock(),
+            track_request=track_request,
+            service=SimpleNamespace(
+                context_records=SimpleNamespace(record_items=Mock()),
+                sessions=SimpleNamespace(remember_model=AsyncMock()),
+            ),
+        )
+        websocket = WebSocket(
+            {"type": "websocket", "path": "/responses", "headers": [], "query_string": b""},
+            receive=incoming.get,
+            send=outgoing.put,
+        )
+
+        async def receive_event():
+            message = await asyncio.wait_for(outgoing.get(), 1)
+            self.assertEqual(message["type"], "websocket.send")
+            return json.loads(message["text"])
+
+        with patch(
+            "nexus.responses_socket.connect",
+            AsyncMock(side_effect=[first_socket, second_socket]),
+        ) as connect:
+            task = asyncio.create_task(proxy_websocket(context, websocket, "token", "responses"))
+            await incoming.put({"type": "websocket.connect"})
+            try:
+                self.assertEqual(
+                    (await asyncio.wait_for(outgoing.get(), 1))["type"], "websocket.accept"
+                )
+                payload = {
+                    "type": "response.create",
+                    "model": "gpt-6.3-astra",
+                    "input": [{"role": "user", "content": "hi"}],
+                }
+                await incoming.put({"type": "websocket.receive", "text": json.dumps(payload)})
+                self.assertEqual((await receive_event())["type"], "response.created")
+                self.assertEqual((await receive_event())["type"], "error")
+                self.assertEqual((await receive_event())["type"], "response.failed")
+
+                await incoming.put({"type": "websocket.receive", "text": json.dumps(payload)})
+                self.assertEqual((await receive_event())["type"], "response.created")
+                self.assertEqual((await receive_event())["type"], "response.completed")
+                first_socket.close.assert_awaited_once()
+                self.assertEqual(connect.await_count, 2)
+            finally:
+                await incoming.put({"type": "websocket.disconnect", "code": 1000})
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(records[0]["error"], "invalid_request_error")
+        self.assertEqual(records[1]["status_code"], 200)
+        second_socket.close.assert_awaited_once()
+
+    async def test_mid_response_error_without_response_failed_closes_websocket(self):
+        incoming, outgoing, upstream = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
+
+        async def send_upstream(body):
+            await upstream.put(
+                json.dumps({"type": "response.created", "response": {"id": "resp-1"}})
+            )
+            await upstream.put(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {"code": "invalid_request_error", "message": "Request blocked."},
+                    }
+                )
+            )
+
+        socket = SimpleNamespace(
+            send=AsyncMock(side_effect=send_upstream),
+            recv=upstream.get,
+            close=AsyncMock(),
+            state=State.OPEN,
+            response=SimpleNamespace(headers=Headers()),
+        )
+
+        @asynccontextmanager
+        async def track_request(*args):
+            yield {"status_code": None, "error": None}
+
+        async def run(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        state = {"token": "token", "machine": "local", "thread": "thread"}
+        context = SimpleNamespace(
+            database=SimpleNamespace(run=run),
+            proxy_route=AsyncMock(
+                return_value=(state, {}, "responses", "https://example/responses")
+            ),
+            request_state=Mock(return_value=(state, "turn")),
+            serving_locks=defaultdict(asyncio.Lock),
+            prepare_input=lambda state, payload, turn: (payload, []),
+            observe_event=AsyncMock(),
+            upstream_changed=AsyncMock(),
+            track_request=track_request,
+            service=SimpleNamespace(
+                context_records=SimpleNamespace(record_items=Mock()),
+                sessions=SimpleNamespace(remember_model=AsyncMock()),
+            ),
+        )
+        websocket = WebSocket(
+            {"type": "websocket", "path": "/responses", "headers": [], "query_string": b""},
+            receive=incoming.get,
+            send=outgoing.put,
+        )
+
+        async def receive_event():
+            message = await asyncio.wait_for(outgoing.get(), 1)
+            self.assertEqual(message["type"], "websocket.send")
+            return json.loads(message["text"])
+
+        with (
+            patch("nexus.responses_socket.POST_ERROR_TIMEOUT", 0.05),
+            patch("nexus.responses_socket.connect", AsyncMock(return_value=socket)),
+        ):
+            task = asyncio.create_task(proxy_websocket(context, websocket, "token", "responses"))
+            await incoming.put({"type": "websocket.connect"})
+            self.assertEqual(
+                (await asyncio.wait_for(outgoing.get(), 1))["type"], "websocket.accept"
+            )
+            payload = {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "input": [{"role": "user", "content": "hi"}],
+            }
+            await incoming.put({"type": "websocket.receive", "text": json.dumps(payload)})
+            self.assertEqual((await receive_event())["type"], "response.created")
+            self.assertEqual((await receive_event())["type"], "error")
+            await asyncio.wait_for(task, 1)
+        socket.close.assert_awaited_once()

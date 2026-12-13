@@ -251,6 +251,68 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retried[1]["previous_response_id"], "new-1")
         self.assertEqual(retried[1]["input"], history[2:])
 
+    async def test_http_mid_response_error_drains_response_failed_and_resets_socket(self):
+        first_socket, first_requests = self.socket(
+            lambda payload, number: [
+                {"type": "response.created", "response": {"id": "resp-1"}},
+                {
+                    "type": "error",
+                    "error": {"code": "invalid_request_error", "message": "Request blocked."},
+                },
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": "resp-1",
+                        "status": "failed",
+                        "error": {"code": "invalid_request_error", "message": "Request blocked."},
+                    },
+                },
+            ]
+        )
+        second_socket, second_requests = self.socket(
+            lambda payload, number: [
+                {"type": "response.created", "response": {"id": "resp-2"}},
+                {"type": "response.completed", "response": {"id": "resp-2", "output": []}},
+            ]
+        )
+        with patch(
+            "nexus.responses_socket.connect",
+            AsyncMock(side_effect=[first_socket, second_socket]),
+        ) as connect:
+            first_response = await self.context.proxy(
+                self.state["token"], "responses", self.request(True)
+            )
+            self.assertEqual(first_response.status_code, 200)
+            first_chunks = [chunk async for chunk in first_response.body_iterator]
+            first_types = [
+                json.loads(chunk.decode().removeprefix("data: ").strip())["type"]
+                for chunk in first_chunks
+            ]
+            self.assertEqual(first_types, ["response.created", "error", "response.failed"])
+            first_socket.close.assert_awaited_once()
+            self.assertNotIn(self.state["token"], self.context.response_sockets)
+
+            second_response = await self.context.proxy(
+                self.state["token"], "responses", self.request(True)
+            )
+            self.assertEqual(second_response.status_code, 200)
+            second_chunks = [chunk async for chunk in second_response.body_iterator]
+            second_types = [
+                json.loads(chunk.decode().removeprefix("data: ").strip())["type"]
+                for chunk in second_chunks
+            ]
+            self.assertEqual(second_types, ["response.created", "response.completed"])
+            self.assertEqual(connect.await_count, 2)
+        self.assertEqual(len(first_requests), 1)
+        self.assertEqual(len(second_requests), 1)
+        rows = self.database.connection.execute(
+            "SELECT status_code, error FROM upstream_requests ORDER BY id"
+        ).fetchall()
+        self.assertEqual(
+            [(r["status_code"], r["error"]) for r in rows],
+            [(None, "invalid_request_error"), (200, None)],
+        )
+
     async def test_http_cancellation_interrupts_and_preserves_incremental_session(self):
         reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "evidence"}
         history = [{"role": "user", "content": "large context " * 4096}]

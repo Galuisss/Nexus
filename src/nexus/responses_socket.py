@@ -16,9 +16,11 @@ from .errors import NexusError
 from .tool_context import UpstreamStreamingResponse, encode
 
 logger = logging.getLogger(__name__)
-TERMINAL_EVENTS = {"response.completed", "response.failed", "response.incomplete", "error"}
+RESPONSE_TERMINAL_EVENTS = {"response.completed", "response.failed", "response.incomplete"}
+TERMINAL_EVENTS = RESPONSE_TERMINAL_EVENTS | {"error"}
 TRANSPORT_ERRORS = (OSError, TimeoutError, WebSocketException)
 INTERRUPT_TIMEOUT = 10
+POST_ERROR_TIMEOUT = 5
 HOP_HEADERS = {
     "host",
     "connection",
@@ -93,7 +95,8 @@ class ResponsesSocket:
             await events.put(error)
 
     async def interrupt(self, payload):
-        await self.socket.send(encode(payload))
+        if self.socket is not None:
+            await self.socket.send(encode(payload))
 
     async def close(self):
         with anyio.CancelScope(shield=True):
@@ -227,6 +230,8 @@ class ResponsesSocket:
         for attempt in range(2):
             body = encode(request)
             completed = False
+            reset_socket = False
+            seen_error = False
             cancelled = False
             emitted_event = False
             response_id = None
@@ -267,15 +272,40 @@ class ResponsesSocket:
                             record["status_code"] = event.get("status", 200)
                         else:
                             error = (event.get("response") or event).get("error") or {}
-                            record["status_code"] = event.get("status", event.get("status_code"))
-                            record["error"] = error.get("code") or event_type
+                            status = event.get("status", event.get("status_code"))
+                            if status is not None or record.get("status_code") is None:
+                                record["status_code"] = status
+                            record["error"] = error.get("code") or record.get("error") or event_type
+                            if event_type in {"error", "response.failed"}:
+                                logger.warning(
+                                    "Responses upstream %s %s turn=%s status=%s code=%s type=%s message=%s",
+                                    event_type,
+                                    state["thread"],
+                                    turn_id,
+                                    status,
+                                    error.get("code"),
+                                    error.get("type"),
+                                    error.get("message"),
+                                )
 
                 try:
                     await self.socket.send(body)
                     while True:
-                        async with asyncio.timeout(600):
-                            event = await self.events.get()
+                        timeout = POST_ERROR_TIMEOUT if seen_error else 600
+                        try:
+                            async with asyncio.timeout(timeout):
+                                event = await self.events.get()
+                        except TimeoutError:
+                            if seen_error:
+                                completed = True
+                                reset_socket = True
+                                return
+                            raise
                         if isinstance(event, Exception):
+                            if seen_error and isinstance(event, WebSocketException):
+                                completed = True
+                                reset_socket = True
+                                return
                             raise event
                         event_type = event["type"]
                         if (
@@ -291,8 +321,16 @@ class ResponsesSocket:
                             completed = True
                             break
                         observe(event)
-                        if event_type in TERMINAL_EVENTS:
+                        if event_type in RESPONSE_TERMINAL_EVENTS:
                             completed = True
+                            if event_type == "response.failed":
+                                reset_socket = True
+                        elif event_type == "error":
+                            reset_socket = True
+                            if response_id is None:
+                                completed = True
+                            else:
+                                seen_error = True
                         emitted_event = True
                         yield event
                         if completed:
@@ -302,10 +340,12 @@ class ResponsesSocket:
                     raise
                 finally:
                     if not completed:
-                        if cancelled and self.recover_on_cancel:
+                        if cancelled and self.recover_on_cancel and not seen_error:
                             await self.finish_interruption(state, turn_id, response_id, observe)
                         else:
                             await self.close()
+                    elif reset_socket:
+                        await self.close()
             await self.close()
             await self.open()
 
@@ -562,15 +602,20 @@ async def proxy_websocket(context, websocket, token, path):
                             records.record_items, state["machine"], prepared["input"]
                         )
                 outputs = {}
+                response_started = False
+                response_ended = False
                 async with aclosing(connection.stream(state, prepared, turn_id)) as events:
                     async for event in events:
                         await context.observe_event(state, event, turn_id)
                         if event["type"] == "response.created":
+                            response_started = True
                             if model := payload.get("model"):
                                 await context.service.sessions.remember_model(
                                     (state["machine"], state["thread"]), model
                                 )
                             await context.upstream_changed(state, turn_id)
+                        if event["type"] in RESPONSE_TERMINAL_EVENTS:
+                            response_ended = True
                         if event["type"] == "response.output_item.done":
                             outputs[event["output_index"]] = event["item"]
                         if response_boundary(event):
@@ -580,6 +625,8 @@ async def proxy_websocket(context, websocket, token, path):
                             )
                             raw_input = raw + output
                         await websocket.send_json(event)
+                if response_started and not response_ended:
+                    break
             except TRANSPORT_ERRORS as error:
                 await connection.close()
                 await context.upstream_changed(
