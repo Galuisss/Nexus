@@ -58,7 +58,13 @@ export function mergeTurn(existing, snapshot) {
       ids.add(item.id);
     }
   }
-  const merged = { ...existing, ...snapshot, partial: partial ? (existing.partial ?? true) : false, items };
+  const merged = {
+    ...existing,
+    ...snapshot,
+    ...(existing.nexusTps && !Object.hasOwn(snapshot, 'nexusTps') ? { nexusTps: existing.nexusTps } : {}),
+    partial: partial ? (existing.partial ?? true) : false,
+    items,
+  };
   const { items: oldItemsList, ...before } = existing;
   const { items: newItemsList, ...after } = merged;
   return items.length === (existing.items || []).length && items.every((item, index) => item === existing.items[index])
@@ -135,6 +141,15 @@ export function applyTurnEvent(turns, method, p, settings) {
     const turn = eventTurn(turns, p.turnId);
     const item = turn.items.find(item => item.id === p.itemId);
     if (item) item.progressMessage = p.message;
+  } else if (method === 'thread/tokenUsage/updated') {
+    if (p.turnNexusTps && p.turnId) {
+      const turn = turns.find(candidate => candidate.id === p.turnId);
+      if (turn) {
+        turn.nexusTps = p.turnNexusTps;
+        return !['inProgress', 'active'].includes(turn.status);
+      }
+    }
+    return false;
   } else return false;
   return true;
 }

@@ -432,6 +432,58 @@ class SessionService:
                         )
                     metric = cached_record["nexusTps"]
                 params = {**params, "item": {**params["item"], "nexusTps": metric}}
+        if method == "turn/started":
+            self.sessions.active_step_tools.pop(key, None)
+            self.sessions.step_started_at[key] = received_at
+        elif method == "hook/completed":
+            if not self.sessions.active_step_tools.get(key):
+                self.sessions.step_started_at[key] = received_at
+        elif method == "item/started":
+            item_type = params.get("item", {}).get("type")
+            if item_type and item_type not in {"userMessage", "agentMessage", "reasoning"}:
+                self.sessions.active_step_tools.setdefault(key, set()).add(params["item"]["id"])
+                self.sessions.step_started_at[key] = None
+        elif method == "item/completed":
+            item_type = params.get("item", {}).get("type")
+            if item_type == "userMessage":
+                self.sessions.active_step_tools.pop(key, None)
+                self.sessions.step_started_at[key] = received_at
+            elif item_type and item_type not in {"agentMessage", "reasoning"}:
+                active_tools = self.sessions.active_step_tools.get(key)
+                if active_tools is not None:
+                    active_tools.discard(params["item"]["id"])
+                if not active_tools:
+                    self.sessions.step_started_at[key] = received_at
+        if method == "thread/tokenUsage/updated" and thread_id:
+            turn_id = params.get("turnId") or self.sessions.active_turns.get(key)
+            last_usage = (params.get("tokenUsage") or {}).get("last") or {}
+            out_tokens = last_usage.get("outputTokens") or 0
+            proxy_timing = self.sessions.consume_response_timing(key, now=received_at)
+            step_started = self.sessions.step_started_at.pop(key, None)
+            step_tokens = step_duration_ms = 0
+            if proxy_timing is not None:
+                step_tokens, step_duration_ms = proxy_timing
+            elif step_started is not None and isinstance(out_tokens, int) and out_tokens > 0:
+                elapsed_ms = round((received_at - step_started) * 1000)
+                if elapsed_ms >= 500:
+                    step_tokens, step_duration_ms = out_tokens, elapsed_ms
+            if turn_id and step_tokens > 0 and step_duration_ms >= 500:
+                turn_metric = await self.database.run(
+                    self.records.add_turn_throughput,
+                    machine_id,
+                    thread_id,
+                    turn_id,
+                    step_tokens,
+                    step_duration_ms,
+                )
+                if turn_metric:
+                    params = {**params, "turnId": turn_id, "turnNexusTps": turn_metric}
+        if method == "turn/completed" and thread_id:
+            turn = params.get("turn") or {}
+            if turn_id := turn.get("id"):
+                turn_metric = self.records.read_turn_cached(machine_id, thread_id, turn_id)
+                if turn_metric:
+                    params = {**params, "turn": {**turn, "nexusTps": turn_metric}}
         if method in {
             "turn/completed",
             "thread/closed",
@@ -439,6 +491,7 @@ class SessionService:
             "thread/deleted",
             "thread/reverted",
         }:
+            self.sessions.clear_step_timing(key)
             self.sessions.message_timings = {
                 message: timing
                 for message, timing in self.sessions.message_timings.items()

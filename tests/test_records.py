@@ -82,3 +82,25 @@ class RecordTests(unittest.TestCase):
             self.assertEqual(items[2]["origin"]["delivery"], delivery)
             self.assertEqual(items[3]["nexusTps"]["tokens"], 64)
             database.close()
+
+    def test_turn_throughput_accumulates_across_steps_and_annotates_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            database = Database(directory)
+            records = MessageRecords(database, Store(directory))
+            first = records.add_turn_throughput("local", "t", "turn-1", 200, 2500)
+            self.assertEqual(first, {"tokens": 200, "durationMs": 2500})
+            second = records.add_turn_throughput("local", "t", "turn-1", 300, 5000)
+            self.assertEqual(second, {"tokens": 500, "durationMs": 7500})
+            self.assertEqual(
+                records.read_turn_cached("local", "t", "turn-1"),
+                {"tokens": 500, "durationMs": 7500},
+            )
+            database.close()
+
+            database = Database(directory)
+            records = MessageRecords(database, Store(directory))
+            turns = [{"id": "turn-1", "items": [{"id": "m1", "type": "agentMessage"}]}]
+            records.annotate("local", "t", turns)
+            self.assertEqual(turns[0]["nexusTps"], {"tokens": 500, "durationMs": 7500})
+            database.close()

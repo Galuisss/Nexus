@@ -1175,3 +1175,110 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
                 ("nexus/machine/updated", None),
             ],
         )
+
+    async def test_buffered_agent_messages_record_step_level_turn_tps(self):
+        service = self.service
+        tid = "t-tps"
+        turn_id = "turn-tps"
+        service.sessions.thread_settings[("local", tid)] = {"summary": "none"}
+
+        # Step 1: user message completes at t=10.0, buffered agentMessage arrives in 20ms,
+        # then tokenUsage reports 240 output tokens at t=14.0 (4000ms => 60 TPS).
+        await service._notification(
+            "local",
+            "turn/started",
+            {"threadId": tid, "turn": {"id": turn_id, "status": "inProgress"}},
+            9.5,
+        )
+        await service._notification(
+            "local",
+            "item/completed",
+            {"threadId": tid, "turnId": turn_id, "item": {"id": "u1", "type": "userMessage"}},
+            10.0,
+        )
+        await service._notification(
+            "local",
+            "item/started",
+            {"threadId": tid, "turnId": turn_id, "item": {"id": "m1", "type": "agentMessage"}},
+            13.97,
+        )
+        await service._notification(
+            "local",
+            "item/agentMessage/delta",
+            {"threadId": tid, "turnId": turn_id, "itemId": "m1", "delta": "hello"},
+            13.975,
+        )
+        await service._notification(
+            "local",
+            "item/agentMessage/delta",
+            {"threadId": tid, "turnId": turn_id, "itemId": "m1", "delta": " world"},
+            13.99,
+        )
+        await service._notification(
+            "local",
+            "item/completed",
+            {
+                "threadId": tid,
+                "turnId": turn_id,
+                "item": {"id": "m1", "type": "agentMessage", "text": "hello world"},
+                "contentTokenCount": 240,
+            },
+            13.995,
+        )
+        await service._notification(
+            "local",
+            "thread/tokenUsage/updated",
+            {
+                "threadId": tid,
+                "turnId": turn_id,
+                "tokenUsage": {"last": {"outputTokens": 240}},
+            },
+            14.0,
+        )
+
+        # Tool runs from 14.0 to 17.0 (must NOT be counted toward model generation time).
+        await service._notification(
+            "local",
+            "item/started",
+            {"threadId": tid, "turnId": turn_id, "item": {"id": "c1", "type": "commandExecution"}},
+            14.05,
+        )
+        await service._notification(
+            "local",
+            "item/completed",
+            {"threadId": tid, "turnId": turn_id, "item": {"id": "c1", "type": "commandExecution"}},
+            17.0,
+        )
+
+        # Step 2: proxy captured exact response.created -> response.completed (360 tokens / 6000ms).
+        service.sessions.record_response_created("local", tid, at=17.5)
+        service.sessions.record_response_completed("local", tid, 360, at=23.5)
+        await service._notification(
+            "local",
+            "thread/tokenUsage/updated",
+            {
+                "threadId": tid,
+                "turnId": turn_id,
+                "tokenUsage": {"last": {"outputTokens": 360}},
+            },
+            23.51,
+        )
+        await service._notification(
+            "local",
+            "turn/completed",
+            {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": []}},
+            23.52,
+        )
+
+        # Cumulative turn TPS: (240 + 360) tokens / (4000 + 6000) ms = 600 / 10000ms.
+        turns = [{"id": turn_id, "items": [{"id": "m1", "type": "agentMessage"}]}]
+        service.records.annotate("local", tid, turns)
+        self.assertIsNone(turns[0]["items"][0]["nexusTps"])
+        self.assertEqual(turns[0]["nexusTps"], {"tokens": 600, "durationMs": 10000})
+        completed_event = next(
+            ev for ev in reversed(service.events.history) if ev["method"] == "turn/completed"
+        )
+        self.assertEqual(
+            completed_event["params"]["turn"]["nexusTps"],
+            {"tokens": 600, "durationMs": 10000},
+        )

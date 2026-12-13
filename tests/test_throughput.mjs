@@ -36,3 +36,14 @@ test('average TPS combines native and estimated active measurements', () => {
   assert.equal(Math.round(metric.tps), 150);
   assert.equal(throughput.format(metric), '≈ 150.0 TPS');
 });
+
+test('average TPS falls back to turn-level step throughput when deltas are buffered', () => {
+  const turn = {
+    nexusTps: { tokens: 600, durationMs: 10000 },
+    items: [{ type: 'agentMessage', text: 'buffered reply', nexusTps: null }],
+  };
+  assert.equal(throughput.enabled({ summary: 'auto' }, turn), true);
+  const metric = throughput.average(turn);
+  assert.deepEqual(metric, { tps: 60, estimated: false });
+  assert.equal(throughput.format(metric), '60.0 TPS');
+});

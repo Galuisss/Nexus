@@ -1730,6 +1730,7 @@ function handleThreadEvent(event, turnChanged) {
   } else if (method === 'thread/tokenUsage/updated') {
     state.tokenUsage = p.tokenUsage;
     renderSessionControls();
+    refreshTurnTimer();
   } else if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
     refreshComposer();
   } else if (method === 'thread/status/changed') {

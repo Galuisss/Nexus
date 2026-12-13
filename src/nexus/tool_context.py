@@ -1035,7 +1035,22 @@ class ToolContext:
 
     async def observe_event(self, state, event, turn_id):
         event_type = event["type"]
-        if event_type in {"response.output_item.added", "response.output_item.done"}:
+        if event_type == "response.created":
+            sessions = getattr(self.service, "sessions", None)
+            if sessions is not None and hasattr(sessions, "record_response_created"):
+                sessions.record_response_created(state["machine"], state["thread"])
+        elif event_type == "response.completed":
+            sessions = getattr(self.service, "sessions", None)
+            usage = (event.get("response") or {}).get("usage") or {}
+            output_tokens = usage.get("output_tokens")
+            if (
+                sessions is not None
+                and hasattr(sessions, "record_response_completed")
+                and isinstance(output_tokens, int)
+                and output_tokens > 0
+            ):
+                sessions.record_response_completed(state["machine"], state["thread"], output_tokens)
+        elif event_type in {"response.output_item.added", "response.output_item.done"}:
             item = event["item"]
             item_type = item.get("type")
             if item_type in CALLS or (

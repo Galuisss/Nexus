@@ -1,6 +1,7 @@
 """Session state derived from native Codex responses and notifications."""
 
 from copy import deepcopy
+from time import monotonic
 
 from .database import Database
 
@@ -45,7 +46,46 @@ class SessionState:
         self.compaction_ids: dict[tuple[str, str], set[str]] = {}
         self.compactions_loaded: set[tuple[str, str]] = set()
         self.message_timings: dict[tuple[str, str, str], tuple[float, float] | None] = {}
+        self.active_step_tools: dict[tuple[str, str], set[str]] = {}
+        self.step_started_at: dict[tuple[str, str], float | None] = {}
+        self.response_created_at: dict[tuple[str, str], float] = {}
+        self.proxy_response_timing: dict[tuple[str, str], tuple[int, int, float]] = {}
         self.usage_bootstrapped: set[tuple[str, str]] = set()
+
+    def record_response_created(
+        self, machine_id: str, thread_id: str, at: float | None = None
+    ) -> None:
+        self.response_created_at[(machine_id, thread_id)] = monotonic() if at is None else at
+
+    def record_response_completed(
+        self, machine_id: str, thread_id: str, tokens: int, at: float | None = None
+    ) -> None:
+        key = (machine_id, thread_id)
+        started = self.response_created_at.pop(key, None)
+        if started is None or tokens <= 0:
+            return
+        now = monotonic() if at is None else at
+        duration_ms = round((now - started) * 1000)
+        if duration_ms >= 500:
+            self.proxy_response_timing[key] = (tokens, duration_ms, now)
+
+    def consume_response_timing(
+        self, key: tuple[str, str], *, now: float | None = None, max_age: float = 15.0
+    ) -> tuple[int, int] | None:
+        entry = self.proxy_response_timing.pop(key, None)
+        if entry is None:
+            return None
+        tokens, duration_ms, recorded_at = entry
+        current = monotonic() if now is None else now
+        if current - recorded_at > max_age:
+            return None
+        return tokens, duration_ms
+
+    def clear_step_timing(self, key: tuple[str, str]) -> None:
+        self.active_step_tools.pop(key, None)
+        self.step_started_at.pop(key, None)
+        self.response_created_at.pop(key, None)
+        self.proxy_response_timing.pop(key, None)
 
     async def apply_event(self, machine_id, method, params):
         if method == "thread/deleted" and self.database:
@@ -305,6 +345,18 @@ class SessionState:
         self.compactions_loaded = {key for key in self.compactions_loaded if key[0] != machine_id}
         self.message_timings = {
             key: value for key, value in self.message_timings.items() if key[0] != machine_id
+        }
+        self.active_step_tools = {
+            key: value for key, value in self.active_step_tools.items() if key[0] != machine_id
+        }
+        self.step_started_at = {
+            key: value for key, value in self.step_started_at.items() if key[0] != machine_id
+        }
+        self.response_created_at = {
+            key: value for key, value in self.response_created_at.items() if key[0] != machine_id
+        }
+        self.proxy_response_timing = {
+            key: value for key, value in self.proxy_response_timing.items() if key[0] != machine_id
         }
         self.usage_bootstrapped = {key for key in self.usage_bootstrapped if key[0] != machine_id}
 

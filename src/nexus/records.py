@@ -128,6 +128,28 @@ class MessageRecords:
         self._cache_put(key, value)
         return value["nexusTps"]
 
+    def read_turn_cached(self, machine_id: str, thread_id: str, turn_id: str) -> dict | None:
+        record = self._cache_get(f"{machine_id}:{thread_id}:turn:{turn_id}")
+        return record["nexusTps"] if record else None
+
+    def add_turn_throughput(
+        self, machine_id: str, thread_id: str, turn_id: str, tokens: int, duration_ms: int
+    ) -> dict | None:
+        key = f"{machine_id}:{thread_id}:turn:{turn_id}"
+        with self.lock, self.db:
+            self.db.execute(
+                """INSERT INTO message_records(key, tokens, duration_ms) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    tokens=COALESCE(message_records.tokens, 0) + excluded.tokens,
+                    duration_ms=COALESCE(message_records.duration_ms, 0) + excluded.duration_ms
+                WHERE message_records.timing_invalid=0""",
+                (key, tokens, duration_ms),
+            )
+            row = self.db.execute("SELECT * FROM message_records WHERE key=?", (key,)).fetchone()
+        value = self._from_row(row)
+        self._cache_put(key, value)
+        return value["nexusTps"]
+
     def invalidate_throughput(self, keys: list[str]) -> None:
         """Keep the original observations while excluding invalid transport timing."""
         with self.lock, self.db:
@@ -141,6 +163,14 @@ class MessageRecords:
         needed_keys: set[str] = set()
         resolved: dict[str, dict] = {}
         for turn in turns:
+            if turn_id := turn.get("id"):
+                turn_key = f"{prefix}turn:{turn_id}"
+                if turn_key not in resolved:
+                    cached = self._cache_get(turn_key)
+                    if cached is not None:
+                        resolved[turn_key] = cached
+                    else:
+                        needed_keys.add(turn_key)
             for item in turn.get("items", []):
                 if item.get("type") not in ANNOTATABLE_TYPES:
                     continue
@@ -176,6 +206,10 @@ class MessageRecords:
                 resolved[key] = value
                 self._cache_put(key, value)
         for turn in turns:
+            if turn_id := turn.get("id"):
+                turn_record = resolved.get(f"{prefix}turn:{turn_id}")
+                if turn_record and turn_record["nexusTps"]:
+                    turn["nexusTps"] = turn_record["nexusTps"]
             for item in turn.get("items", []):
                 if item.get("type") not in ANNOTATABLE_TYPES:
                     continue

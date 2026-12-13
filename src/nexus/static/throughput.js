@@ -2,6 +2,7 @@ const encoder = new TextEncoder();
 const windowMs = 3000;
 
 export function enabled(settings, turn) {
+  if (turn?.nexusTps?.durationMs > 0 && turn.nexusTps.tokens > 0) return true;
   return settings?.summary === 'none' && !(turn?.items || []).some(item =>
     item.type === 'reasoning' && item.summary?.some(part => typeof part === 'string' ? part : part.text));
 }
@@ -45,7 +46,6 @@ export function live(turn, now = performance.now()) {
 
 export function average(turn) {
   const messages = (turn?.items || []).filter(item => item.type === 'agentMessage' && (item.text || item.nexusTps));
-  if (!messages.length) return null;
   let tokens = 0;
   let durationMs = 0;
   let estimated = false;
@@ -62,7 +62,12 @@ export function average(turn) {
       estimated = true;
     }
   }
-  return durationMs > 0 ? { tps: tokens * 1000 / durationMs, estimated } : null;
+  if (durationMs > 0) return { tps: tokens * 1000 / durationMs, estimated };
+  const turnMetric = turn?.nexusTps;
+  if (turnMetric?.durationMs > 0 && turnMetric.tokens > 0) {
+    return { tps: turnMetric.tokens * 1000 / turnMetric.durationMs, estimated: false };
+  }
+  return null;
 }
 
 export function format(metric) {
