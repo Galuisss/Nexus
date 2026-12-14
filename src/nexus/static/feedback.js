@@ -116,6 +116,7 @@ export function activityLabel(context) {
     reasoning: '思考中', agentMessage: '正在回复', contextCompaction: '正在压缩上下文',
     toolCallCompaction: '正在压缩工具返回', commandExecution: '正在执行命令',
     fileChange: '正在修改文件', webSearch: '正在搜索网页',
+    imageView: '正在查看图片', imageGeneration: '正在生成图片',
   })[item.type];
   if (label) return t(label);
   if (item.type === 'collabAgentToolCall') return t(({

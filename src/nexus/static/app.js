@@ -1997,7 +1997,7 @@ $('conversation').addEventListener('click', run(async event => {
   const menuAction = event.target.closest('.turn-menu button');
   if (menuAction) menuAction.closest('.turn-menu').open = false;
   const image = event.target.closest('[data-preview-image]')?.querySelector('img');
-  if (image) { openModal({ title: t("图片"), body: `<img class="image-preview" src="${view.h(image.src)}" alt="${t("用户图片")}" data-i18n-alt="用户图片">`, footer: false }); return; }
+  if (image) { openModal({ title: t("图片"), body: `<img class="image-preview" src="${view.h(image.src)}" alt="${view.h(image.alt || t("图片"))}">`, footer: false }); return; }
   const edit = event.target.closest('[data-edit-message]');
   if (edit) return editMessage(edit.dataset.editMessage, edit.closest('[data-turn-id]').dataset.turnId);
   if (event.target.closest('[data-cancel-edit]')) return cancelEdit();

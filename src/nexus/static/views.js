@@ -3,7 +3,7 @@ import { t, locale } from './i18n.js';
 import { markdown } from './markdown.js';
 import { icon } from './icons.js';
 import * as throughput from './throughput.js';
-import { fileUrl } from './files.js';
+import { fileUrl, localFilePath } from './files.js';
 
 export const h = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 export { markdown };
@@ -321,7 +321,42 @@ function agentMessageActions(item, { busy, editing, readOnly, turnRunning }) {
   return `<div class="agent-message-actions" role="group" aria-label="${t("这条消息的操作")}" data-i18n-aria-label="这条消息的操作"><button class="icon-button" data-copy-message="${h(item.id)}" data-tooltip="${t("复制这条消息")}" aria-label="${t("复制这条消息")}" data-i18n-data-tooltip="复制这条消息" data-i18n-aria-label="复制这条消息">${icon('copy')}</button><button class="icon-button" data-fork-message="${h(item.id)}" data-tooltip="${t("从消息末尾分叉")}" aria-label="${t("从消息末尾分叉")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-data-tooltip="从消息末尾分叉" data-i18n-aria-label="从消息末尾分叉">${icon('git-fork')}</button><button class="icon-button" data-regenerate-message="${h(item.id)}" data-tooltip="${t("重新生成这条消息")}" aria-label="${t("重新生成这条消息")}" ${busy || editing ? 'disabled' : ''} data-i18n-data-tooltip="重新生成这条消息" data-i18n-aria-label="重新生成这条消息">${icon('refresh')}</button></div>`;
 }
 
-export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, imageVersion, readOnly = false } = {}) {
+function resolveToolPath(path, cwd) {
+  if (!path) return '';
+  if (path.startsWith('/')) return path;
+  if (!cwd) return '';
+  return localFilePath(`${cwd.replace(/\/$/, '')}/`, path) || '';
+}
+
+function inlineImageUrl(value) {
+  if (typeof value !== 'string' || !value) return '';
+  if (/^(data:image\/(png|jpeg|webp|gif);base64,|https?:\/\/)/i.test(value)) return value;
+  if (!/^[A-Za-z0-9+/=\r\n]+$/.test(value)) return '';
+  const data = value.replace(/\s+/g, '');
+  if (data.length < 16) return '';
+  const mime = data.startsWith('/9j/') ? 'image/jpeg'
+    : data.startsWith('UklGR') ? 'image/webp'
+    : data.startsWith('R0lGOD') ? 'image/gif'
+    : 'image/png';
+  return `data:${mime};base64,${data}`;
+}
+
+function toolImageContent({ path = '', resolvedPath = '', url = '', alt = '', prompt = '', failure = null, machineId } = {}) {
+  const download = resolvedPath && machineId
+    ? `<button type="button" class="icon-button small tool-image-download" data-download-machine="${h(machineId)}" data-download-path="${h(resolvedPath)}" aria-label="${t("下载")}" data-tooltip="${t("下载")}" data-i18n-aria-label="下载" data-i18n-data-tooltip="下载">${icon('download')}</button>`
+    : '';
+  const heading = path
+    ? `<div class="tool-image-heading">${icon('image')}<span class="tool-image-path">${h(path)}</span>${download}</div>`
+    : '';
+  const preview = url
+    ? `<div class="tool-image-body"><button type="button" class="tool-image-preview" data-preview-image aria-label="${t("预览图片")}" data-i18n-aria-label="预览图片"><img src="${h(url)}" alt="${h(alt || t("图片"))}" loading="lazy"></button></div>`
+    : '';
+  const revised = prompt ? `<div class="tool-image-prompt">${h(prompt)}</div>` : '';
+  const error = failure != null ? `<pre>${h(toolValue(failure))}</pre>` : '';
+  return heading + preview + revised + error;
+}
+
+export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, cwd, imageVersion, readOnly = false } = {}) {
   switch (item.type) {
     case 'userMessage': {
       const delivery = messageDelivery(item);
@@ -372,6 +407,30 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
       return toolItem(item, [item.namespace, item.name].filter(Boolean).join(' · ') || t("工具返回"), 'corner-down-left', toolCard(`${item.id}:result`, t("工具返回"), toolResult(item.output)), { cards: true });
     case 'webSearch':
       return toolItem(item, item.query ? t("搜索 {0}", item.query) : t("网页搜索"), 'globe', `<pre>${h(JSON.stringify(item.action || item, null, 2))}</pre>`);
+    case 'imageView': {
+      const path = item.path || '';
+      const resolvedPath = resolveToolPath(path, cwd);
+      const url = resolvedPath && machineId ? fileUrl(machineId, resolvedPath, true, imageVersion) : '';
+      const title = path ? t("查看图片 {0}", basename(path)) : t("查看图片");
+      const content = toolImageContent({ path, resolvedPath, url, alt: basename(path), machineId });
+      return toolItem(item, title, 'image', content || `<pre>${h(JSON.stringify(item, null, 2))}</pre>`);
+    }
+    case 'imageGeneration': {
+      const path = item.savedPath || '';
+      const resolvedPath = resolveToolPath(path, cwd);
+      const url = inlineImageUrl(item.result) || (resolvedPath && machineId ? fileUrl(machineId, resolvedPath, true, imageVersion) : '');
+      const title = path ? t("生成图片 {0}", basename(path)) : t("生成图片");
+      const content = toolImageContent({
+        path,
+        resolvedPath,
+        url,
+        alt: basename(path) || t("生成图片"),
+        prompt: item.revisedPrompt || '',
+        failure: item.failure,
+        machineId,
+      });
+      return toolItem(item, title, 'image', content || `<pre>${h(item.status ? outcomeLabel(item.status) : JSON.stringify(item, null, 2))}</pre>`);
+    }
     case 'plan':
       return toolItem(item, t("执行计划"), 'file-code', `<div class="markdown">${markdown(item.text || JSON.stringify(item.plan || item, null, 2))}</div>`);
     case 'executionPlan':

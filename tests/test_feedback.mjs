@@ -60,6 +60,14 @@ test('connection, approval, pause and activity share a consistent priority', () 
   assert.equal(feedback.activityLabel(context), '正在处理');
   context.turns[0].items.push({ type: 'reasoning', _active: true });
   assert.equal(feedback.activityLabel(context), '思考中');
+  context.turns[0].items.push({ type: 'imageView', path: '/tmp/shot.png', _active: true });
+  assert.equal(feedback.activityLabel(context), '正在查看图片');
+  setLanguage('en');
+  assert.equal(feedback.activityLabel(context), 'Viewing image');
+  context.turns[0].items.push({ type: 'imageGeneration', status: 'inProgress', _active: true });
+  assert.equal(feedback.activityLabel(context), 'Generating image');
+  setLanguage('zh-CN');
+  assert.equal(feedback.activityLabel(context), '正在生成图片');
   context.thread.status.activeFlags.push('waitingOnApproval');
   assert.equal(feedback.conversationStatus(context), '等待审批');
   assert.equal(feedback.activityLabel(context), '等待审批');
