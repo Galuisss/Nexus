@@ -161,10 +161,14 @@ test('rendered service worker reuses unchanged assets, prunes stale caches, and 
     assert.equal(await cachedMermaid.text(), 'current-mermaid');
     assert.equal(fetched.length, fetchCountBefore);
 
-    // API requests bypass the service worker completely.
+    // API requests bypass the service worker completely, including download navigations.
     let apiHandled = false;
     listeners.get('fetch')({
       request: new Request('https://nexus.test/api/config', { method: 'GET' }),
+      respondWith: () => { apiHandled = true; },
+    });
+    listeners.get('fetch')({
+      request: { method: 'GET', mode: 'navigate', url: 'https://nexus.test/api/machines/local/files/download?path=%2Ftmp%2Fpaper.pdf' },
       respondWith: () => { apiHandled = true; },
     });
     assert.equal(apiHandled, false);

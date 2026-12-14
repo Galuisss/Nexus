@@ -25,120 +25,62 @@ globalThis.document = {
 
 const { downloadFile } = await import('../src/nexus/static/files.js');
 
-function stateChangedError() {
-  return new DOMException(
-    'An operation that depends on state cached in an interface object was made but the state had changed since it was read from disk.',
-    'InvalidStateError',
-  );
-}
-
-test('downloadFile retries transient InvalidStateError on buffered handle writes and saves cleanly', async () => {
+test('downloadFile uses native Blob download without invoking showSaveFilePicker', async () => {
   clickedLinks.length = 0;
-  let attempts = 0;
-  let aborts = 0;
-  let written = null;
-  let closed = false;
-
-  globalThis.window.showSaveFilePicker = async () => ({
-    async createWritable() {
-      attempts += 1;
-      return {
-        async write(data) { written = data; },
-        async close() {
-          if (attempts === 1) throw stateChangedError();
-          closed = true;
-        },
-        async abort() { aborts += 1; },
-      };
-    },
-  });
-  globalThis.fetch = async () => new Response('hello world', {
+  let pickerCalled = false;
+  globalThis.window.showSaveFilePicker = async () => {
+    pickerCalled = true;
+    throw new Error('should not call showSaveFilePicker');
+  };
+  globalThis.fetch = async () => new Response('pdf-contents', {
     status: 200,
-    headers: { 'Content-Length': '11' },
+    headers: { 'Content-Length': '12' },
   });
 
-  const saved = await downloadFile('local', '/tmp/report.txt', { retryDelays: [0, 0] });
-  assert.equal(saved, true);
-  assert.equal(attempts, 2);
-  assert.equal(aborts, 1);
-  assert.equal(closed, true);
-  assert.equal(await written.text(), 'hello world');
-  assert.equal(clickedLinks.length, 0);
-});
-
-test('downloadFile falls back to blob download when handle stays in InvalidStateError', async () => {
-  clickedLinks.length = 0;
-  let attempts = 0;
-  let aborts = 0;
-
-  globalThis.window.showSaveFilePicker = async () => ({
-    async createWritable() {
-      attempts += 1;
-      return {
-        async write() {},
-        async close() { throw stateChangedError(); },
-        async abort() { aborts += 1; },
-      };
-    },
-  });
-  globalThis.fetch = async () => new Response('image-bytes', {
-    status: 200,
-    headers: { 'Content-Length': '11' },
-  });
-
-  const saved = await downloadFile('local', '/tmp/photo.png', { retryDelays: [0, 0] });
+  const saved = await downloadFile('local', '/tmp/paper.pdf');
   assert.equal(saved, false);
-  assert.equal(attempts, 3);
-  assert.equal(aborts, 3);
+  assert.equal(pickerCalled, false);
   assert.equal(clickedLinks.length, 1);
-  assert.equal(clickedLinks[0].download, 'photo.png');
+  assert.equal(clickedLinks[0].download, 'paper.pdf');
   assert.match(clickedLinks[0].href, /^blob:/);
 });
 
-test('downloadFile falls back to native URL download when large stream pipeTo hits InvalidStateError', async () => {
+test('downloadFile rejects truncated responses instead of saving empty or partial files', async () => {
   clickedLinks.length = 0;
-  let aborts = 0;
-
-  globalThis.window.showSaveFilePicker = async () => ({
-    async createWritable() {
-      return new WritableStream({
-        write() {},
-        close() { throw stateChangedError(); },
-        abort() { aborts += 1; },
-      });
-    },
-  });
-  globalThis.fetch = async () => new Response('streamed-large-body', {
+  globalThis.fetch = async () => new Response('', {
     status: 200,
-    headers: { 'Content-Length': String(100 * 1024 * 1024) },
+    headers: { 'Content-Length': '374241' },
   });
 
-  const saved = await downloadFile('local', '/tmp/archive.tar.gz', { retryDelays: [0] });
+  await assert.rejects(() => downloadFile('local', '/tmp/paper.pdf'), /文件下载不完整/);
+  assert.equal(clickedLinks.length, 0);
+});
+
+test('downloadFile hands off large files directly to native URL download', async () => {
+  clickedLinks.length = 0;
+  let cancelled = false;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'Content-Length': String(100 * 1024 * 1024) }),
+    body: { async cancel() { cancelled = true; } },
+  });
+
+  const saved = await downloadFile('local', '/tmp/archive.tar.gz');
   assert.equal(saved, false);
+  assert.equal(cancelled, true);
   assert.equal(clickedLinks.length, 1);
   assert.equal(clickedLinks[0].download, 'archive.tar.gz');
   assert.equal(clickedLinks[0].href, '/api/machines/local/files/download?path=%2Ftmp%2Farchive.tar.gz');
-  assert.ok(aborts >= 0);
 });
 
-test('downloadFile returns false on user cancellation and throws HTTP errors without touching handle', async () => {
+test('downloadFile throws HTTP errors without triggering a browser download', async () => {
   clickedLinks.length = 0;
-  globalThis.window.showSaveFilePicker = async () => {
-    throw new DOMException('The user aborted a request.', 'AbortError');
-  };
-  let fetched = false;
-  globalThis.fetch = async () => { fetched = true; return new Response('ok'); };
-  assert.equal(await downloadFile('local', '/tmp/a.txt'), false);
-  assert.equal(fetched, false);
-
-  let opened = false;
-  globalThis.window.showSaveFilePicker = async () => ({
-    async createWritable() { opened = true; },
-  });
   globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: '找不到文件' } }), {
     status: 404,
     headers: { 'Content-Type': 'application/json' },
   });
+
   await assert.rejects(() => downloadFile('local', '/tmp/missing.txt'), /找不到文件/);
-  assert.equal(opened, false);
+  assert.equal(clickedLinks.length, 0);
 });

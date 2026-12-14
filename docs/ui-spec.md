@@ -104,7 +104,7 @@ File previews reload when reopened or refreshed; active editor drafts are retain
 
 File reading positions persist per machine and path in browser `localStorage`, including separate source and preview scroll positions and the selected mode. PDFs use locally bundled PDF.js 6.5.438 and retain their page, zoom, page offsets, rotation and sidebar view. The PDF interface follows Nexus language changes in place; the sidebar starts closed for new files. Reopening a file, reloading the page and returning from another section restore its position. Renaming files or directories moves their saved positions to the new paths. Restoration accounts for images, fonts and Mermaid rendering; user interaction takes over scrolling immediately.
 
-File downloads, including PDF viewer actions and message attachments, use the browser's save picker and stream directly to the selected file. Browsers without the picker download a fetched Blob. Cancelling the picker leaves the page unchanged; failed transfers preserve existing destination contents.
+File downloads, including PDF viewer actions and message attachments, validate the response and hand off regular files as verified fetched Blobs (or direct attachment URLs for files over 64 MiB) to the browser's native download manager, avoiding File System Access handle state errors and zero-byte destination files.
 
 ## Group chat
 

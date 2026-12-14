@@ -310,6 +310,7 @@ export default {
   "放弃当前文件未保存的修改？": "Discard unsaved changes to this file?",
   "保存中…": "Saving…",
   "文件已保存": "File saved",
+  "文件下载不完整，请重试": "File download was incomplete. Try again.",
   "下载 {0}": "Download {0}",
   "下载": "Download",
   "暂无文件": "No files",

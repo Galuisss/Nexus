@@ -7,14 +7,6 @@ export const newImageVersion = () => `${Date.now()}-${++imageVersionSequence}`;
 export const fileUrl = (machineId, path, preview = false, imageVersion) => `/api/machines/${encodeURIComponent(machineId)}/files/download${query({ path, ...(preview ? { preview: true, v: imageVersion ?? newImageVersion() } : {}) })}`;
 
 const maxBufferedDownloadBytes = 64 * 1024 * 1024;
-const handleWriteRetryDelays = [150, 500];
-
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-function isHandleStateError(error) {
-  return ['InvalidStateError', 'NoModificationAllowedError'].includes(error?.name)
-    || /state cached in an interface object|state had changed since it was read from disk/i.test(error?.message || '');
-}
 
 function triggerBrowserDownload(url, name, revoke = false) {
   const link = document.createElement('a');
@@ -26,74 +18,28 @@ function triggerBrowserDownload(url, name, revoke = false) {
   if (revoke) setTimeout(() => URL.revokeObjectURL(url), 60_000)?.unref?.();
 }
 
-function shouldBufferDownload(response) {
+function contentLengthOf(response) {
   const header = response.headers?.get?.('Content-Length');
   const length = header == null || header === '' ? NaN : Number(header);
-  return !response.body || (Number.isFinite(length) && length >= 0 && length <= maxBufferedDownloadBytes);
+  return Number.isFinite(length) && length >= 0 ? length : null;
 }
 
-async function writeBlobToHandle(handle, blob, retryDelays = handleWriteRetryDelays) {
-  let attempt = 0;
-  while (true) {
-    let writable;
-    try {
-      writable = await handle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-      return;
-    } catch (error) {
-      if (writable) await writable.abort().catch(() => {});
-      if (!isHandleStateError(error) || attempt >= retryDelays.length) throw error;
-      await wait(retryDelays[attempt++]);
-    }
-  }
-}
-
-export async function downloadFile(machineId, path, { retryDelays = handleWriteRetryDelays } = {}) {
+export async function downloadFile(machineId, path) {
   const name = path.split('/').pop() || 'download';
   const targetUrl = fileUrl(machineId, path);
-  let handle;
-  if (window.showSaveFilePicker) {
-    try {
-      handle = await window.showSaveFilePicker({ id: 'nexus-download', suggestedName: name, startIn: 'downloads' });
-    } catch (error) {
-      if (error.name === 'AbortError') return false;
-      if (!isHandleStateError(error)) throw error;
-    }
-  }
   const response = await fetch(targetUrl, { cache: 'no-store' });
   if (!response.ok) throw await responseError(response);
-  if (handle) {
-    if (shouldBufferDownload(response)) {
-      const blob = await response.blob();
-      try {
-        await writeBlobToHandle(handle, blob, retryDelays);
-        return true;
-      } catch (error) {
-        if (!isHandleStateError(error)) throw error;
-        triggerBrowserDownload(URL.createObjectURL(blob), name, true);
-        return false;
-      }
-    }
-    let writable;
-    try {
-      writable = await handle.createWritable();
-      await response.body.pipeTo(writable);
-      return true;
-    } catch (error) {
-      if (writable) await writable.abort().catch(() => {});
-      await response.body?.cancel?.().catch(() => {});
-      if (!isHandleStateError(error)) throw error;
-      triggerBrowserDownload(targetUrl, name);
-      return false;
-    }
-  }
-  if (!shouldBufferDownload(response)) {
+  const expectedLength = contentLengthOf(response);
+  if (expectedLength != null && expectedLength > maxBufferedDownloadBytes) {
     await response.body?.cancel?.().catch(() => {});
     triggerBrowserDownload(targetUrl, name);
     return false;
   }
-  triggerBrowserDownload(URL.createObjectURL(await response.blob()), name, true);
+  const blob = await response.blob();
+  if (expectedLength != null && blob.size !== expectedLength) {
+    throw new Error(t("文件下载不完整，请重试"));
+  }
+  triggerBrowserDownload(URL.createObjectURL(blob), name, true);
   return false;
 }
 
