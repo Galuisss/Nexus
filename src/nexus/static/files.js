@@ -36,7 +36,8 @@ export async function downloadFile(machineId, path) {
     return false;
   }
   const blob = await response.blob();
-  if (expectedLength != null && blob.size !== expectedLength) {
+  const encoding = response.headers?.get?.('Content-Encoding');
+  if (!encoding && expectedLength != null && blob.size !== expectedLength) {
     throw new Error(t("文件下载不完整，请重试"));
   }
   triggerBrowserDownload(URL.createObjectURL(blob), name, true);

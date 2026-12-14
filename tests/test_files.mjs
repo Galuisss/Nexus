@@ -45,6 +45,20 @@ test('downloadFile uses native Blob download without invoking showSaveFilePicker
   assert.match(clickedLinks[0].href, /^blob:/);
 });
 
+test('downloadFile allows gzip-encoded responses whose decoded blob size differs from Content-Length', async () => {
+  clickedLinks.length = 0;
+  globalThis.fetch = async () => new Response('decoded-pdf-contents-longer-than-compressed-length', {
+    status: 200,
+    headers: { 'Content-Encoding': 'gzip', 'Content-Length': '20' },
+  });
+
+  const saved = await downloadFile('local', '/tmp/paper.pdf');
+  assert.equal(saved, false);
+  assert.equal(clickedLinks.length, 1);
+  assert.equal(clickedLinks[0].download, 'paper.pdf');
+  assert.match(clickedLinks[0].href, /^blob:/);
+});
+
 test('downloadFile rejects truncated responses instead of saving empty or partial files', async () => {
   clickedLinks.length = 0;
   globalThis.fetch = async () => new Response('', {
