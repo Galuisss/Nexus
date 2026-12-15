@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from nexus.agent_limits import LIMIT_KEY, V2_LIMIT_KEY, AgentLimits
+from nexus.agent_limits import LIMIT_KEY, UNLOAD_GRACE_SECONDS, V2_LIMIT_KEY, AgentLimits
 from nexus.database import Database
 from nexus.errors import NexusError
 from nexus.events import EventBroker
@@ -239,3 +239,92 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
             ),
             [call.args for call in self.service.rpc.call_args_list],
         )
+
+    async def test_cached_hook_approvals_skip_switch_on_new_threads_and_restart(self):
+        self.service.demo = False
+        self.service.nexus_url = "http://127.0.0.1:8765"
+        self.service.machine = Mock(return_value={"transport": "local"})
+        hook_key = "/<session-flags>/config.toml:pre_tool_use:0:0"
+
+        def hooks_response(trusted: bool, digest: str):
+            return {
+                "data": [
+                    {
+                        "hooks": [
+                            {
+                                "source": "sessionFlags",
+                                "server": "nexus",
+                                "tool": "agent_control_hook",
+                                "key": hook_key,
+                                "currentHash": digest,
+                                "trustStatus": "trusted" if trusted else "untrusted",
+                                "enabled": trusted,
+                            }
+                        ]
+                    }
+                ]
+            }
+
+        self.service.rpc = AsyncMock(
+            side_effect=[
+                {"config": {}},
+                hooks_response(False, "sha256:v1"),
+                {"config": {}},
+                hooks_response(True, "sha256:v1"),
+                {"config": {}},
+                hooks_response(True, "sha256:v1"),
+                {"config": {}},
+                hooks_response(False, "sha256:v2"),
+            ]
+        )
+        self.control.loaded_tree = AsyncMock(return_value={})
+        self.control._switch = AsyncMock()
+
+        first = await self.control.prepare("local", "thread/start", {"cwd": "/work"})
+        self.assertNotIn("hooks.state", first["config"])
+        self.control.remember_result("local", "thread/start", first, {"thread": {"id": "t1"}})
+        await self.control.activate_hooks("local", "t1")
+        self.control._switch.assert_awaited_once()
+
+        second = await self.control.prepare("local", "thread/start", {"cwd": "/work"})
+        self.assertEqual(
+            second["config"]["hooks.state"],
+            {hook_key: {"enabled": True, "trusted_hash": "sha256:v1"}},
+        )
+        self.control.remember_result("local", "thread/start", second, {"thread": {"id": "t2"}})
+        await self.control.activate_hooks("local", "t2")
+        self.control._switch.assert_awaited_once()
+
+        restarted = AgentLimits(self.service)
+        restarted.loaded_tree = AsyncMock(return_value={})
+        restarted._switch = AsyncMock()
+        third = await restarted.prepare("local", "thread/start", {"cwd": "/work"})
+        self.assertEqual(
+            third["config"]["hooks.state"],
+            {hook_key: {"enabled": True, "trusted_hash": "sha256:v1"}},
+        )
+        restarted.remember_result("local", "thread/start", third, {"thread": {"id": "t3"}})
+        await restarted.activate_hooks("local", "t3")
+        restarted._switch.assert_not_awaited()
+
+        fourth = await restarted.prepare("local", "thread/start", {"cwd": "/work"})
+        restarted.remember_result("local", "thread/start", fourth, {"thread": {"id": "t4"}})
+        await restarted.activate_hooks("local", "t4")
+        restarted._switch.assert_awaited_once()
+        self.assertEqual(
+            restarted.trees[("local", "t4")]["config"]["hooks.state"][hook_key]["trusted_hash"],
+            "sha256:v2",
+        )
+        await restarted.close()
+
+    async def test_wait_unloaded_tolerates_shutdown_beyond_two_seconds(self):
+        self.assertGreater(UNLOAD_GRACE_SECONDS, 2)
+        times = iter([100.0, 102.01, 102.11])
+        fake_loop = SimpleNamespace(time=lambda: next(times))
+        self.control._loaded_ids = AsyncMock(side_effect=[["root"], ["root"], []])
+        with (
+            patch("nexus.agent_limits.asyncio.get_running_loop", return_value=fake_loop),
+            patch("nexus.agent_limits.asyncio.sleep", new=AsyncMock()),
+        ):
+            await self.control._wait_unloaded(self.key, {"root"})
+        self.assertEqual(self.control._loaded_ids.await_count, 3)

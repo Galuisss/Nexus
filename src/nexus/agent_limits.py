@@ -14,7 +14,8 @@ from .network import REVERSE_PORT
 
 LIMIT_KEY = "agents.max_concurrent_threads_per_session"
 V2_LIMIT_KEY = "features.multi_agent_v2.max_concurrent_threads_per_session"
-UNLOAD_GRACE_SECONDS = 2
+HOOK_EVENTS = ("PreToolUse", "UserPromptSubmit", "PostToolUse", "SubagentStart")
+UNLOAD_GRACE_SECONDS = 10
 logger = logging.getLogger(__name__)
 
 
@@ -44,6 +45,7 @@ class AgentLimits:
         self.switching: set[tuple[str, str]] = set()
         self.parents: dict[tuple[str, str], str] = {}
         self._activity_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self.hook_approvals: dict[str, dict[str, dict]] = {}
         with self.database.lock, self.database.connection as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS agent_trees (
                 machine_id TEXT, thread_id TEXT, state TEXT NOT NULL,
@@ -54,11 +56,35 @@ class AgentLimits:
             );""")
             self.trees = {
                 (row["machine_id"], row["thread_id"]): json.loads(row["state"])
-                for row in db.execute("SELECT * FROM agent_trees")
+                for row in db.execute("SELECT * FROM agent_trees ORDER BY rowid")
             }
         for key, state in self.trees.items():
             for child in state["members"]:
                 self.parents[(key[0], child)] = key[1]
+            self._seed_hook_approvals(key[0], state.get("config") or {})
+
+    @staticmethod
+    def _hooks_signature(machine_id: str, config: dict) -> str | None:
+        if not all(f"hooks.{event}" in config for event in HOOK_EVENTS):
+            return None
+        payload = {event: config[f"hooks.{event}"] for event in HOOK_EVENTS}
+        return f"{machine_id}:{json.dumps(payload, sort_keys=True, ensure_ascii=False)}"
+
+    def _seed_hook_approvals(self, machine_id: str, config: dict) -> None:
+        hooks_state = config.get("hooks.state")
+        if not isinstance(hooks_state, dict):
+            return
+        approvals = {
+            hook_key: deepcopy(entry)
+            for hook_key, entry in hooks_state.items()
+            if isinstance(hook_key, str)
+            and hook_key.startswith("/<session-flags>/")
+            and isinstance(entry, dict)
+            and entry.get("enabled") is True
+            and isinstance(entry.get("trusted_hash"), str)
+        }
+        if approvals and (signature := self._hooks_signature(machine_id, config)):
+            self.hook_approvals[signature] = approvals
 
     @staticmethod
     def validate(value):
@@ -182,7 +208,7 @@ class AgentLimits:
         )
         config["mcp_servers.nexus.url"] = f"{url}/mcp"
         config["mcp_servers.nexus.enabled"] = True
-        for event in ("PreToolUse", "UserPromptSubmit", "PostToolUse", "SubagentStart"):
+        for event in HOOK_EVENTS:
             field = f"hooks.{event}"
             groups = deepcopy(config.get(field, (base.get("hooks") or {}).get(event, [])))
             groups = [
@@ -212,6 +238,14 @@ class AgentLimits:
             if event == "PostToolUse":
                 groups[-1]["matcher"] = ".*(spawn_agent|followup_task|send_message)$"
             config[field] = groups
+        if (signature := self._hooks_signature(machine_id, config)) and (
+            cached := self.hook_approvals.get(signature)
+        ):
+            config["hooks.state"] = {
+                **deepcopy((base.get("hooks") or {}).get("state") or {}),
+                **deepcopy(config.get("hooks.state") or {}),
+                **deepcopy(cached),
+            }
         return config
 
     async def prepare(self, machine_id: str, method: str, params: dict, connection=None) -> dict:
@@ -280,19 +314,21 @@ class AgentLimits:
         state = self.trees.get(key)
         if not state:
             return
-        config = deepcopy(state["config"])
-        if await self._approve_hooks(key, config):
-            state["config"] = config
-            await self.database.run(self._save, key, state)
-            try:
-                await self._switch(key, await self.loaded_tree(key))
-            except Exception as error:
-                await self._switch_failed(key, error)
-                raise
+        async with self.service.turn_locks[key]:
+            config = deepcopy(state["config"])
+            if await self._approve_hooks(key, config):
+                state["config"] = config
+                await self.database.run(self._save, key, state)
+                try:
+                    await self._switch(key, await self.loaded_tree(key))
+                except Exception as error:
+                    await self._switch_failed(key, error)
+                    raise
 
     async def _approve_hooks(self, key, config):
         result = await self.service.rpc(key[0], "hooks/list", {"threadId": key[1]})
         approvals = dict(config.get("hooks.state", {}))
+        nexus_approvals = {}
         changed = False
         for group in result["data"]:
             for hook in group["hooks"]:
@@ -301,8 +337,12 @@ class AgentLimits:
                     and hook.get("server") == "nexus"
                     and hook.get("tool") == "agent_control_hook"
                 ):
-                    approvals[hook["key"]] = {"enabled": True, "trusted_hash": hook["currentHash"]}
+                    entry = {"enabled": True, "trusted_hash": hook["currentHash"]}
+                    approvals[hook["key"]] = entry
+                    nexus_approvals[hook["key"]] = deepcopy(entry)
                     changed = changed or hook["trustStatus"] != "trusted" or not hook["enabled"]
+        if nexus_approvals and (signature := self._hooks_signature(key[0], config)):
+            self.hook_approvals[signature] = nexus_approvals
         if changed:
             config["hooks.state"] = approvals
         return changed
