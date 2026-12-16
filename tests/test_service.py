@@ -102,6 +102,35 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state.goals[("local", "thread")])
         self.assertEqual(snapshot["goal"]["tokensUsed"], 5553)
 
+    async def test_bootstrap_thread_metadata_unwraps_goal_and_skips_empty_goal(self):
+        self.service.sessions.thread_details[("local", "empty")] = {"id": "empty"}
+        with (
+            patch.object(self.service, "rpc", return_value={}),
+            patch.object(self.service, "read_goal", return_value={"goal": None}),
+        ):
+            await self.service._bootstrap_thread_metadata("local", "empty")
+        goal_events = [
+            event
+            for event in self.service.events.history
+            if event["method"] == "thread/goal/updated"
+        ]
+        self.assertEqual(goal_events, [])
+
+        goal = {"objective": "optimize", "status": "active", "tokensUsed": 120}
+        self.service.sessions.thread_details[("local", "active")] = {"id": "active"}
+        with (
+            patch.object(self.service, "rpc", return_value={}),
+            patch.object(self.service, "read_goal", return_value={"goal": goal}),
+        ):
+            await self.service._bootstrap_thread_metadata("local", "active")
+        goal_events = [
+            event
+            for event in self.service.events.history
+            if event["method"] == "thread/goal/updated"
+        ]
+        self.assertEqual(len(goal_events), 1)
+        self.assertEqual(goal_events[0]["params"], {"threadId": "active", "goal": goal})
+
     async def test_retry_snapshot_survives_tool_output_and_clears_on_recovery(self):
         state = self.service.sessions
         state.thread_details[("local", "thread")] = {"id": "thread", "status": {"type": "active"}}

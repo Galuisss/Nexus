@@ -1733,7 +1733,7 @@ class SessionService:
                     {"threadId": thread_id, "settings": settings},
                 )
                 if not thread.get("ephemeral"):
-                    goal = await self.read_goal(machine_id, thread_id)
+                    goal = (await self.read_goal(machine_id, thread_id)).get("goal")
                     if goal is not None:
                         await self.events.publish(
                             machine_id,
