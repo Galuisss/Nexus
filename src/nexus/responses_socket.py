@@ -424,18 +424,12 @@ async def proxy_http(context, request, state, payload, url, turn_id):
             await connection.close()
             return None
         metadata = {k: v for k, v in request.headers.items() if k in transient_headers}
-        prepared, candidates = await context.database.run(
+        prepared = await context.database.run(
             context.prepare_input,
             state,
             {**payload, "client_metadata": {**metadata, **payload.get("client_metadata", {})}},
             turn_id,
         )
-        if candidates and (await context.database.run_read(context.by_token, token))["compact"]:
-            prepared = await context.while_connected(
-                request, context.compact(state, prepared, candidates, {}, url, turn_id, connection)
-            )
-            if prepared is None:
-                return Response(status_code=499)
         records = context.service.context_records
         if hasattr(records, "enqueue_items"):
             records.enqueue_items(state["machine"], prepared["input"])
@@ -582,18 +576,9 @@ async def proxy_websocket(context, websocket, token, path):
             raw = payload.get("input", [])
             try:
                 async with context.serving_locks[state["token"]]:
-                    prepared, candidates = await context.database.run(
+                    prepared = await context.database.run(
                         context.prepare_input, state, payload, turn_id
                     )
-                    if (
-                        candidates
-                        and (await context.database.run_read(context.by_token, state["token"]))[
-                            "compact"
-                        ]
-                    ):
-                        prepared = await context.compact(
-                            state, prepared, candidates, {}, url, turn_id, connection
-                        )
                     records = context.service.context_records
                     if hasattr(records, "enqueue_items"):
                         records.enqueue_items(state["machine"], prepared["input"])

@@ -20,7 +20,6 @@ from nexus.errors import NexusError
 from nexus.events import EventBroker
 from nexus.session_state import SessionState
 from nexus.store import Store
-from nexus.tool_call_protocol import apply_decision, format_tool_output, text_tokens
 from nexus.tool_context import ToolContext
 
 
@@ -454,25 +453,16 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.context.serving_locks[self.state["token"]].locked())
         self.assertNotIn(self.state["token"], self.context.response_sockets)
 
-    async def test_http_tool_compaction_uses_same_socket_and_rebases_projected_input(self):
+    async def test_legacy_compact_flag_is_ignored_and_requests_pass_through(self):
         original = " x" * 3000
 
         def respond(payload, number):
-            events = []
-            if number == 1:
-                events.append(
-                    {
-                        "type": "response.output_text.delta",
-                        "delta": json.dumps({"r1": {"mode": "summary", "text": "evidence"}}),
-                    }
-                )
-            events.append(
+            return [
                 {
                     "type": "response.completed",
                     "response": {"id": f"resp-{number}", "output": [], "usage": {}},
                 }
-            )
-            return events
+            ]
 
         socket, requests = self.socket(respond)
         with self.context.lock, self.context.db:
@@ -494,14 +484,12 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
             response = await self.context.proxy(self.state["token"], "responses", request)
             _ = [chunk async for chunk in response.body_iterator]
             connect.assert_awaited_once()
-        self.assertEqual(len(requests), 2)
-        self.assertNotIn("previous_response_id", requests[1])
-        self.assertIn("evidence", requests[1]["input"][1]["output"])
-        self.assertNotIn(original, requests[1]["input"][1]["output"])
+        self.assertEqual(len(requests), 1)
+        self.assertIn("Tool output (source: r1):", requests[0]["input"][1]["output"])
+        self.assertIn(original, requests[0]["input"][1]["output"])
         rows = self.context.db.execute("SELECT kind FROM upstream_requests ORDER BY id").fetchall()
-        self.assertEqual(
-            [row["kind"] for row in rows], ["tool_compaction.websocket", "responses.websocket"]
-        )
+        self.assertEqual([row["kind"] for row in rows], ["responses.websocket"])
+        self.assertEqual(self.context.settings("local", "t"), {"toolCallId": True})
 
     async def test_zstd_requests_recompress_projected_input_and_record_actual_task(self):
         original = "工具证据。\n" * 1024
@@ -652,29 +640,14 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         output = {"type": "function_call_output", "call_id": "call-a", "output": "tool evidence"}
         items = [goal, call, output]
         for _ in range(2):
-            prepared, candidates = self.context.prepare_input(
+            prepared = self.context.prepare_input(
                 self.context.by_token(self.state["token"]), {"input": items}, "turn-a"
             )
             self.assertEqual(prepared["input"][0], goal)
             self.assertIn("Tool output (source: r1):", prepared["input"][2]["output"])
-            self.assertEqual(candidates, [])
             self.assertEqual(self.context.by_token(self.state["token"])["counter"], 1)
             self.assertEqual(self.context.context_item("local", "t", goal), goal)
         self.assertEqual(items, [goal, call, output])
-
-    async def test_candidates_use_unmarked_original_token_threshold(self):
-        items = []
-        for number, tokens in enumerate([2047, 2048, 2049], 1):
-            original = " x" * tokens
-            self.assertEqual(text_tokens(original), tokens)
-            items.extend(
-                [
-                    {"type": "function_call", "call_id": str(number), "name": "read"},
-                    {"type": "function_call_output", "call_id": str(number), "output": original},
-                ]
-            )
-        _, candidates = self.context.prepare_input(self.state, {"input": items}, "turn-a")
-        self.assertEqual([c["source_id"] for c in candidates], ["r2", "r3"])
 
     async def test_stream_is_forwarded_before_completion_without_content_type(self):
         release = asyncio.Event()
@@ -772,176 +745,3 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         await self.context.upstream_changed(self.state, "old-turn", {"statusCode": 502})
         self.assertEqual(sessions.retrying_turns, {})
         self.assertFalse(self.context.service.events.history)
-
-    async def test_compaction_exposes_original_while_running_and_both_results_afterward(self):
-        release = asyncio.Event()
-        serving = asyncio.Event()
-        self.context.service.events = SimpleNamespace(publish=AsyncMock())
-        original = "Original tool evidence.\n" * 1024
-        payload, candidates = self.context.prepare_input(
-            self.state,
-            {
-                "input": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call-a",
-                        "name": "read",
-                        "arguments": "{}",
-                    },
-                    {"type": "function_call_output", "call_id": "call-a", "output": original},
-                ]
-            },
-            "turn-a",
-        )
-        decision = {"r1": {"mode": "summary", "text": "Retained tool evidence."}}
-
-        class Stream(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                serving.set()
-                await release.wait()
-                for event in [
-                    {"type": "response.output_text.delta", "delta": json.dumps(decision)},
-                    {"type": "response.completed", "response": {"usage": {}}},
-                ]:
-                    yield ("data: " + json.dumps(event) + "\n\n").encode()
-
-        self.context.http = httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Stream()))
-        )
-        task = asyncio.create_task(
-            self.context.compact(
-                self.state, payload, candidates, {}, "https://upstream.example", "turn-a"
-            )
-        )
-        await asyncio.wait_for(serving.wait(), timeout=1)
-        started = self.context.service.events.publish.await_args_list[0].args[2]["item"]
-        self.assertEqual(started["results"][0]["call"], payload["input"][0])
-        self.assertEqual(started["results"][0]["original"]["output"], original)
-        self.assertNotIn("projected", started["results"][0])
-        turns = [{"id": "turn-a", "items": []}]
-        self.context.annotate("local", "t", turns)
-        self.assertEqual(turns[0]["items"][0], started)
-
-        release.set()
-        projected = await asyncio.wait_for(task, timeout=1)
-        completed = self.context.service.events.publish.await_args_list[-1].args[2]["item"]
-        result = completed["results"][0]
-        self.assertEqual(result["call"], payload["input"][0])
-        self.assertEqual(result["original"]["output"], original)
-        self.assertEqual(result["outcome"], "compacted")
-        self.assertEqual(result["projected"], projected["input"][-1])
-        self.assertIn("Retained tool evidence.", result["projected"]["output"])
-        turns = [{"id": "turn-a", "items": []}]
-        self.context.annotate("local", "t", turns)
-        self.assertEqual(turns[0]["items"][0], completed)
-
-    async def test_failed_compaction_keeps_original_without_projected_result(self):
-        self.context.service.events = SimpleNamespace(publish=AsyncMock())
-        original = "Original evidence.\n" * 1024
-        payload, candidates = self.context.prepare_input(
-            self.state,
-            {
-                "input": [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": "call-a",
-                        "name": "read",
-                        "input": "read()",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": "call-a",
-                        "output": [{"type": "input_text", "text": original}],
-                    },
-                ]
-            },
-            "turn-a",
-        )
-        self.context.http = httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(503))
-        )
-        await self.context.compact(
-            self.state, payload, candidates, {}, "https://upstream.example", "turn-a"
-        )
-        completed = self.context.service.events.publish.await_args_list[-1].args[2]["item"]
-        self.assertEqual(completed["status"], "failed")
-        self.assertEqual(completed["results"][0]["call"]["input"], "read()")
-        self.assertEqual(completed["results"][0]["original"]["output"][0]["text"], original)
-        self.assertNotIn("projected", completed["results"][0])
-        self.assertEqual(completed["results"][0]["outcome"], "fallback_failed")
-
-    async def test_keep_growth_and_failure_expose_only_original(self):
-        self.context.service.events = SimpleNamespace(publish=AsyncMock())
-        items = []
-        for number in range(1, 6):
-            items.extend(
-                [
-                    {"type": "function_call", "call_id": str(number), "name": "read"},
-                    {"type": "function_call_output", "call_id": str(number), "output": " x" * 2048},
-                ]
-            )
-        payload, candidates = self.context.prepare_input(self.state, {"input": items}, "turn-a")
-        decision = {
-            "r1": {"mode": "keep"},
-            "r2": {"mode": "summary", "text": " y" * 4096},
-            "r3": {"mode": "extract", "spans": [["missing", "anchor"]]},
-            "r5": {"mode": "summary", "text": "x"},
-        }
-
-        def respond(request):
-            self.assertEqual(request.headers["content-encoding"], "zstd")
-            decoded = zstandard.ZstdDecompressor().decompress(request.content)
-            self.assertLess(len(request.content), len(decoded))
-            query = json.loads(decoded)
-            self.assertIn(
-                "Retain facts found in that return only", query["input"][-2]["content"][0]["text"]
-            )
-            self.assertEqual(
-                json.loads(query["input"][-1]["content"][0]["text"]), ["r1", "r2", "r3", "r4", "r5"]
-            )
-            events = [
-                {"type": "response.output_text.delta", "delta": json.dumps(decision)},
-                {"type": "response.completed", "response": {"usage": {}}},
-            ]
-            return httpx.Response(
-                200, content="".join("data: " + json.dumps(e) + "\n\n" for e in events)
-            )
-
-        self.context.http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-        projected = await self.context.compact(
-            self.state,
-            payload,
-            candidates,
-            {"content-encoding": "zstd"},
-            "https://upstream.example",
-            "turn-a",
-        )
-        row = self.database.connection.execute("SELECT * FROM upstream_requests").fetchone()
-        self.assertEqual(
-            (row["kind"], row["thread"], row["turn_id"]), ("tool_compaction", "t", "turn-a")
-        )
-        self.assertEqual(row["status_code"], 200)
-        completed = self.context.service.events.publish.await_args_list[-1].args[2]["item"]
-        self.assertEqual(
-            [r["outcome"] for r in completed["results"]],
-            ["keep", "fallback_growth", "fallback_failed", "fallback_failed", "compacted"],
-        )
-        for result in completed["results"][:4]:
-            self.assertNotIn("projected", result)
-        for original, retained in zip(payload["input"][:8], projected["input"][:8]):
-            self.assertEqual(original, retained)
-        self.assertEqual(completed["results"][-1]["projected"], projected["input"][-1])
-        turns = [{"id": "turn-a", "items": []}]
-        self.context.annotate("local", "t", turns)
-        self.assertEqual(turns[0]["items"][0], completed)
-
-
-class ToolCallProjectionTests(unittest.TestCase):
-    def test_growth_including_labels_returns_marked_original(self):
-        original = {"output": " x" * 2048}
-        decision = {"mode": "summary", "text": " x" * 2040}
-        self.assertLess(text_tokens(decision["text"]), text_tokens(original["output"]))
-        projected, diagnostic = apply_decision(original, "r1", decision)
-        self.assertEqual(projected, format_tool_output(original, "r1"))
-        self.assertEqual(diagnostic["type"], "token_growth")
-        self.assertGreater(diagnostic["projected_tokens"], diagnostic["original_tokens"])

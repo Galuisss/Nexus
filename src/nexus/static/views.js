@@ -19,7 +19,7 @@ export const isRunning = thread => statusType(thread) === 'active';
 export const isWaiting = thread => Boolean(thread?.status?.activeFlags?.some(flag => ['waitingOnApproval', 'waitingOnUserInput'].includes(flag)));
 export const statusLabel = thread => conversationStatus({ thread });
 export const isTurnRunning = turn => ['inProgress', 'active', 'running'].includes(turn.status);
-export const isCompactionRunning = (item, turnRunning) => ['contextCompaction', 'toolCallCompaction'].includes(item.type)
+export const isCompactionRunning = (item, turnRunning) => item.type === 'contextCompaction'
   && item.completedAtMs == null && (item._active ?? turnRunning);
 
 export function turnDuration(turn, now = Date.now()) {
@@ -214,34 +214,6 @@ function toolCards(item, title, input, output) {
   const content = toolCard(`${item.id}:call`, t("工具调用"), input)
     + (output === undefined ? '' : toolCard(`${item.id}:result`, t("工具返回"), toolResult(output)));
   return toolItem(item, title, 'terminal', content, { cards: true });
-}
-
-function compactionStatus(item, running, outcome) {
-  const end = running ? Date.now() : item.completedAtMs;
-  const duration = item.startedAtMs == null || end == null ? null : Math.max(0, end - item.startedAtMs);
-  const timer = duration == null ? '' : `<span class="compaction-duration"${running ? ` data-started-at="${item.startedAtMs}"` : ''}>· ${formatDuration(duration)}</span>`;
-  const label = running ? t("压缩中")
-    : outcome === 'fallback_growth' ? t("压缩后更长，保留原文")
-    : item.status === 'interrupted' ? t("压缩已中断，保留原文")
-    : outcome === 'fallback_failed' || item.status === 'failed' ? t("压缩失败，保留原文")
-    : outcome === 'keep' ? t("保留原文") : t("已压缩");
-  return `<span class="tool-compaction-status" role="status"><span>${label}</span>${timer}</span>`;
-}
-
-function compactionTools(item, running) {
-  return (item.results || []).map(result => {
-    const status = compactionStatus(item, running, result.outcome);
-    const call = result.call || {};
-    const id = `${item.id}:${result.sourceId}`;
-    const title = [call.namespace, call.name, result.sourceId].filter(Boolean).join(' · ');
-    let content = toolCard(`${id}:call`, t("工具调用"), call.arguments ?? call.input);
-    for (const [field, label] of [['original', t("原始返回")], ['projected', t("压缩后返回")]]) {
-      if (result[field] == null) continue;
-      const output = result[field].output;
-      content += toolCard(`${id}:${field}`, label, typeof output === 'string' ? output : output.map(block => block.text).join('\n'));
-    }
-    return toolItem({ ...item, id, _active: running }, title, 'terminal', content, { cards: true, status });
-  }).join('');
 }
 
 function agentLink(id, agents, path) {
@@ -443,10 +415,6 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
     case 'enteredReviewMode':
     case 'exitedReviewMode':
       return `<div class="tool-item"><summary>${icon('check', 'tool-icon')}<span>${h({ enteredReviewMode: t("已开始代码审查"), exitedReviewMode: t("代码审查已结束") }[item.type])}</span></summary></div>`;
-    case 'toolCallCompaction': {
-      const running = isCompactionRunning(item, turnRunning);
-      return compactionTools(item, running) || toolItem({ ...item, _active: running }, t("工具调用"), 'terminal', '', { status: compactionStatus(item, running) });
-    }
     case 'contextCompaction': {
       const running = isCompactionRunning(item, turnRunning);
       const end = running ? Date.now() : item.completedAtMs;

@@ -9,7 +9,6 @@ import * as view from './views.js';
 import * as composer from './composer.js';
 import { GoalPanel } from './goals.js';
 import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js';
-import { toolCompactControl } from './features.js';
 import { bindScrollTopLoad } from './scroll-older.js';
 
 const $ = id => document.getElementById(`side-${id}`);
@@ -572,7 +571,6 @@ export class SidePanel {
     setSettingsDisabled($('effort'), !this.id || this.conversation.loading || Boolean(this.deleting), this.settingsSaving);
     composer.renderSpeedControl($('fast'), models, settings.model, settings.serviceTier);
     setSettingsDisabled($('fast'), !this.id || Boolean(this.deleting), this.settingsSaving);
-    toolCompactControl($('tool-compact'), settings, !this.id || Boolean(this.deleting), this.settingsSaving);
     $('agent-limit-value').textContent = composer.agentLimitLabel(settings);
     $('handoff').hidden = settings.agentControl?.phase !== 'draining';
     setSettingsDisabled($('handoff'), Boolean(settings.agentControl?.handoffComplete), this.settingsSaving);
@@ -671,7 +669,6 @@ export class SidePanel {
     $('model').addEventListener('change', this.run(() => this.patch({ model: $('model').value })));
     $('effort').addEventListener('change', this.run(() => this.patch({ effort: $('effort').value })));
     $('fast').addEventListener('click', this.run(() => this.patch({ serviceTier: composer.nextSpeedTier(this.models(), this.settings.model, this.settings.serviceTier) })));
-    $('tool-compact').addEventListener('click', this.run(() => this.patch({ toolCallCompact: !this.settings.toolCallCompact })));
     $('handoff').addEventListener('click', this.run(() => this.patch({ completeHandoff: true })));
     composer.bindOptions($('options-menu'), $('options'));
     $('agent-limit').addEventListener('click', () => {

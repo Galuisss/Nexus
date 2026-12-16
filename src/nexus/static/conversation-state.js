@@ -40,7 +40,7 @@ export function mergeTurn(existing, snapshot) {
       return JSON.stringify(merged) === JSON.stringify(old) ? old : merged;
     }
     const merged = { ...old, ...item };
-    if (['contextCompaction', 'toolCallCompaction'].includes(item.type) && item.completedAtMs != null) merged._active = false;
+    if (item.type === 'contextCompaction' && item.completedAtMs != null) merged._active = false;
     for (const field of ['text', 'aggregatedOutput']) {
       if (old[field]?.length > (item[field]?.length || 0)) merged[field] = old[field];
     }

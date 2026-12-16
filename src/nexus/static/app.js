@@ -9,7 +9,7 @@ import { ConversationActions, draftStorageKey, setQuestionBusy, bindQuestionInpu
 import * as composer from './composer.js';
 import { GoalPanel } from './goals.js';
 import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled, setSelectLoader } from './select.js';
-import { featuresPanel, bindFeatures, toolCompactControl } from './features.js';
+import { featuresPanel, bindFeatures } from './features.js';
 import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js';
 import { FileBrowser } from './file-browser.js';
 import { setupFileDownloads } from './files.js';
@@ -502,7 +502,6 @@ function renderSessionControls() {
   setSettingsDisabled($('composer-ultra'), conversation.loading || !state.currentModels.length, state.settingsSaving);
   composer.renderSpeedControl($('composer-fast'), state.currentModels, model, state.settings.serviceTier);
   setSettingsDisabled($('composer-fast'), false, state.settingsSaving);
-  toolCompactControl($('composer-tool-compact'), state.settings, conversation.loading || !state.selected, state.settingsSaving);
   $('composer-agent-limit-value').textContent = composer.agentLimitLabel(state.settings);
   $('composer-handoff').hidden = state.settings.agentControl?.phase !== 'draining';
   setSettingsDisabled($('composer-handoff'), Boolean(state.settings.agentControl?.handoffComplete) || Boolean(state.detail?.source?.subAgent), state.settingsSaving);
@@ -1983,7 +1982,6 @@ $('composer-model').addEventListener('change', run(setModel));
 $('composer-effort').addEventListener('change', run(setEffort));
 $('composer-ultra').addEventListener('click', run(toggleUltra));
 $('composer-fast').addEventListener('click', run(toggleFast));
-$('composer-tool-compact').addEventListener('click', run(() => patchSettings({ toolCallCompact: !state.settings.toolCallCompact })));
 $('composer-agent-limit').addEventListener('click', agentLimitModal);
 $('composer-handoff').addEventListener('click', run(() => patchSettings({ completeHandoff: true })));
 composer.bindOptions($('composer-options-menu'), $('composer-options'));

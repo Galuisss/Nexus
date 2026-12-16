@@ -361,11 +361,7 @@ class SessionService:
             return
         thread_id = params.get("threadId") or params.get("thread", {}).get("id")
         key = (machine_id, thread_id)
-        if method in {
-            "thread/reverted",
-            "item/started",
-            "turn/completed",
-        } and self.tool_context.has_thread(machine_id, thread_id):
+        if method == "thread/reverted" and self.tool_context.has_thread(machine_id, thread_id):
             await self.database.run(self.tool_context.native_event, machine_id, method, params)
         if method == "rawResponseItem/completed":
             item = params["item"]
@@ -1837,9 +1833,6 @@ class SessionService:
             await self.database.run_read(
                 self.records.annotate, machine_id, thread_id, result["data"]
             )
-            await self.database.run_read(
-                self.tool_context.annotate, machine_id, thread_id, result["data"]
-            )
             return {"thread": thread_summary, **result}
         summary = await self.read_thread(machine_id, thread_id)
         # A broadcast thread/started doesn't subscribe us to scoped items.
@@ -1865,9 +1858,6 @@ class SessionService:
         result = self.sides.visible(machine_id, thread_id, result)
         await self.database.run_read(
             self.records.annotate, machine_id, thread_id, result.get("data", [])
-        )
-        await self.database.run_read(
-            self.tool_context.annotate, machine_id, thread_id, result.get("data", [])
         )
         return {"thread": summary["thread"], **result}
 
@@ -2025,9 +2015,6 @@ class SessionService:
             await self.database.run_read(
                 self.records.annotate, machine_id, thread_id, snapshot["data"]
             )
-            await self.database.run_read(
-                self.tool_context.annotate, machine_id, thread_id, snapshot["data"]
-            )
         return snapshot
 
     async def snapshot(
@@ -2117,9 +2104,6 @@ class SessionService:
             )
             await self.database.run_read(
                 self.records.annotate, machine_id, thread_id, assembled["data"]
-            )
-            await self.database.run_read(
-                self.tool_context.annotate, machine_id, thread_id, assembled["data"]
             )
             raw_snapshot["data"] = assembled["data"]
             raw_snapshot["nextCursor"] = assembled["nextCursor"]
@@ -2276,13 +2260,9 @@ class SessionService:
                 return {**state, "appliesTo": "whenIdle"}
         if "toolCallId" in settings:
             raise NexusError("工具调用编号在会话创建时确定", status_code=409)
-        if "toolCallCompact" in settings:
-            tool_settings = await self.tool_context.set_compact(
-                machine_id, thread_id, settings.pop("toolCallCompact")
-            )
-            previous["settings"].update(tool_settings)
-            if not settings:
-                return {**previous, "appliesTo": "activeTurn"}
+        settings.pop("toolCallCompact", None)
+        if not settings:
+            return {**previous, "appliesTo": "activeTurn"}
         params = {}
         if (
             save_defaults

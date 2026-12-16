@@ -1,7 +1,6 @@
 import { setFeedback } from './feedback.js';
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { setSettingsDisabled } from './select.js';
 
 export function featuresPanel(features = {}) {
   return `<label class="switch-field"><span><strong data-i18n="工具调用编号">${t("工具调用编号")}</strong></span><input type="checkbox" role="switch" id="feature-tool-call-id" aria-label="${t("工具调用编号")}" data-i18n-aria-label="工具调用编号" ${features.toolCallId ? 'checked' : ''}><span class="switch-track" aria-hidden="true"></span></label>`;
@@ -39,14 +38,4 @@ export function bindFeatures(config) {
     config.features = features;
     if (control.isConnected && !saving) control.checked = features.toolCallId;
   }).catch(failure => { if (!touched) showError(failure); });
-}
-
-export function toolCompactControl(control, settings, unavailable, saving) {
-  control.hidden = !settings.toolCallId;
-  control.classList.toggle('enabled', Boolean(settings.toolCallCompact));
-  control.setAttribute('aria-pressed', String(Boolean(settings.toolCallCompact)));
-  control.setAttribute('aria-checked', String(Boolean(settings.toolCallCompact)));
-  const value = control.querySelector('[data-compact-value]');
-  if (value) value.textContent = settings.toolCallCompact ? t("开启") : t("已关闭");
-  setSettingsDisabled(control, unavailable, saving);
 }

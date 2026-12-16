@@ -1,6 +1,5 @@
-"""Whole-return retention, exact inclusive anchors, and append-only originals."""
+"""Tool-return labeling, exact inclusive anchors, and append-only originals."""
 
-import json
 from copy import copy
 
 import tiktoken
@@ -86,73 +85,6 @@ def locate_spans(raw, anchors):
     return ranges, None
 
 
-def parse_decisions(reply, source_ids):
-    """Return normalized decisions and diagnostics; invalid entries keep raw."""
-    ids = list(source_ids)
-    decisions = {sid: {"mode": "keep"} for sid in ids}
-    diagnostics = []
-
-    def unique_object(pairs):
-        value = {}
-        for key, entry in pairs:
-            if key in value:
-                raise ValueError(f"Duplicate JSON key: {key}")
-            value[key] = entry
-        return value
-
-    try:
-        plan = (
-            json.loads(reply, object_pairs_hook=unique_object) if isinstance(reply, str) else reply
-        )
-    except (ValueError, TypeError) as exc:
-        return decisions, [{"type": "invalid_json", "detail": str(exc), "fallback_sources": ids}]
-    if not isinstance(plan, dict):
-        return decisions, [{"type": "invalid_plan", "fallback_sources": ids}]
-    for sid in plan.keys() - set(ids):
-        diagnostics.append({"type": "unknown_source_id", "source_id": sid})
-    for sid in ids:
-        value = plan.get(sid)
-        if (
-            not isinstance(value, dict)
-            or not isinstance(value.get("mode"), str)
-            or value["mode"] not in {"keep", "extract", "summary"}
-        ):
-            diagnostics.append(
-                {"type": "missing_or_invalid_decision", "source_id": sid, "fallback": "keep"}
-            )
-            continue
-        mode = value["mode"]
-        if mode == "extract" and (not isinstance(value.get("spans"), list) or not value["spans"]):
-            diagnostics.append({"type": "invalid_extract", "source_id": sid, "fallback": "keep"})
-        elif mode == "summary" and not isinstance(value.get("text"), str):
-            diagnostics.append({"type": "invalid_summary", "source_id": sid, "fallback": "keep"})
-        else:
-            decisions[sid] = (
-                {"mode": "keep"}
-                if mode == "keep"
-                else {"mode": "extract", "spans": value["spans"]}
-                if mode == "extract"
-                else {"mode": "summary", "text": value["text"]}
-            )
-    return decisions, diagnostics
-
-
-def _replace_text(item, retained):
-    changed = copy(item)
-    if isinstance(item["output"], str):
-        changed["output"] = retained
-        return changed
-    output, first = [], True
-    for block in item["output"]:
-        if block.get("type") == "input_text":
-            output.append({**block, "text": retained if first else ""})
-            first = False
-        else:
-            output.append(block)
-    changed["output"] = output
-    return changed
-
-
 def format_tool_output(item, source_id):
     """Label a return while preserving its original text and media blocks."""
     marker = f"Tool output (source: {source_id}):\n"
@@ -170,38 +102,3 @@ def format_tool_output(item, source_id):
     else:
         changed["output"] = [{"type": "input_text", "text": marker}]
     return changed
-
-
-def apply_decision(original, source_id, decision):
-    """Project one archived native output; an invalid selection keeps its body."""
-    marked = format_tool_output(original, source_id)
-    if not text_projection_supported(original):
-        return marked, None
-    raw = text_body(original)
-    mode = decision.get("mode", "keep")
-    if mode == "extract":
-        ranges, diagnostic = locate_spans(raw, decision.get("spans"))
-        if diagnostic:
-            return marked, diagnostic
-        retained = render_ranges(raw, ranges)
-        label = "Extracted"
-    elif mode == "summary":
-        retained = decision["text"]
-        label = "Summarized"
-    else:
-        return marked, None
-    if retained == raw:
-        return marked, None
-    body = (
-        f"Tool output (source: {source_id}):\n{label} tool output (source: {source_id}):\n"
-        + retained
-    )
-    original_tokens = text_tokens(text_body(marked))
-    projected_tokens = text_tokens(body)
-    if projected_tokens > original_tokens:
-        return marked, {
-            "type": "token_growth",
-            "original_tokens": original_tokens,
-            "projected_tokens": projected_tokens,
-        }
-    return _replace_text(original, body), None

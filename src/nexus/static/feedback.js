@@ -110,11 +110,11 @@ export function activityLabel(context) {
   const turn = [...(context.turns || [])].reverse().find(turnRunning);
   const item = [...(turn?.items || [])].reverse().find(item => item._active
     ?? (['inProgress', 'running'].includes(item.status)
-      || (['contextCompaction', 'toolCallCompaction'].includes(item.type) && item.completedAtMs == null)));
+      || (item.type === 'contextCompaction' && item.completedAtMs == null)));
   if (!item) return t('正在处理');
   const label = ({
     reasoning: '思考中', agentMessage: '正在回复', contextCompaction: '正在压缩上下文',
-    toolCallCompaction: '正在压缩工具返回', commandExecution: '正在执行命令',
+    commandExecution: '正在执行命令',
     fileChange: '正在修改文件', webSearch: '正在搜索网页',
     imageView: '正在查看图片', imageGeneration: '正在生成图片',
   })[item.type];

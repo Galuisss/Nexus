@@ -5,7 +5,7 @@ import { icon } from './icons.js';
 import { mountVisualizations, patchVisualizationMarkdown } from './visualizations.js';
 import { mountMermaid, preserveMermaid } from './mermaid.js';
 
-const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'functionCall', 'functionCallOutput', 'toolCallCompaction', 'webSearch', 'imageView', 'imageGeneration', 'collabAgentToolCall', 'collabToolCall']);
+const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'functionCall', 'functionCallOutput', 'webSearch', 'imageView', 'imageGeneration', 'collabAgentToolCall', 'collabToolCall']);
 const hoverActions = matchMedia('(hover: hover)');
 
 let gesture;
@@ -265,7 +265,7 @@ export class ConversationRenderer {
       rendered.item = item;
       rendered.signature = signature;
       updated = true;
-      if (['contextCompaction', 'toolCallCompaction'].includes(item.type) && item.completedAtMs == null) {
+      if (item.type === 'contextCompaction' && item.completedAtMs == null) {
         this.hasCompactionTimers = true;
       }
       if (questionPending) this.hasQuestions = true;

@@ -1,4 +1,4 @@
-"""Per-conversation tool IDs and compacting on the native Responses request path."""
+"""Per-conversation tool IDs on the native Responses request path."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections import defaultdict
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from functools import wraps
 from uuid import uuid4
@@ -20,18 +20,10 @@ from starlette.responses import Response, StreamingResponse
 
 from .errors import NexusError
 from .network import REVERSE_PORT
-from .tool_call_prompts import (
-    MODE_RULES,
-    PROMPT_VERSION,
-    READ_ORIGINAL_TOOL,
-    RETENTION_POLICY,
-    compression_control,
-)
+from .tool_call_prompts import MODE_RULES, PROMPT_VERSION, READ_ORIGINAL_TOOL
 from .tool_call_protocol import (
-    apply_decision,
     format_tool_output,
     locate_spans,
-    parse_decisions,
     render_ranges,
     text_body,
     text_projection_supported,
@@ -42,7 +34,6 @@ from .upstream import UpstreamHTTPClient, upstream_error
 logger = logging.getLogger(__name__)
 CALLS = {"function_call", "custom_tool_call"}
 OUTPUTS = {"function_call_output", "custom_tool_call_output"}
-MIN_TOKENS = 2048
 
 
 def encode(value):
@@ -128,16 +119,6 @@ class ToolContext:
             for column in ("ended_at", "duration_ms"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE upstream_requests ADD COLUMN {column} REAL")
-            self.db.execute(
-                "UPDATE tool_context_compactions SET item=json_set(item,'$.status','interrupted','$.completedAtMs',?) WHERE json_extract(item,'$.status')='inProgress'",
-                (int(time.time() * 1000),),
-            )
-            self._compaction_threads = {
-                (row["machine"], row["thread"])
-                for row in self.db.execute(
-                    "SELECT DISTINCT machine, thread FROM tool_context_compactions"
-                )
-            }
             self._known_threads = {
                 (row["machine"], row["thread"])
                 for row in self.db.execute(
@@ -189,15 +170,14 @@ class ToolContext:
 
     def settings(self, machine, thread):
         state = self.thread(machine, thread)
-        return {"toolCallId": bool(state), "toolCallCompact": bool(state and state["compact"])}
+        return {"toolCallId": bool(state)}
 
     def create(self, machine, meta, parent=None, thread=None):
         token = uuid4().hex
-        compact = bool(self.service.store.data.get("toolCallCompactDefault", False))
         with self.lock, self.db:
             self.db.execute(
-                "INSERT INTO tool_context_threads(token,machine,thread,parent,compact,meta) VALUES (?,?,?,?,?,?)",
-                (token, machine, thread, parent, int(compact), encode(meta)),
+                "INSERT INTO tool_context_threads(token,machine,thread,parent,compact,meta) VALUES (?,?,?,?,0,?)",
+                (token, machine, thread, parent, encode(meta)),
             )
             if thread is not None:
                 self._known_threads.add((machine, thread))
@@ -311,23 +291,6 @@ class ToolContext:
             tools.append(tool)
             result["dynamicTools"] = tools
         return result
-
-    async def set_compact(self, machine, thread, value):
-        if type(value) is not bool:
-            raise NexusError("工具返回压缩必须是开关值")
-        if not await self.database.run(self.thread, machine, thread):
-            raise NexusError("此会话未启用工具调用编号", status_code=409)
-        await self.database.execute(
-            "UPDATE tool_context_threads SET compact=? WHERE machine=? AND thread=?",
-            (int(value), machine, thread),
-        )
-        self.service.store.data["toolCallCompactDefault"] = value
-        await asyncio.to_thread(self.service.store.save)
-        settings = await self.database.run(self.settings, machine, thread)
-        await self.service.events.publish(
-            machine, "thread/settings/updated", {"threadId": thread, "threadSettings": settings}
-        )
-        return settings
 
     def find_call(self, token, call_id):
         with self.database.reader() as conn:
@@ -542,7 +505,6 @@ class ToolContext:
                 "UPDATE tool_context_calls SET refetch=1 WHERE token=? AND call_id=?",
                 [(token, call_id) for call_id in refetch_ids],
             )
-        candidates = []
         output_updates = []
         for index, item in enumerate(items):
             if not is_tool_output(item):
@@ -558,12 +520,6 @@ class ToolContext:
                 row["original"] = orig_enc
                 row["projected"] = proj_enc
                 output_updates.append((orig_enc, proj_enc, token, item["call_id"]))
-                if (
-                    not row["refetch"]
-                    and text_projection_supported(item)
-                    and text_tokens(text_body(item)) >= MIN_TOKENS
-                ):
-                    candidates.append({"source_id": sid, "item_index": index, "original": item})
                 items[index] = marked
             else:
                 items[index] = json.loads(row["projected"])
@@ -595,10 +551,7 @@ class ToolContext:
             ):
                 position += 1
             items.insert(position, checkpoint)
-            for candidate in candidates:
-                if candidate["item_index"] >= position:
-                    candidate["item_index"] += 1
-        return {**payload, "input": items}, candidates
+        return {**payload, "input": items}
 
     async def read_original(self, machine, params):
         return await self.database.run(self._read_original, machine, params)
@@ -676,90 +629,22 @@ class ToolContext:
         }
 
     def native_event(self, machine, method, params):
-        if method not in {"thread/reverted", "item/started", "turn/completed"}:
+        if method != "thread/reverted":
             return
         thread = params.get("threadId") or params.get("thread", {}).get("id")
         if not self.thread(machine, thread):
             return
-        if method == "thread/reverted":
-            with self.lock, self.db:
-                self.db.execute(
-                    "UPDATE tool_context_threads SET rebase=1 WHERE machine=? AND thread=?",
-                    (machine, thread),
-                )
-        if method == "item/started" and params.get("item", {}).get("type") != "toolCallCompaction":
-            with self.lock, self.db:
-                self.db.execute(
-                    "UPDATE tool_context_compactions SET before_item=? WHERE machine=? AND thread=? AND turn_id=? AND before_item IS NULL AND json_extract(item,'$.completedAtMs') IS NOT NULL",
-                    (params["item"]["id"], machine, thread, params["turnId"]),
-                )
-        if method == "turn/completed":
-            self.annotate(machine, thread, [params["turn"]])
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE tool_context_threads SET rebase=1 WHERE machine=? AND thread=?",
+                (machine, thread),
+            )
 
     def context_item(self, machine, thread, item):
         if is_tool_output(item) and (state := self.thread(machine, thread)):
             if (row := self.find_call(state["token"], item["call_id"])) and row["projected"]:
                 return json.loads(row["projected"])
         return item
-
-    def annotate(self, machine, thread, turns):
-        if (machine, thread) not in self._compaction_threads:
-            return
-        state = self.thread(machine, thread)
-        with self.database.reader() as conn:
-            rows = conn.execute(
-                "SELECT * FROM tool_context_compactions WHERE machine=? AND thread=? ORDER BY rowid",
-                (machine, thread),
-            ).fetchall()
-        for turn in turns:
-            items = turn.get("items", [])
-            ids = {i["id"] for i in items}
-            for row in rows:
-                if row["turn_id"] != turn["id"] or row["id"] in ids:
-                    continue
-                index = next(
-                    (n for n, item in enumerate(items) if item["id"] == row["before_item"]),
-                    len(items),
-                )
-                items.insert(index, self.compaction_item(state, json.loads(row["item"])))
-
-    def compaction_item(self, state, item):
-        sources = item["sources"]
-        with self.database.reader() as conn:
-            rows = conn.execute(
-                f"SELECT ordinal,item,original,projected FROM tool_context_calls WHERE token=? AND ordinal IN ({','.join('?' for _ in sources)})",
-                (state["token"], *(int(sid.removeprefix("r")) for sid in sources)),
-            ).fetchall()
-        calls = {f"r{row['ordinal']}": row for row in rows}
-        results = []
-        for sid in sources:
-            row = calls.get(sid)
-            if row is None:
-                continue
-            original = json.loads(row["original"])
-            result = {"sourceId": sid, "call": json.loads(row["item"]), "original": original}
-            if item["status"] in {"failed", "interrupted"}:
-                result["outcome"] = "fallback_failed"
-            elif item["status"] == "completed":
-                projected = json.loads(row["projected"])
-                outcome = item.get("outcomes", {}).get(sid)
-                if outcome is None:
-                    failed = any(
-                        d.get("source_id") == sid or sid in d.get("fallback_sources", [])
-                        for d in item.get("diagnostics", [])
-                    )
-                    outcome = (
-                        "fallback_failed"
-                        if failed
-                        else "keep"
-                        if projected == format_tool_output(original, sid)
-                        else "compacted"
-                    )
-                result["outcome"] = outcome
-                if outcome == "compacted":
-                    result["projected"] = projected
-            results.append(result)
-        return {**item, "results": results}
 
     def start_request(self, state, turn_id, kind, model, body_bytes, encoded_bytes, encoding):
         with self.lock, self.db:
@@ -821,133 +706,6 @@ class ToolContext:
             async with self.http.stream(method, url, headers=headers, content=body) as response:
                 result["status_code"] = response.status_code
                 yield response
-
-    async def response_events(self, state, payload, headers, url, turn_id, connection=None):
-        if connection is not None:
-            async with aclosing(
-                connection.stream(state, payload, turn_id, "tool_compaction")
-            ) as events:
-                async for event in events:
-                    yield event
-            return
-        async with self.upstream_request(
-            state,
-            turn_id,
-            "tool_compaction",
-            "POST",
-            url,
-            headers,
-            encode(payload).encode(),
-            payload.get("model"),
-        ) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if line.startswith("data: ") and line[6:] != "[DONE]":
-                    yield json.loads(line[6:])
-
-    async def compact(self, state, payload, candidates, headers, url, turn_id, connection=None):
-        item = {
-            "id": f"tool-compact-{uuid4().hex}",
-            "type": "toolCallCompaction",
-            "status": "inProgress",
-            "startedAtMs": int(time.time() * 1000),
-            "sources": [c["source_id"] for c in candidates],
-        }
-        await self.database.execute(
-            "INSERT INTO tool_context_compactions(id,machine,thread,turn_id,item) VALUES (?,?,?,?,?)",
-            (item["id"], state["machine"], state["thread"], turn_id, encode(item)),
-        )
-        self._compaction_threads.add((state["machine"], state["thread"]))
-        await self.service.events.publish(
-            state["machine"],
-            "item/started",
-            {
-                "threadId": state["thread"],
-                "turnId": turn_id,
-                "item": await self.database.run(self.compaction_item, state, item),
-            },
-        )
-        control = compression_control(item["sources"])
-        policy = {
-            "role": "developer",
-            "content": [{"type": "input_text", "text": RETENTION_POLICY}],
-        }
-        query = {**payload, "input": payload["input"] + [policy, control]}
-        query.pop("generate", None)
-        parts, tool_calls = [], []
-        try:
-            async for event in self.response_events(
-                state, query, headers, url, turn_id, connection
-            ):
-                if model := payload.get("model"):
-                    await self.service.sessions.remember_model(
-                        (state["machine"], state["thread"]), model
-                    )
-                if event["type"] == "response.output_text.delta":
-                    parts.append(event["delta"])
-                elif (
-                    event["type"] == "response.output_item.done"
-                    and event["item"].get("type") in CALLS
-                ):
-                    tool_calls.append(event["item"])
-                elif event["type"] == "response.completed":
-                    item["usage"] = event["response"].get("usage", {})
-                elif event["type"] in {"response.failed", "response.incomplete", "error"}:
-                    raise RuntimeError("Tool call compaction serving failed")
-            if "usage" not in item or tool_calls:
-                raise RuntimeError("Tool call compaction did not return a completed decision")
-            decisions, diagnostics = parse_decisions("".join(parts), item["sources"])
-            projected = list(payload["input"])
-            outcomes, updates = {}, []
-            for candidate in candidates:
-                sid, index = candidate["source_id"], candidate["item_index"]
-                replacement, diagnostic = apply_decision(candidate["original"], sid, decisions[sid])
-                if diagnostic:
-                    diagnostics.append({**diagnostic, "source_id": sid})
-                projected[index] = replacement
-                failed = any(
-                    d.get("source_id") == sid or sid in d.get("fallback_sources", [])
-                    for d in diagnostics
-                )
-                outcomes[sid] = (
-                    "fallback_growth"
-                    if diagnostic and diagnostic["type"] == "token_growth"
-                    else "fallback_failed"
-                    if failed
-                    else "keep"
-                    if replacement == format_tool_output(candidate["original"], sid)
-                    else "compacted"
-                )
-                updates.append((encode(replacement), state["token"], replacement["call_id"]))
-            await self.database.executemany(
-                "UPDATE tool_context_calls SET projected=? WHERE token=? AND call_id=?", updates
-            )
-            item.update(
-                status="completed", decisions=decisions, diagnostics=diagnostics, outcomes=outcomes
-            )
-            payload = {**payload, "input": projected}
-        except asyncio.CancelledError:
-            item["status"] = "interrupted"
-            raise
-        except Exception as error:
-            item.update(status="failed", error=str(error))
-            logger.warning("Tool call compaction failed for %s: %s", state["thread"], error)
-        finally:
-            item["completedAtMs"] = int(time.time() * 1000)
-            await self.database.execute(
-                "UPDATE tool_context_compactions SET item=? WHERE id=?",
-                (encode(item), item["id"]),
-            )
-            await self.service.events.publish(
-                state["machine"],
-                "item/completed",
-                {
-                    "threadId": state["thread"],
-                    "turnId": turn_id,
-                    "item": await self.database.run(self.compaction_item, state, item),
-                },
-            )
-        return payload
 
     async def while_connected(self, request, operation):
         task = asyncio.ensure_future(operation)
@@ -1105,19 +863,7 @@ class ToolContext:
                 return response
         if payload is not None and suffix in {"responses", "responses/compact"}:
             async with self.serving_locks[state["token"]]:
-                payload, candidates = await self.database.run(
-                    self.prepare_input, state, payload, turn_id
-                )
-                if (
-                    suffix == "responses"
-                    and candidates
-                    and (await self.database.run_read(self.by_token, state["token"]))["compact"]
-                ):
-                    payload = await self.while_connected(
-                        request, self.compact(state, payload, candidates, headers, url, turn_id)
-                    )
-                    if payload is None:
-                        return Response(status_code=499)
+                payload = await self.database.run(self.prepare_input, state, payload, turn_id)
                 records = self.service.context_records
                 if hasattr(records, "enqueue_items"):
                     records.enqueue_items(state["machine"], payload["input"])
