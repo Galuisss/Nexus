@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import Body, FastAPI, Form, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import (
     FileResponse,
     JSONResponse,
@@ -31,7 +31,7 @@ from .context_usage import context_usage
 from .core import NexusError, SessionService
 from .developer_inputs import developer_inputs
 from .diagnostics import ClientConnectionEvent, RequestDiagnostics
-from .files import FileCreate, FileRename, TextFileEdit, file_info
+from .files import FileCreate, FileRename, TextFileEdit, file_info, parse_upload_request
 from .mcp_server import create_mcp_server
 from .messaging import bot_id
 from .network import entry_urls, https_url
@@ -456,13 +456,17 @@ def create_app(
         return await service.files.list(machine_id, path, searchTerm, mode)
 
     @app.post("/api/machines/{machine_id}/files")
-    async def upload_files(
-        machine_id: str,
-        files: list[UploadFile],
-        directory: str = Form(...),
-        overwrite: bool = Form(False),
-    ):
-        return await service.files.upload(machine_id, directory, files, overwrite)
+    async def upload_files(machine_id: str, request: Request):
+        try:
+            spool_dir = service.files.staging_root()
+        except OSError as exc:
+            logger.exception("Failed to prepare upload staging directory")
+            raise NexusError(str(exc), status_code=500) from exc
+        form, directory, files, overwrite = await parse_upload_request(request, spool_dir)
+        try:
+            return await service.files.upload(machine_id, directory, files, overwrite)
+        finally:
+            await form.close()
 
     @app.put("/api/machines/{machine_id}/files/text")
     async def edit_text_file(machine_id: str, body: TextFileEdit):

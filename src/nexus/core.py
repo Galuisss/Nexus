@@ -93,7 +93,7 @@ class SessionService:
         self.accounts = AccountLimits(self)
         self.runtime = MachineConnections(self)
         self.history_watch = HistoryWatch(self)
-        self.files = FileTransfers(self.machine, self.rpc)
+        self.files = FileTransfers(self.machine, self.rpc, self.store.directory / "tmp")
         self.commands = CommandExecutor(self.machine)
         self.terminals = Terminals(self.machine, self.files, self.events, self.store.directory)
         self.message_history = MessageHistory(self)
@@ -119,6 +119,7 @@ class SessionService:
 
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
+        self.files.cleanup_temp_dir()
         self.database.start()
         self.monitor = LoopMonitor()
         self.monitor.start(self.loop)

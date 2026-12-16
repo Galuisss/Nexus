@@ -4,18 +4,90 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import mimetypes
 import re
 import shlex
 import shutil
 import stat
 import tempfile
+from contextlib import aclosing
 from pathlib import Path, PurePosixPath
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser, parse_options_header
+from starlette.requests import ClientDisconnect, Request
 
 from .errors import NexusError
 from .ssh import SSH_OPTIONS, ssh_target
+
+logger = logging.getLogger(__name__)
+_BOOL_ADAPTER = TypeAdapter(bool)
+_STAGING_PREFIXES = ("nexus-upload-", "nexus-transfer-", "nexus-download-")
+
+
+class _UploadMultiPartParser(MultiPartParser):
+    """Spool large multipart uploads into Nexus's staging root instead of system /tmp."""
+
+    def __init__(self, headers, stream, *, spool_dir: str | None = None, **kwargs):
+        super().__init__(headers, stream, **kwargs)
+        self._spool_dir = spool_dir
+
+    def on_headers_finished(self) -> None:
+        super().on_headers_finished()
+        upload = self._current_part.file
+        if upload is not None and self._spool_dir is not None:
+            old_file = upload.file
+            spool = tempfile.SpooledTemporaryFile(max_size=self.spool_max_size, dir=self._spool_dir)
+            upload.file = spool
+            if self._files_to_close_on_error and self._files_to_close_on_error[-1] is old_file:
+                self._files_to_close_on_error[-1] = spool
+            else:
+                self._files_to_close_on_error.append(spool)
+            old_file.close()
+
+
+async def parse_upload_request(request: Request, spool_dir: str | None = None):
+    """Parse a multipart file-upload request, spooling large files under spool_dir."""
+    content_type, _ = parse_options_header(request.headers.get("Content-Type"))
+    if content_type != b"multipart/form-data":
+        raise NexusError("请求内容有误", status_code=400)
+    try:
+        async with aclosing(request.stream()) as stream:
+            parser = _UploadMultiPartParser(request.headers, stream, spool_dir=spool_dir)
+            form = await parser.parse()
+    except MultiPartException as exc:
+        logger.warning("Upload multipart parse error: %s", exc.message)
+        raise NexusError(exc.message, status_code=400) from exc
+    except ClientDisconnect as exc:
+        logger.info("Upload client disconnected before body completed")
+        raise NexusError("已中断", status_code=400) from exc
+    except OSError as exc:
+        logger.exception("Upload spooling failed in %s", spool_dir or tempfile.gettempdir())
+        raise NexusError(str(exc), status_code=500) from exc
+
+    try:
+        directory = form.get("directory")
+        if not isinstance(directory, str) or not directory:
+            raise NexusError("请提供机器上的绝对路径", status_code=422)
+        overwrite_value = form.get("overwrite")
+        if overwrite_value is None or overwrite_value == "":
+            overwrite = False
+        elif isinstance(overwrite_value, str):
+            try:
+                overwrite = _BOOL_ADAPTER.validate_python(overwrite_value)
+            except ValidationError as exc:
+                raise NexusError("请求内容有误", status_code=422) from exc
+        else:
+            raise NexusError("请求内容有误", status_code=422)
+        uploads = [item for item in form.getlist("files") if isinstance(item, StarletteUploadFile)]
+        if not uploads:
+            raise NexusError("选择文件", status_code=422)
+        return form, directory, uploads, overwrite
+    except BaseException:
+        await form.close()
+        raise
 
 
 class TextFileEdit(BaseModel):
@@ -60,9 +132,23 @@ def file_info(path: Path, destination: str | None = None) -> dict:
 
 
 class FileTransfers:
-    def __init__(self, machine, rpc):
+    def __init__(self, machine, rpc, temp_dir: Path | None = None):
         self.machine = machine
         self.rpc = rpc
+        self.temp_dir = Path(temp_dir) if temp_dir else None
+
+    def staging_root(self) -> str | None:
+        if self.temp_dir is None:
+            return None
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        return str(self.temp_dir)
+
+    def cleanup_temp_dir(self) -> None:
+        if self.temp_dir is None or not self.temp_dir.exists():
+            return
+        for entry in self.temp_dir.iterdir():
+            if entry.name.startswith(_STAGING_PREFIXES):
+                shutil.rmtree(entry, ignore_errors=True)
 
     async def create(self, machine_id: str, request: FileCreate) -> dict:
         machine = self.machine(machine_id)
@@ -387,7 +473,9 @@ class FileTransfers:
         if not names or any(not name for name in names) or len(set(names)) != len(names):
             raise NexusError("请选择文件，且同次传输的文件名不能重复")
         try:
-            with tempfile.TemporaryDirectory(prefix="nexus-transfer-") as staging:
+            with tempfile.TemporaryDirectory(
+                prefix="nexus-transfer-", dir=self.staging_root()
+            ) as staging:
                 files = []
                 for source in sources:
                     if source_machine.get("transport") == "ssh":
@@ -433,7 +521,9 @@ class FileTransfers:
         if len(set(names)) != len(names):
             raise NexusError("同次上传的文件名不能重复")
         try:
-            with tempfile.TemporaryDirectory(prefix="nexus-upload-") as staging:
+            with tempfile.TemporaryDirectory(
+                prefix="nexus-upload-", dir=self.staging_root()
+            ) as staging:
                 await self._prepare(machine, folder, names, overwrite)
                 result = []
                 for upload, name in zip(uploads, names):
@@ -457,7 +547,9 @@ class FileTransfers:
         staging = None
         try:
             if machine.get("transport") == "ssh":
-                staging = tempfile.TemporaryDirectory(prefix="nexus-download-")
+                staging = tempfile.TemporaryDirectory(
+                    prefix="nexus-download-", dir=self.staging_root()
+                )
                 local = Path(staging.name) / source.name
                 await self._scp(
                     machine, self._remote(machine, str(source), source=True), str(local)
