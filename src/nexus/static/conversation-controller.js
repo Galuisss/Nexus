@@ -1,6 +1,6 @@
 import { errorText } from './feedback.js';
 import { api, query, threadPath } from './api.js';
-import { applyTurnEvent, mergeTurn } from './conversation-state.js';
+import { applyTurnEvent, mergeSnapshotTurns } from './conversation-state.js';
 import * as throughput from './throughput.js';
 
 const cachedFields = ['turns', 'retrying', 'compactions', 'settings', 'goal', 'goalSupported',
@@ -116,15 +116,7 @@ export class ConversationController {
       this.retrying = result.retrying ?? null;
       this.goal = result.goal ?? null;
       this.goalSupported = result.goalSupported !== false;
-      const previous = new Map(this.turns.map(turn => [turn.id, turn]));
-      const incoming = [...result.data].reverse().map(turn => mergeTurn(previous.get(turn.id), turn));
-      const incomingIds = new Set(incoming.map(turn => turn.id));
-      const retainedEarlier = result.nextCursor?.startsWith('items:')
-        ? this.turns.filter(turn => !incomingIds.has(turn.id))
-        : [];
-      const turns = [...retainedEarlier, ...incoming];
-      const keepCursor = retainedEarlier.length > 0 && this.cursor !== undefined;
-      const nextCursor = keepCursor ? this.cursor : result.nextCursor;
+      const { turns, nextCursor } = mergeSnapshotTurns(this.turns, result.data, this.cursor, result.nextCursor);
       changed = settingsChanged || retryingChanged || nextCursor !== this.cursor || turns.length !== this.turns.length
         || turns.some((turn, index) => turn !== this.turns[index]);
       this.turns = turns;

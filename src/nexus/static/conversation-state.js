@@ -1,31 +1,110 @@
 import * as throughput from './throughput.js';
 
-function mergePartialItems(existingItems, snapshotItemsList, snapshotItems) {
-  if (!existingItems.length) return snapshotItemsList;
-  const firstOverlap = existingItems.findIndex(item => snapshotItems.has(item.id));
-  if (firstOverlap === -1) return [...existingItems, ...snapshotItemsList];
-  let lastOverlap = firstOverlap;
-  for (let index = existingItems.length - 1; index >= firstOverlap; index -= 1) {
-    if (snapshotItems.has(existingItems[index].id)) { lastOverlap = index; break; }
-  }
-  return [
-    ...existingItems.slice(0, firstOverlap),
-    ...snapshotItemsList,
-    ...existingItems.slice(lastOverlap + 1),
-  ];
+function isLiveItem(item) {
+  return Boolean(item._active || ['inProgress', 'running'].includes(item.status));
 }
 
-export function mergeTurn(existing, snapshot) {
-  if (!existing) return snapshot;
+function isFinishedSnapshotItem(item) {
+  return item.completedAtMs != null
+    || ['completed', 'failed', 'declined', 'cancelled', 'interrupted'].includes(item.status);
+}
+
+function snapshotTailOverlapValid(existingItems, snapshotItemsList, existingIds, lastOverlap) {
+  const lastSnapshot = snapshotItemsList[snapshotItemsList.length - 1];
+  if (!existingIds.has(lastSnapshot.id)) return false;
+  if (snapshotItemsList.length >= 2 && !existingIds.has(snapshotItemsList[snapshotItemsList.length - 2].id)) {
+    return false;
+  }
+  if (lastSnapshot.completedAtMs != null) {
+    const trailing = existingItems.slice(lastOverlap + 1);
+    const staleByTime = trailing.some(item => !item._ephemeral && !isLiveItem(item)
+      && item.completedAtMs != null && item.completedAtMs < lastSnapshot.completedAtMs);
+    if (staleByTime) return false;
+  }
+  return true;
+}
+
+function mergePartialItems(existingItems, snapshotItemsList, snapshotItems, inProgress) {
+  if (!existingItems.length) return { items: snapshotItemsList, reset: true };
+  if (!snapshotItemsList.length) {
+    return inProgress ? { items: existingItems, reset: false } : { items: [], reset: true };
+  }
+
+  const existingIds = new Set(existingItems.map(item => item.id));
+  const hasStart = existingIds.has(snapshotItemsList[0].id);
+
+  let lastOverlap = -1;
+  for (let index = existingItems.length - 1; index >= 0; index -= 1) {
+    if (snapshotItems.has(existingItems[index].id)) {
+      lastOverlap = index;
+      break;
+    }
+  }
+
+  const trailing = lastOverlap >= 0 ? existingItems.slice(lastOverlap + 1) : [];
+  const hasCompletedTrailing = trailing.some(item => !item._ephemeral && !isLiveItem(item));
+  const tailValid = inProgress && lastOverlap >= 0
+    && snapshotTailOverlapValid(existingItems, snapshotItemsList, existingIds, lastOverlap);
+  const contiguous = hasStart && (!hasCompletedTrailing || tailValid);
+  const liveTrailing = !inProgress
+    ? (contiguous ? trailing.filter(item => item._ephemeral) : [])
+    : tailValid
+      ? trailing
+      : (contiguous || (lastOverlap >= 0 && existingIds.has(snapshotItemsList[snapshotItemsList.length - 1].id))
+        ? trailing.filter(item => isLiveItem(item) || item._ephemeral)
+        : []);
+
+  if (!contiguous) {
+    return {
+      items: liveTrailing.length ? [...snapshotItemsList, ...liveTrailing] : snapshotItemsList,
+      reset: true,
+    };
+  }
+
+  // Walk backwards from lastOverlap across snapshot/live/ephemeral items so an earlier
+  // long-running item that completed inside the snapshot window does not truncate
+  // already-loaded history between its start and the snapshot window start.
+  let windowStart = lastOverlap;
+  for (let index = lastOverlap - 1; index >= 0; index -= 1) {
+    const item = existingItems[index];
+    if (snapshotItems.has(item.id)) windowStart = index;
+    else if (!isLiveItem(item) && !item._ephemeral) break;
+  }
+
+  const earlier = existingItems.slice(0, windowStart).filter(item => !snapshotItems.has(item.id));
+  const merged = [...snapshotItemsList];
+  if (inProgress || existingItems.some(item => item._ephemeral)) {
+    const mergedIds = new Set(merged.map(item => item.id));
+    for (let index = windowStart; index <= lastOverlap; index += 1) {
+      const item = existingItems[index];
+      if (mergedIds.has(item.id) || (!inProgress && !item._ephemeral)) continue;
+      if (!isLiveItem(item) && !item._ephemeral) continue;
+      const next = existingItems.slice(index + 1, lastOverlap + 1).find(candidate => mergedIds.has(candidate.id));
+      const position = next ? merged.findIndex(candidate => candidate.id === next.id) : merged.length;
+      merged.splice(position, 0, item);
+      mergedIds.add(item.id);
+    }
+  }
+  return {
+    items: [...earlier, ...merged, ...liveTrailing],
+    reset: false,
+  };
+}
+
+function mergeTurnInternal(existing, snapshot) {
+  if (!existing) return { turn: snapshot, partialReset: Boolean(snapshot.partial) };
   const inProgress = ['inProgress', 'active'].includes(snapshot.status);
   const partial = Boolean(snapshot.partial);
   const full = !partial && (snapshot.itemsView === 'full' || (!snapshot.itemsView && !inProgress));
   const oldItems = new Map((existing.items || []).map(item => [item.id, item]));
   const snapshotItems = new Map((snapshot.items || []).map(item => [item.id, item]));
   // Summaries group items by type; only full snapshots define complete message order.
-  // Partial tail snapshots retain earlier loaded items before the window and newer live items after it.
+  // Partial tail snapshots retain contiguous earlier items before the window and live items after it.
+  const partialResult = partial
+    ? mergePartialItems(existing.items || [], snapshot.items || [], snapshotItems, inProgress)
+    : null;
   const orderedItems = partial
-    ? mergePartialItems(existing.items || [], snapshot.items || [], snapshotItems)
+    ? partialResult.items
     : full ? snapshot.items || [] : [
       ...(existing.items || []).map(item => snapshotItems.get(item.id) || item),
       ...(snapshot.items || []).filter(item => !oldItems.has(item.id)),
@@ -40,7 +119,7 @@ export function mergeTurn(existing, snapshot) {
       return JSON.stringify(merged) === JSON.stringify(old) ? old : merged;
     }
     const merged = { ...old, ...item };
-    if (item.type === 'contextCompaction' && item.completedAtMs != null) merged._active = false;
+    if (isFinishedSnapshotItem(item)) merged._active = false;
     for (const field of ['text', 'aggregatedOutput']) {
       if (old[field]?.length > (item[field]?.length || 0)) merged[field] = old[field];
     }
@@ -62,13 +141,44 @@ export function mergeTurn(existing, snapshot) {
     ...existing,
     ...snapshot,
     ...(existing.nexusTps && !Object.hasOwn(snapshot, 'nexusTps') ? { nexusTps: existing.nexusTps } : {}),
-    partial: partial ? (existing.partial ?? true) : false,
+    partial: partial ? (partialResult.reset ? true : (existing.partial ?? true)) : false,
     items,
   };
   const { items: oldItemsList, ...before } = existing;
   const { items: newItemsList, ...after } = merged;
-  return items.length === (existing.items || []).length && items.every((item, index) => item === existing.items[index])
+  const turn = items.length === (existing.items || []).length && items.every((item, index) => item === existing.items[index])
     && JSON.stringify(before) === JSON.stringify(after) ? existing : merged;
+  return { turn, partialReset: Boolean(partialResult?.reset) };
+}
+
+export function mergeTurn(existing, snapshot) {
+  return mergeTurnInternal(existing, snapshot).turn;
+}
+
+export function mergeSnapshotTurns(existingTurns, snapshotDataDesc, existingCursor, snapshotNextCursor) {
+  const previous = new Map(existingTurns.map(turn => [turn.id, turn]));
+  const snapshotAsc = [...snapshotDataDesc].reverse();
+  const mergedResults = snapshotAsc.map(turn => mergeTurnInternal(previous.get(turn.id), turn));
+  const incoming = mergedResults.map(entry => entry.turn);
+  const incomingIds = new Set(incoming.map(turn => turn.id));
+  const oldestSnapshot = snapshotAsc[0];
+  const oldestMerged = mergedResults[0];
+  const itemsCursor = Boolean(snapshotNextCursor?.startsWith('items:'));
+  const continuousPrefix = Boolean(
+    itemsCursor
+    && oldestSnapshot
+    && previous.has(oldestSnapshot.id)
+    && !oldestMerged.partialReset,
+  );
+  const retainedEarlier = continuousPrefix
+    ? existingTurns.filter(turn => !incomingIds.has(turn.id))
+    : [];
+  const turns = [...retainedEarlier, ...incoming];
+  const keepCursor = continuousPrefix && existingCursor !== undefined;
+  return {
+    turns,
+    nextCursor: keepCursor ? existingCursor : snapshotNextCursor,
+  };
 }
 
 function eventTurn(turns, turnId) {
