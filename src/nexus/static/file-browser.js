@@ -9,6 +9,7 @@ import { mountMermaid } from './mermaid.js';
 import { setupMachineFilter } from './machine-filter.js';
 import { showContextMenu } from './context-menu.js';
 import { PDFPreview } from './pdf-viewer.js';
+import { parseEmail, renderEmail } from './email-preview.js';
 
 const $ = id => document.getElementById(id);
 const imagePattern = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
@@ -248,7 +249,6 @@ export class FileBrowser {
           this.file = { ...this.file, path: replace(this.file.path), name: form.get('name') };
           $('files-preview-name').dataset.tooltip = this.file.path;
           $('files-preview-download').dataset.downloadPath = this.file.path;
-          $('files-preview-mode').hidden = !this.editable || !markdownPattern.test(this.file.name);
           if (this.editable) { this.renderText(); this.restorePosition(); }
           else this.updateEditorControls();
         }
@@ -298,6 +298,7 @@ export class FileBrowser {
         method: 'PUT', body: { path: this.file.path, content, originalContent: this.text },
       });
       this.text = content;
+      this.email = await parseEmail(this.file.name, content);
       $('files-edit-error').hidden = true;
       this.toast("文件已保存");
     } catch (error) {
@@ -552,6 +553,7 @@ export class FileBrowser {
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
     this.objectUrl = null;
     this.file = null;
+    this.email = null;
     this.text = '';
     this.draft = '';
     this.editing = false;
@@ -589,10 +591,12 @@ export class FileBrowser {
     }
     if (isPdf) return { kind: 'pdf', blob: await response.blob() };
     const bytes = await response.arrayBuffer();
+    const email = await parseEmail(file.name, bytes);
     let text;
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
-    catch { return { kind: 'download' }; }
-    return text.includes('\0') ? { kind: 'download' } : { kind: 'text', text };
+    catch { text = null; }
+    if (text?.includes('\0')) text = null;
+    return text === null && !email ? { kind: 'download' } : { kind: 'text', text, email };
   }
 
   renderPreview(file, preview, source) {
@@ -621,9 +625,10 @@ export class FileBrowser {
       this.previewReady = this.pdfPreview.ready;
       content.replaceChildren(this.pdfPreview.frame);
     } else if (preview.kind === 'text') {
-      this.text = preview.text;
-      this.editable = true;
-      $('files-preview-mode').hidden = !markdownPattern.test(file.name);
+      this.text = preview.text ?? '';
+      this.editable = preview.text !== null;
+      this.email = preview.email;
+      if (!this.editable) this.source = false;
       this.renderText();
     } else if (preview.kind === 'download') {
       this.renderDownload(errorText(preview.message));
@@ -639,11 +644,14 @@ export class FileBrowser {
   renderText() {
     this.previewReady = null;
     const content = $('files-preview-content');
-    const rendered = markdownPattern.test(this.file.name) && !this.source;
+    const isMarkdown = markdownPattern.test(this.file.name);
+    const rendered = isMarkdown && !this.source;
     const text = this.editing ? this.draft : this.text;
+    $('files-preview-mode').hidden = !this.editable || (!isMarkdown && (!this.email || this.editing));
     $('files-preview-mode').textContent = this.source ? t("预览") : this.editing ? t("编辑") : t("源码");
     $('files-preview-mode').setAttribute('aria-pressed', String(this.source));
     this.updateEditorControls();
+    if (this.email && !this.source) return renderEmail(content, this.email);
     if (this.editing && !rendered) {
       content.className = 'files-preview-content files-editing';
       content.innerHTML = `<textarea class="files-editor" aria-label="${t("文件内容")}" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" data-i18n-aria-label="文件内容"></textarea>`;

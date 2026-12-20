@@ -808,6 +808,13 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .files-markdown > :first-child { margin-top: 0; }
 .files-markdown img { max-width: 100%; }
 .files-markdown table { display: block; max-width: 100%; overflow-x: auto; }
+.files-email header { padding-bottom: 18px; margin-bottom: 20px; border-bottom: 1px solid var(--border); }
+.files-email h2 { margin: 0 0 14px; font-size: 1.25rem; font-weight: 600; }
+.files-email dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; margin: 0; font-size: .875rem; }
+.files-email dt { color: var(--muted); }
+.files-email dd { margin: 0; }
+.files-email article { line-height: 1.7; }
+.files-email article:not(.markdown) { white-space: pre-wrap; }
 .files-text { padding: 24px; background: var(--subtle); }
 .files-text pre { margin: 0; tab-size: 4; font: .8125rem/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .files-editing { display: flex; overflow: hidden; background: var(--subtle); }

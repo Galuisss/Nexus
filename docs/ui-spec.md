@@ -102,6 +102,8 @@ The text editor preserves the UTF-8 BOM and CRLF/CR line endings, retains drafts
 
 File previews reload when reopened or refreshed; active editor drafts are retained. Images are fetched and decoded before replacing the current preview.
 
+EML previews decode MIME headers, body and attachment names locally with PostalMime. They prefer plain text and fall back to sanitized HTML without remote images. UTF-8 messages retain source viewing and editing.
+
 File reading positions persist per machine and path in browser `localStorage`, including separate source and preview scroll positions and the selected mode. PDFs use locally bundled PDF.js 6.5.438 and retain their page, zoom, page offsets, rotation and sidebar view. The PDF interface follows Nexus language changes in place; the sidebar starts closed for new files. Reopening a file, reloading the page and returning from another section restore its position. Renaming files or directories moves their saved positions to the new paths. Restoration accounts for images, fonts and Mermaid rendering; user interaction takes over scrolling immediately.
 
 File downloads, including PDF viewer actions and message attachments, validate the response and hand off regular files as verified fetched Blobs (or direct attachment URLs for files over 64 MiB) to the browser's native download manager, avoiding File System Access handle state errors and zero-byte destination files.
