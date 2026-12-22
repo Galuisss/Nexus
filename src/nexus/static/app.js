@@ -149,7 +149,7 @@ const groupChat = new GroupChat({
 setupTextContextMenu(toast);
 
 function showSessions({ updateHash = true } = {}) {
-  fileBrowser.rememberPosition();
+  fileBrowser.hide();
   state.section = 'sessions';
   state.filesFromSession = false;
   terminalBrowser.hide();
@@ -189,7 +189,7 @@ async function openFiles(route = {}) {
 }
 
 async function openTerminals(id) {
-  fileBrowser.rememberPosition();
+  fileBrowser.hide();
   saveDraft();
   closeSelectMenu();
   state.section = 'terminals';
@@ -207,7 +207,7 @@ async function openTerminals(id) {
 }
 
 async function openGroups(name) {
-  fileBrowser.rememberPosition();
+  fileBrowser.hide();
   saveDraft();
   closeSelectMenu();
   state.section = 'groups';

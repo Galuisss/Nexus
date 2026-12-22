@@ -100,7 +100,7 @@ Each machine retains a navigation history of directories and open files. Local f
 
 The text editor preserves the UTF-8 BOM and CRLF/CR line endings, retains drafts on errors and while switching to sessions, and confirms before discarding unsaved changes.
 
-File previews reload when reopened or refreshed; active editor drafts are retained. Images are fetched and decoded before replacing the current preview.
+File previews reload when reopened or refreshed; active editor drafts are retained. Images are fetched and decoded before replacing the current preview. Audio and video files play inline with native controls (streaming local files with Range support and buffering SSH files up to 64 MiB), pause when leaving the file preview, and fall back to the download view if decoding fails. Binary or oversized non-renderable files open the preview view with a download action.
 
 EML previews decode MIME headers, body and attachment names locally with PostalMime. They prefer plain text and fall back to sanitized HTML without remote images. UTF-8 messages retain source viewing and editing.
 

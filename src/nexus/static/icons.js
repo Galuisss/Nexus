@@ -45,6 +45,8 @@ const paths = {
   server: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h0m0 11h0"/>',
   folder: '<path d="M3 5h6l2 3h10v13H3Z"/>',
   image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 4 4 4-7 5 6"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  video: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="m22 8-6 4 6 4Z"/>',
   'circle-alert': '<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h0"/>',
   'file-code': '<path d="M14 2H4v20h16V8l-6-6v6h6m-10 4-3 3 3 3m4-6 3 3-3 3"/>',
   globe: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',

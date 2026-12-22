@@ -1,4 +1,4 @@
-import { setFeedback } from './feedback.js';
+import { errorText, setFeedback } from './feedback.js';
 import { t } from './i18n.js';
 import { api, query, responseError } from './api.js';
 import { fileUrl, filePreviewUrl, localFilePath } from './files.js';
@@ -13,8 +13,17 @@ import { parseEmail, renderEmail } from './email-preview.js';
 
 const $ = id => document.getElementById(id);
 const imagePattern = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
+const audioPattern = /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba)$/i;
+const videoPattern = /\.(mp4|webm|mov|m4v|ogv|mkv)$/i;
 const markdownPattern = /\.(md|markdown|mdown)$/i;
 const maxTextPreviewSize = 2 * 1024 * 1024;
+const maxBufferedMediaSize = 64 * 1024 * 1024;
+const fileIcon = name => (
+  imagePattern.test(name) ? 'image'
+    : audioPattern.test(name) ? 'music'
+      : videoPattern.test(name) ? 'video'
+        : 'file-code'
+);
 const editorText = text => text.replace(/\r\n?/g, '\n');
 const positionStorageKey = 'nexus-file-positions';
 const positionKey = (machineId, path) => JSON.stringify([machineId, path]);
@@ -542,17 +551,33 @@ export class FileBrowser {
 
   renderEntries() {
     const entries = this.entries.map((file, index) => ({ file, index }));
-    $('files-list').innerHTML = entries.length ? entries.map(({ file, index }) => `<div data-file-entry="${index}" class="files-entry ${this.file?.path === file.path ? 'selected' : ''}"><button type="button" class="files-entry-open" data-file-index="${index}" data-tooltip="${h(file.path)}">${icon(file.isDirectory ? 'folder' : imagePattern.test(file.name) ? 'image' : 'file-code')}<span>${h(file.name)}</span>${file.isDirectory ? icon('chevron-right') : ''}</button>${file.isDirectory ? '' : `<button type="button" class="icon-button small files-entry-download" data-download-machine="${h(this.machineId)}" data-download-path="${h(file.path)}" aria-label="${t("下载 {0}", h(file.name))}" data-tooltip="${t("下载")}" data-i18n-data-tooltip="下载">${icon('download')}</button>`}</div>`).join('') : `<div class="list-empty" data-i18n="暂无文件">${t("暂无文件")}</div>`;
+    $('files-list').innerHTML = entries.length ? entries.map(({ file, index }) => `<div data-file-entry="${index}" class="files-entry ${this.file?.path === file.path ? 'selected' : ''}"><button type="button" class="files-entry-open" data-file-index="${index}" data-tooltip="${h(file.path)}">${icon(file.isDirectory ? 'folder' : fileIcon(file.name))}<span>${h(file.name)}</span>${file.isDirectory ? icon('chevron-right') : ''}</button>${file.isDirectory ? '' : `<button type="button" class="icon-button small files-entry-download" data-download-machine="${h(this.machineId)}" data-download-path="${h(file.path)}" aria-label="${t("下载 {0}", h(file.name))}" data-tooltip="${t("下载")}" data-i18n-data-tooltip="下载">${icon('download')}</button>`}</div>`).join('') : `<div class="list-empty" data-i18n="暂无文件">${t("暂无文件")}</div>`;
+  }
+
+  pauseMedia() {
+    for (const media of $('files-preview-content').querySelectorAll('audio, video')) {
+      media.pause();
+    }
+  }
+
+  hide() {
+    this.rememberPosition();
+    this.pauseMedia();
   }
 
   resetPreview() {
+    this.file = null;
+    for (const media of $('files-preview-content').querySelectorAll('audio, video')) {
+      media.pause();
+      media.removeAttribute('src');
+      media.load();
+    }
     this.pdfPreview?.destroy();
     this.pdfPreview = null;
     this.positionRestore = null;
     this.previewReady = null;
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
     this.objectUrl = null;
-    this.file = null;
     this.email = null;
     this.text = '';
     this.draft = '';
@@ -568,12 +593,37 @@ export class FileBrowser {
 
   async readPreview(machineId, file, signal) {
     const isImage = imagePattern.test(file.name);
+    const isAudio = audioPattern.test(file.name);
+    const isVideo = videoPattern.test(file.name);
     const isPdf = /\.pdf$/i.test(file.name);
+    if (isAudio || isVideo) {
+      const kind = isAudio ? 'audio' : 'video';
+      const src = fileUrl(machineId, file.path, true);
+      const isSsh = this.machines?.find(item => item.id === machineId)?.transport === 'ssh';
+      if (isSsh) {
+        if (file.size > maxBufferedMediaSize) return { kind: 'download' };
+        const response = await fetch(src, { signal, cache: 'no-store' });
+        if (!response.ok) throw await responseError(response);
+        if (Number(response.headers.get('Content-Length')) > maxBufferedMediaSize) {
+          await response.body?.cancel?.().catch(() => {});
+          return { kind: 'download' };
+        }
+        const blob = await response.blob();
+        if (!blob.size) return { kind: 'download' };
+        const objectUrl = URL.createObjectURL(blob);
+        return { kind, src: objectUrl, objectUrl };
+      }
+      const response = await fetch(src, { headers: { Range: 'bytes=0-0' }, signal, cache: 'no-store' });
+      if (response.status === 416) return { kind: 'download' };
+      if (!response.ok) throw await responseError(response);
+      await response.body?.cancel?.().catch(() => {});
+      return { kind, src };
+    }
     if (!isImage && !isPdf && file.size > maxTextPreviewSize) return { kind: 'download', message: t("文件超过 2 MiB") };
     const response = await fetch(fileUrl(machineId, file.path, isImage), { signal, cache: 'no-store' });
     if (!response.ok) throw await responseError(response);
     if (!isImage && !isPdf && Number(response.headers.get('Content-Length')) > maxTextPreviewSize) {
-      await response.body.cancel();
+      await response.body?.cancel?.().catch(() => {});
       return { kind: 'download', message: t("文件超过 2 MiB") };
     }
     if (isImage) {
@@ -584,9 +634,9 @@ export class FileBrowser {
         image.src = objectUrl;
         await image.decode();
         return { kind: 'image', image, objectUrl };
-      } catch (error) {
+      } catch {
         URL.revokeObjectURL(objectUrl);
-        throw error;
+        return { kind: 'download' };
       }
     }
     if (isPdf) return { kind: 'pdf', blob: await response.blob() };
@@ -616,6 +666,9 @@ export class FileBrowser {
       wrapper.className = 'files-image';
       wrapper.append(preview.image);
       content.replaceChildren(wrapper);
+    } else if (preview.kind === 'audio' || preview.kind === 'video') {
+      this.objectUrl = preview.objectUrl || null;
+      this.renderMedia(file, preview.kind, preview.src);
     } else if (preview.kind === 'pdf') {
       this.pdfPreview = new PDFPreview({
         blob: preview.blob, name: file.name, position: this.currentEntry.pdfPosition,
@@ -631,14 +684,39 @@ export class FileBrowser {
       if (!this.editable) this.source = false;
       this.renderText();
     } else if (preview.kind === 'download') {
-      this.renderDownload(errorText(preview.message));
+      this.renderDownload(preview.message ? errorText(preview.message) : this.file.name);
     } else {
       content.innerHTML = `<div class="files-preview-error" role="alert">${h(errorText(preview.message))}</div>`;
     }
   }
 
+  renderMedia(file, kind, src) {
+    const content = $('files-preview-content');
+    const wrapper = document.createElement('div');
+    wrapper.className = `files-media files-${kind}`;
+    const media = document.createElement(kind);
+    media.controls = true;
+    media.preload = 'metadata';
+    if (kind === 'video') media.playsInline = true;
+    media.src = src;
+    media.addEventListener('error', () => {
+      if (this.file !== file || !media.isConnected) return;
+      this.renderDownload(file.name);
+    }, { once: true });
+    if (kind === 'audio') {
+      const card = document.createElement('div');
+      card.className = 'files-audio-card';
+      card.innerHTML = `${icon('music')}<span class="files-audio-name">${h(file.name)}</span>`;
+      card.append(media);
+      wrapper.append(card);
+    } else {
+      wrapper.append(media);
+    }
+    content.replaceChildren(wrapper);
+  }
+
   renderDownload(message = this.file.name) {
-    $('files-preview-content').innerHTML = `<div class="files-empty">${icon('file-code')}<span>${h(message)}</span><button type="button" class="button subtle" data-download-machine="${h(this.machineId)}" data-download-path="${h(this.file.path)}">${t("{0}下载文件", icon('download'))}</button></div>`;
+    $('files-preview-content').innerHTML = `<div class="files-empty">${icon(fileIcon(this.file.name))}<span>${h(message)}</span><button type="button" class="button subtle" data-download-machine="${h(this.machineId)}" data-download-path="${h(this.file.path)}">${t("{0}下载文件", icon('download'))}</button></div>`;
   }
 
   renderText() {

@@ -822,6 +822,12 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .files-editor:focus-visible { outline: 2px solid var(--border-strong); outline-offset: -2px; }
 .files-image { display: flex; align-items: center; justify-content: center; min-height: 100%; padding: 24px; background: var(--subtle); }
 .files-image img { display: block; max-width: 100%; max-height: 80dvh; object-fit: contain; }
+.files-media { display: flex; align-items: center; justify-content: center; min-height: 100%; padding: 24px; background: var(--subtle); }
+.files-video video { display: block; max-width: 100%; max-height: 80dvh; border-radius: 10px; background: #000; outline: none; }
+.files-audio-card { display: flex; flex-direction: column; align-items: center; gap: 20px; width: min(100%, 480px); padding: 28px 24px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); }
+.files-audio-card > .icon { width: 42px; height: 42px; stroke-width: 1.25; color: var(--muted); }
+.files-audio-name { max-width: 100%; text-align: center; font-size: .9375rem; font-weight: 500; overflow-wrap: anywhere; }
+.files-audio-card audio { display: block; width: 100%; }
 .files-pdf { width: 100%; height: 100%; border: 0; display: block; }
 .files-error,.files-preview-error { padding: 14px; color: var(--red); overflow-wrap: anywhere; font-size: .875rem; }
 @media (max-width: 1080px) {
@@ -840,6 +846,8 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
   .files-markdown { padding: 22px 20px 45px; }
   .files-text { padding: 18px; }
   .files-editor { padding: 18px; font-size: 1rem; }
+  .files-image,.files-media { padding: 16px; }
+  .files-audio-card { padding: 24px 18px; }
 }
 .advanced-fields { margin-top: 18px; font-size: .8125rem; }
 .advanced-fields summary { cursor: pointer; color: var(--muted); }
