@@ -46,9 +46,16 @@ class EntryAccessMiddleware:
         if scope["type"] in {"http", "websocket"}:
             headers = Headers(scope=scope)
             error, status = None, 0
+            origin = headers.get("origin")
+            allow_preview_sandbox = (
+                scope["type"] == "http"
+                and scope.get("method") in {"GET", "HEAD"}
+                and scope.get("path", "").startswith("/api/preview/")
+                and origin == "null"
+            )
             if headers.get("host") not in self.hosts:
                 error, status = "Invalid Host header", 421
-            elif "origin" in headers and headers["origin"] not in self.origins:
+            elif "origin" in headers and origin not in self.origins and not allow_preview_sandbox:
                 error, status = "Invalid Origin header", 403
             if error:
                 if scope["type"] == "websocket":

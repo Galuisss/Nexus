@@ -1,7 +1,7 @@
 import { errorText, setFeedback } from './feedback.js';
 import { t } from './i18n.js';
 import { api, query, responseError } from './api.js';
-import { fileUrl, filePreviewUrl, localFilePath } from './files.js';
+import { fileUrl, filePreviewUrl, localFilePath, newImageVersion } from './files.js';
 import { icon } from './icons.js';
 import { h } from './views.js';
 import { markdown } from './markdown.js';
@@ -15,15 +15,24 @@ const $ = id => document.getElementById(id);
 const imagePattern = /\.(png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
 const audioPattern = /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba)$/i;
 const videoPattern = /\.(mp4|webm|mov|m4v|ogv|mkv)$/i;
+const htmlPattern = /\.html?$/i;
 const markdownPattern = /\.(md|markdown|mdown)$/i;
+const htmlSandbox = 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
 const maxTextPreviewSize = 2 * 1024 * 1024;
 const maxBufferedMediaSize = 64 * 1024 * 1024;
 const fileIcon = name => (
   imagePattern.test(name) ? 'image'
     : audioPattern.test(name) ? 'music'
       : videoPattern.test(name) ? 'video'
-        : 'file-code'
+        : htmlPattern.test(name) ? 'globe'
+          : 'file-code'
 );
+function htmlWithBase(html, baseUrl) {
+  const tag = `<base href="${h(baseUrl)}">`;
+  if (/<base\b/i.test(html)) return html;
+  if (/<head\b[^>]*>/i.test(html)) return html.replace(/<head\b[^>]*>/i, match => `${match}${tag}`);
+  return `${tag}${html}`;
+}
 const editorText = text => text.replace(/\r\n?/g, '\n');
 const positionStorageKey = 'nexus-file-positions';
 const positionKey = (machineId, path) => JSON.stringify([machineId, path]);
@@ -258,7 +267,11 @@ export class FileBrowser {
           this.file = { ...this.file, path: replace(this.file.path), name: form.get('name') };
           $('files-preview-name').dataset.tooltip = this.file.path;
           $('files-preview-download').dataset.downloadPath = this.file.path;
-          if (this.editable) { this.renderText(); this.restorePosition(); }
+          this.htmlUrl = htmlPattern.test(this.file.name)
+            ? (await this.createHtmlPreviewSession(machineId, this.file.path))
+            : null;
+          this.updateOpenInBrowser();
+          if (this.editable || this.htmlUrl) { this.renderText(); this.restorePosition(); }
           else this.updateEditorControls();
         }
         if (this.machineId === machineId) await this.loadEntries();
@@ -579,6 +592,7 @@ export class FileBrowser {
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
     this.objectUrl = null;
     this.email = null;
+    this.htmlUrl = null;
     this.text = '';
     this.draft = '';
     this.editing = false;
@@ -586,15 +600,40 @@ export class FileBrowser {
     $('files-workspace').classList.remove('previewing');
     $('files-preview-toolbar').hidden = true;
     $('files-edit-error').hidden = true;
+    this.updateOpenInBrowser();
     this.updateEditorControls();
     $('files-preview-content').className = 'files-preview-content';
     $('files-preview-content').innerHTML = `<div class="files-empty">${icon('file-code')}<span data-i18n="选择文件">${t("选择文件")}</span></div>`;
+  }
+
+  updateOpenInBrowser() {
+    const link = $('files-preview-open');
+    if (!link) return;
+    if (this.htmlUrl) {
+      link.href = this.htmlUrl;
+      link.hidden = false;
+    } else {
+      link.removeAttribute('href');
+      link.hidden = true;
+    }
+  }
+
+  async createHtmlPreviewSession(machineId, path) {
+    try {
+      const result = await api(`/machines/${encodeURIComponent(machineId)}/files/preview-session`, {
+        method: 'POST', body: { path },
+      });
+      return result?.url || null;
+    } catch {
+      return null;
+    }
   }
 
   async readPreview(machineId, file, signal) {
     const isImage = imagePattern.test(file.name);
     const isAudio = audioPattern.test(file.name);
     const isVideo = videoPattern.test(file.name);
+    const isHtml = htmlPattern.test(file.name);
     const isPdf = /\.pdf$/i.test(file.name);
     if (isAudio || isVideo) {
       const kind = isAudio ? 'audio' : 'video';
@@ -619,11 +658,21 @@ export class FileBrowser {
       await response.body?.cancel?.().catch(() => {});
       return { kind, src };
     }
-    if (!isImage && !isPdf && file.size > maxTextPreviewSize) return { kind: 'download', message: t("文件超过 2 MiB") };
+    if (!isImage && !isPdf && file.size > maxTextPreviewSize) {
+      if (isHtml) {
+        const htmlUrl = await this.createHtmlPreviewSession(machineId, file.path);
+        if (htmlUrl) return { kind: 'text', text: null, email: null, htmlUrl };
+      }
+      return { kind: 'download', message: t("文件超过 2 MiB") };
+    }
     const response = await fetch(fileUrl(machineId, file.path, isImage), { signal, cache: 'no-store' });
     if (!response.ok) throw await responseError(response);
     if (!isImage && !isPdf && Number(response.headers.get('Content-Length')) > maxTextPreviewSize) {
       await response.body?.cancel?.().catch(() => {});
+      if (isHtml) {
+        const htmlUrl = await this.createHtmlPreviewSession(machineId, file.path);
+        if (htmlUrl) return { kind: 'text', text: null, email: null, htmlUrl };
+      }
       return { kind: 'download', message: t("文件超过 2 MiB") };
     }
     if (isImage) {
@@ -642,11 +691,12 @@ export class FileBrowser {
     if (isPdf) return { kind: 'pdf', blob: await response.blob() };
     const bytes = await response.arrayBuffer();
     const email = await parseEmail(file.name, bytes);
+    const htmlUrl = isHtml ? await this.createHtmlPreviewSession(machineId, file.path) : null;
     let text;
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
     catch { text = null; }
     if (text?.includes('\0')) text = null;
-    return text === null && !email ? { kind: 'download' } : { kind: 'text', text, email };
+    return text === null && !email && !htmlUrl ? { kind: 'download' } : { kind: 'text', text, email, htmlUrl };
   }
 
   renderPreview(file, preview, source) {
@@ -681,6 +731,8 @@ export class FileBrowser {
       this.text = preview.text ?? '';
       this.editable = preview.text !== null;
       this.email = preview.email;
+      this.htmlUrl = preview.htmlUrl || null;
+      this.updateOpenInBrowser();
       if (!this.editable) this.source = false;
       this.renderText();
     } else if (preview.kind === 'download') {
@@ -723,13 +775,31 @@ export class FileBrowser {
     this.previewReady = null;
     const content = $('files-preview-content');
     const isMarkdown = markdownPattern.test(this.file.name);
-    const rendered = isMarkdown && !this.source;
+    const isHtml = Boolean(this.htmlUrl) && htmlPattern.test(this.file.name);
+    const rendered = (isMarkdown || isHtml) && !this.source;
     const text = this.editing ? this.draft : this.text;
-    $('files-preview-mode').hidden = !this.editable || (!isMarkdown && (!this.email || this.editing));
+    $('files-preview-mode').hidden = !this.editable || (!isMarkdown && !isHtml && (!this.email || this.editing));
     $('files-preview-mode').textContent = this.source ? t("预览") : this.editing ? t("编辑") : t("源码");
     $('files-preview-mode').setAttribute('aria-pressed', String(this.source));
+    this.updateOpenInBrowser();
     this.updateEditorControls();
     if (this.email && !this.source) return renderEmail(content, this.email);
+    if (isHtml && !this.source) {
+      content.className = 'files-preview-content files-html-preview';
+      const frame = document.createElement('iframe');
+      frame.className = 'files-html';
+      frame.title = this.file.name;
+      frame.setAttribute('sandbox', htmlSandbox);
+      frame.referrerPolicy = 'no-referrer';
+      if (this.dirty) {
+        const origin = globalThis.location?.origin || 'http://localhost';
+        frame.srcdoc = htmlWithBase(text, new URL(this.htmlUrl, origin).href);
+      } else {
+        frame.src = `${this.htmlUrl}${query({ v: newImageVersion() })}`;
+      }
+      content.replaceChildren(frame);
+      return;
+    }
     if (this.editing && !rendered) {
       content.className = 'files-preview-content files-editing';
       content.innerHTML = `<textarea class="files-editor" aria-label="${t("文件内容")}" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" data-i18n-aria-label="文件内容"></textarea>`;

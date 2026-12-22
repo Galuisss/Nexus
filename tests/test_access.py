@@ -134,6 +134,32 @@ class EntryAccessTests(unittest.IsolatedAsyncioTestCase):
                         ).validate_request(HTTPConnection(scope))
                         self.assertEqual(response.status_code if response else None, status)
 
+    async def test_preview_route_only_allows_null_origin_on_readonly_http(self):
+        cases = [
+            ("http", "GET", "/api/preview/tok/index.html", "null", None),
+            ("http", "HEAD", "/api/preview/tok/app.js", "null", None),
+            ("http", "POST", "/api/preview/tok/index.html", "null", 403),
+            ("http", "GET", "/api/machines/local/files", "null", 403),
+            ("http", "GET", "/api/preview/tok/index.html", "https://evil.example", 403),
+            ("websocket", "GET", "/api/preview/tok/index.html", "null", 403),
+        ]
+        for protocol, method, path, origin, status in cases:
+            with self.subTest(protocol=protocol, method=method, path=path, origin=origin):
+                app, receive, send = AsyncMock(), AsyncMock(), AsyncMock()
+                headers = [(b"host", b"nexus.example.ts.net"), (b"origin", origin.encode())]
+                scope = {"type": protocol, "method": method, "path": path, "headers": headers}
+                await EntryAccessMiddleware(app, self.security)(scope, receive, send)
+                if status is None:
+                    app.assert_awaited_once_with(scope, receive, send)
+                    send.assert_not_awaited()
+                else:
+                    app.assert_not_awaited()
+                    first = send.await_args_list[0].args[0]
+                    self.assertEqual(
+                        first["code"] if protocol == "websocket" else first["status"],
+                        1008 if protocol == "websocket" else status,
+                    )
+
     async def test_untrusted_forwarded_headers_do_not_register_an_entry(self):
         app, send = AsyncMock(), AsyncMock()
         scope = {

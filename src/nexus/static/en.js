@@ -850,5 +850,6 @@ export default {
   "等待操作": "Waiting for action",
   "消息发送失败": "Message delivery failed",
   "Nexus 测试通知": "Nexus test notification",
+  "在浏览器中打开": "Open in browser",
   "任务完成后会在这里提醒你。": "You’ll be notified here when a task finishes.",
 };

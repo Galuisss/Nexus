@@ -6,13 +6,16 @@ import asyncio
 import base64
 import logging
 import mimetypes
+import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import stat
 import tempfile
 from contextlib import aclosing
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -107,6 +110,26 @@ class FileCreate(BaseModel):
     is_directory: bool = Field(alias="isDirectory")
 
 
+class FilePreviewSession(BaseModel):
+    path: str
+
+
+PREVIEW_MEDIA_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".wasm": "application/wasm",
+}
+
+
+def preview_media_type(path: Path) -> str:
+    return PREVIEW_MEDIA_TYPES.get(path.suffix.lower()) or file_info(path)["mimeType"]
+
+
 def absolute_path(value: str) -> PurePosixPath:
     path = PurePosixPath(value)
     if not path.is_absolute() or "\0" in value:
@@ -136,6 +159,8 @@ class FileTransfers:
         self.machine = machine
         self.rpc = rpc
         self.temp_dir = Path(temp_dir) if temp_dir else None
+        self._preview_tokens: dict[str, tuple[str, PurePosixPath]] = {}
+        self._preview_roots: dict[tuple[str, str], str] = {}
 
     def staging_root(self) -> str | None:
         if self.temp_dir is None:
@@ -565,6 +590,70 @@ class FileTransfers:
             if isinstance(exc, OSError):
                 raise NexusError(str(exc), status_code=404) from exc
             raise
+
+    def _preview_root(self, machine: dict, target: PurePosixPath) -> PurePosixPath:
+        candidates: list[PurePosixPath] = []
+        for project in machine.get("projects") or []:
+            if not isinstance(project, str) or not project.startswith("/") or "\0" in project:
+                continue
+            project_path = PurePosixPath(project)
+            if target != project_path and target.is_relative_to(project_path):
+                candidates.append(project_path)
+        if candidates:
+            return max(candidates, key=lambda item: len(item.parts))
+        return target.parent
+
+    def preview_session(self, machine_id: str, path: str) -> dict:
+        machine = self.machine(machine_id)
+        target = absolute_path(path)
+        root = self._preview_root(machine, target)
+        if machine.get("transport") != "ssh":
+            root_real = Path(root).resolve()
+            candidate = Path(target).resolve()
+            if not candidate.is_relative_to(root_real) or not candidate.is_file():
+                raise NexusError("请选择可下载的文件", status_code=404)
+        relative = target.relative_to(root)
+        if not relative.parts:
+            raise NexusError("请选择可下载的文件", status_code=404)
+        key = (machine_id, str(root))
+        token = self._preview_roots.get(key)
+        if token is None:
+            token = secrets.token_urlsafe(18)
+            self._preview_roots[key] = token
+            self._preview_tokens[token] = (machine_id, root)
+        encoded = "/".join(quote(part, safe="") for part in relative.parts)
+        return {
+            "url": f"/api/preview/{token}/{encoded}",
+            "root": str(root),
+            "path": str(target),
+        }
+
+    async def preview_file(self, token: str, rel_path: str):
+        entry = self._preview_tokens.get(token)
+        if entry is None or "\0" in rel_path:
+            raise NexusError("请选择可下载的文件", status_code=404)
+        machine_id, root = entry
+        machine = self.machine(machine_id)
+        normalized = posixpath.normpath(rel_path.lstrip("/"))
+        if normalized in {"", "."} or normalized == ".." or normalized.startswith("../"):
+            raise NexusError("请选择可下载的文件", status_code=404)
+        target = root / PurePosixPath(normalized)
+        if machine.get("transport") == "ssh":
+            return await self.download(machine_id, str(target))
+        try:
+            root_real = Path(root).resolve()
+            candidate = Path(target).resolve()
+            if not candidate.is_relative_to(root_real):
+                raise NexusError("请选择可下载的文件", status_code=404)
+            if candidate.is_dir():
+                index = (candidate / "index.html").resolve()
+                if index.is_relative_to(root_real) and index.is_file():
+                    candidate = index
+            if not candidate.is_file():
+                raise NexusError("请选择可下载的文件", status_code=404)
+            return candidate, None
+        except OSError as exc:
+            raise NexusError(str(exc), status_code=404) from exc
 
     async def edit_text(self, machine_id: str, edit: TextFileEdit) -> dict:
         machine = self.machine(machine_id)

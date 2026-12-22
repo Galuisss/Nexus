@@ -31,7 +31,15 @@ from .context_usage import context_usage
 from .core import NexusError, SessionService
 from .developer_inputs import developer_inputs
 from .diagnostics import ClientConnectionEvent, RequestDiagnostics
-from .files import FileCreate, FileRename, TextFileEdit, file_info, parse_upload_request
+from .files import (
+    FileCreate,
+    FilePreviewSession,
+    FileRename,
+    TextFileEdit,
+    file_info,
+    parse_upload_request,
+    preview_media_type,
+)
 from .mcp_server import create_mcp_server
 from .messaging import bot_id
 from .network import entry_urls, https_url
@@ -479,6 +487,35 @@ def create_app(
     @app.post("/api/machines/{machine_id}/files/rename")
     async def rename_file(machine_id: str, body: FileRename):
         return await service.files.rename(machine_id, body)
+
+    @app.post("/api/machines/{machine_id}/files/preview-session")
+    async def create_preview_session(machine_id: str, body: FilePreviewSession):
+        return service.files.preview_session(machine_id, body.path)
+
+    @app.api_route("/api/preview/{token}/{rel_path:path}", methods=["GET", "HEAD"])
+    async def preview_file(token: str, rel_path: str, request: Request):
+        local, staging = await service.files.preview_file(token, rel_path)
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cross-Origin-Opener-Policy": "same-origin",
+            "Content-Security-Policy": (
+                "sandbox allow-scripts allow-forms allow-modals "
+                "allow-popups allow-popups-to-escape-sandbox allow-downloads"
+            ),
+            "Vary": "Origin",
+        }
+        if request.headers.get("origin") == "null":
+            headers["Access-Control-Allow-Origin"] = "*"
+        return FileResponse(
+            local,
+            filename=local.name,
+            media_type=preview_media_type(local),
+            content_disposition_type="inline",
+            headers=headers,
+            background=BackgroundTask(staging.cleanup) if staging else None,
+        )
 
     @app.api_route("/api/machines/{machine_id}/files/download", methods=["GET", "HEAD"])
     async def download_file(machine_id: str, path: str, preview: bool = False):

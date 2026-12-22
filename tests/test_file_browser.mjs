@@ -25,6 +25,11 @@ function makeNode(tag = 'div') {
     preload: '',
     playsInline: false,
     src: '',
+    srcdoc: '',
+    href: '',
+    title: '',
+    referrerPolicy: '',
+    attributes: new Map(),
     isConnected: true,
     paused: false,
     loadCalls: 0,
@@ -48,8 +53,13 @@ function makeNode(tag = 'div') {
     },
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = [...items]; this.innerHTML = ''; },
-    setAttribute() {},
-    removeAttribute(name) { if (name === 'src') this.src = ''; },
+    setAttribute(name, value) { this.attributes.set(name, String(value)); },
+    getAttribute(name) { return this.attributes.get(name) ?? null; },
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === 'src') this.src = '';
+      if (name === 'href') this.href = '';
+    },
     pause() { this.paused = true; this.pauseCalls += 1; },
     load() { this.loadCalls += 1; },
     getClientRects() { return []; },
@@ -202,4 +212,52 @@ test('audio/video preview plays with controls, pauses on hide, and falls back to
   assert.equal(video.pauseCalls, 1);
   assert.equal(video.src, '');
   assert.equal(video.loadCalls, 1);
+});
+
+test('HTML preview renders in sandboxed iframe without allow-same-origin, supports open-in-browser and live draft', async () => {
+  const browser = createBrowser();
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).includes('/files/preview-session') && init.method === 'POST') {
+      return new Response(JSON.stringify({
+        url: '/api/preview/tok123/pages/index.html',
+        root: '/tmp/proj',
+        path: '/tmp/proj/pages/index.html',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('<html><head></head><body><h1>Hi</h1></body></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    });
+  };
+
+  const file = { name: 'index.html', path: '/tmp/proj/pages/index.html', size: 49 };
+  const preview = await browser.readPreview('local', file);
+  assert.equal(preview.kind, 'text');
+  assert.equal(preview.htmlUrl, '/api/preview/tok123/pages/index.html');
+
+  browser.renderPreview(file, preview, false);
+  const frame = getEl('files-preview-content').querySelector('iframe');
+  assert.ok(frame);
+  const sandbox = frame.getAttribute('sandbox');
+  assert.match(sandbox, /\ballow-scripts\b/);
+  assert.doesNotMatch(sandbox, /\ballow-same-origin\b/);
+  assert.equal(frame.referrerPolicy, 'no-referrer');
+  assert.match(frame.src, /^\/api\/preview\/tok123\/pages\/index\.html\?v=/);
+  assert.equal(getEl('files-preview-open').hidden, false);
+  assert.equal(getEl('files-preview-open').href, '/api/preview/tok123/pages/index.html');
+  assert.equal(getEl('files-preview-mode').hidden, false);
+
+  // Switch to source edit, modify draft, and switch back to live draft preview.
+  browser.draft = '<html><head></head><body><h1>Edited</h1></body></html>';
+  browser.editing = true;
+  browser.source = false;
+  browser.renderText();
+  const draftFrame = getEl('files-preview-content').querySelector('iframe');
+  assert.ok(draftFrame);
+  assert.match(draftFrame.srcdoc, /<base href="http:\/\/localhost\/api\/preview\/tok123\/pages\/index\.html">/);
+  assert.match(draftFrame.srcdoc, /Edited/);
+
+  browser.resetPreview();
+  assert.equal(getEl('files-preview-open').hidden, true);
+  assert.equal(getEl('files-preview-open').href, '');
 });
