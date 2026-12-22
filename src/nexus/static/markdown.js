@@ -60,7 +60,7 @@ marked.use({
     },
   },
   walkTokens(token) {
-    if (token.type === 'link') token.href = localFileReference(token.href) || token.href;
+    if (token.type === 'link' || token.type === 'image') token.href = localFileReference(token.href) || token.href;
   },
   extensions: [
     {

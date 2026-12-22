@@ -60,6 +60,12 @@ export function setupFileDownloads(toast) {
 }
 
 export function localFileReference(reference) {
+  if (typeof reference !== 'string') return null;
+  if (/^sandbox:/i.test(reference)) {
+    reference = reference.replace(/^sandbox:(?:\/\/+(?=[^/]))?/i, match => (match.length > 8 ? '/' : ''));
+  } else if (/^file:/i.test(reference)) {
+    reference = reference.replace(/^file:(?:\/\/(?:localhost)?\/+|\/(?!\/))/i, '/');
+  }
   reference = reference.replace(/^([^?#]*[/.][^?#]*?):\d+(?::\d+)?(?=$|[?#])/, '$1');
   return reference && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(reference) ? reference : null;
 }
