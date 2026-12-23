@@ -862,5 +862,9 @@ export default {
   "文件已存在": "File already exists",
   "覆盖": "Overwrite",
   "无法读取拖入的文件": "Unable to read dropped files",
+  "目录或文件路径": "Directory or file path",
+  "打开路径": "Open path",
+  "复制地址": "Copy path",
+  "地址已复制": "Path copied",
   "任务完成后会在这里提醒你。": "You’ll be notified here when a task finishes.",
 };

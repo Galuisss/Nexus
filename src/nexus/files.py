@@ -389,6 +389,38 @@ class FileTransfers:
         )
         return set(output.decode().split("\0"))
 
+    async def _is_ssh_file(self, machine_id: str, machine: dict, path: PurePosixPath) -> bool:
+        if path == path.parent:
+            return False
+        try:
+            parent_listing = await self.rpc(
+                machine_id, "fs/readDirectory", {"path": str(path.parent)}
+            )
+        except NexusError:
+            return False
+        match = next(
+            (
+                entry
+                for entry in parent_listing.get("entries", [])
+                if entry["fileName"] == path.name
+            ),
+            None,
+        )
+        if not match or match.get("isDirectory"):
+            return False
+        if match.get("isFile"):
+            return True
+        try:
+            output = await self._shell(
+                machine,
+                shlex.join(
+                    ["sh", "-c", 'if test -f "$1"; then printf 1; fi', "nexus-file", str(path)]
+                ),
+            )
+        except NexusError:
+            return False
+        return output == b"1"
+
     async def list(
         self, machine_id: str, path: str = "~", search_term: str = "", mode: str = "title"
     ) -> dict:
@@ -409,9 +441,23 @@ class FileTransfers:
             else:
 
                 def read():
+                    target = Path(directory)
                     try:
-                        children = list(Path(directory).iterdir())
-                    except (FileNotFoundError, NotADirectoryError) as exc:
+                        children = list(target.iterdir())
+                    except NotADirectoryError as exc:
+                        data = (
+                            {
+                                "isFile": True,
+                                "path": str(directory),
+                                "parent": str(directory.parent),
+                            }
+                            if target.is_file()
+                            else None
+                        )
+                        raise NexusError(
+                            str(exc), code="directory_not_found", status_code=404, data=data
+                        ) from exc
+                    except FileNotFoundError as exc:
                         raise NexusError(
                             str(exc), code="directory_not_found", status_code=404
                         ) from exc
@@ -422,7 +468,18 @@ class FileTransfers:
                 entries = await asyncio.to_thread(read)
         except NexusError as exc:
             if exc.code == -32603 and re.search(r"\(os error (?:2|20)\)$", exc.message):
-                raise NexusError(str(exc), code="directory_not_found", status_code=404) from exc
+                data = None
+                if "(os error 20)" in exc.message and await self._is_ssh_file(
+                    machine_id, machine, directory
+                ):
+                    data = {
+                        "isFile": True,
+                        "path": str(directory),
+                        "parent": str(directory.parent),
+                    }
+                raise NexusError(
+                    str(exc), code="directory_not_found", status_code=404, data=data
+                ) from exc
             raise
         except PermissionError as exc:
             raise NexusError(str(exc), status_code=403) from exc

@@ -7,6 +7,7 @@ from unittest.mock import patch
 import httpx
 
 from nexus.app import create_app
+from nexus.errors import NexusError
 
 
 class FileUploadTests(unittest.IsolatedAsyncioTestCase):
@@ -298,4 +299,70 @@ class FileUploadTests(unittest.IsolatedAsyncioTestCase):
                 ("pkg", True, "alice@devbox:/srv/work", True),
                 ("top.txt", False, "alice@devbox:/srv/work", False),
             ],
+        )
+
+    async def test_list_file_path_reports_file_metadata_for_local_and_ssh(self):
+        self.target_dir.mkdir(parents=True)
+        note = self.target_dir / "note.md"
+        note.write_text("# hi", encoding="utf-8")
+        link = self.target_dir / "alias.md"
+        link.symlink_to(note)
+
+        # Local regular file -> 404 directory_not_found with isFile metadata.
+        res = await self.client.get("/api/machines/local/files", params={"path": str(note)})
+        self.assertEqual(res.status_code, 404)
+        error = res.json()["error"]
+        self.assertEqual(error["code"], "directory_not_found")
+        self.assertEqual(
+            error["data"],
+            {"isFile": True, "path": str(note), "parent": str(self.target_dir)},
+        )
+
+        # Local symlink to a file -> same metadata.
+        link_res = await self.client.get("/api/machines/local/files", params={"path": str(link)})
+        self.assertEqual(link_res.status_code, 404)
+        self.assertEqual(
+            link_res.json()["error"]["data"],
+            {"isFile": True, "path": str(link), "parent": str(self.target_dir)},
+        )
+
+        # Path beneath a file (not an existing file) and missing path -> no isFile metadata.
+        child_res = await self.client.get(
+            "/api/machines/local/files", params={"path": f"{note}/child"}
+        )
+        self.assertEqual(child_res.status_code, 404)
+        self.assertNotIn("data", child_res.json()["error"])
+
+        missing_res = await self.client.get(
+            "/api/machines/local/files", params={"path": str(self.target_dir / "missing.md")}
+        )
+        self.assertEqual(missing_res.status_code, 404)
+        self.assertNotIn("data", missing_res.json()["error"])
+
+        # SSH regular file -> os error 20 resolves via parent fs/readDirectory without shell fallback.
+        files_service = self.app.state.service.files
+        ssh_machine = {"id": "remote", "transport": "ssh", "host": "devbox", "user": "alice"}
+
+        async def fake_rpc(machine_id, method, params):
+            if params["path"] == "/srv/docs/guide.md":
+                raise NexusError("Not a directory (os error 20)", code=-32603)
+            if params["path"] == "/srv/docs":
+                return {
+                    "entries": [
+                        {"fileName": "guide.md", "isFile": True, "isDirectory": False},
+                    ]
+                }
+            raise NexusError("No such file or directory (os error 2)", code=-32603)
+
+        with (
+            patch.object(files_service, "machine", return_value=ssh_machine),
+            patch.object(files_service, "rpc", side_effect=fake_rpc),
+        ):
+            ssh_res = await self.client.get(
+                "/api/machines/remote/files", params={"path": "/srv/docs/guide.md"}
+            )
+        self.assertEqual(ssh_res.status_code, 404)
+        self.assertEqual(
+            ssh_res.json()["error"]["data"],
+            {"isFile": True, "path": "/srv/docs/guide.md", "parent": "/srv/docs"},
         )

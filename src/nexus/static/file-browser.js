@@ -3,14 +3,14 @@ import { t } from './i18n.js';
 import { api, query, responseError } from './api.js';
 import {
   collectDroppedItems, filePreviewUrl, fileUrl, isExternalFileDrag,
-  localFilePath, newImageVersion, snapshotDroppedEntries, startFileDrag, uploadDirectoryItems,
+  localFilePath, localFileReference, newImageVersion, snapshotDroppedEntries, startFileDrag, uploadDirectoryItems,
 } from './files.js';
 import { icon } from './icons.js';
 import { h } from './views.js';
 import { markdown } from './markdown.js';
 import { mountMermaid } from './mermaid.js';
 import { setupMachineFilter } from './machine-filter.js';
-import { showContextMenu } from './context-menu.js';
+import { copyText, showContextMenu } from './context-menu.js';
 import { PDFPreview } from './pdf-viewer.js';
 import { parseEmail, renderEmail } from './email-preview.js';
 
@@ -75,7 +75,7 @@ export class FileBrowser {
     }, { id: 'files-machine-filter', multiple: false });
     $('files-directory-form').addEventListener('submit', event => {
       event.preventDefault();
-      this.browse($('files-directory').value.trim());
+      this.browse(this.resolveAddressInput($('files-directory').value));
     });
     $('files-back').addEventListener('click', () => this.travel(-1));
     $('files-forward').addEventListener('click', () => this.travel(1));
@@ -191,7 +191,17 @@ export class FileBrowser {
           try { await this.onOpenTerminal(machineId, file.path); }
           catch (error) { this.toast(error, true); }
         }]);
-        items.push(['pencil', t("重命名"), () => this.rename(file)]);
+        items.push(
+          ['copy', t("复制地址"), async () => {
+            try {
+              await copyText(file.path);
+              this.toast("地址已复制");
+            } catch (error) {
+              this.toast(error, true);
+            }
+          }],
+          ['pencil', t("重命名"), () => this.rename(file)],
+        );
       } else if (path && this.paths.get(machineId) === path && !this.loading) {
         items.push(
           ['folder', t("新建文件夹"), () => this.create(machineId, path, true)],
@@ -664,6 +674,21 @@ export class FileBrowser {
     return this.navigate(destination, { reload: true });
   }
 
+  resolveAddressInput(value) {
+    const trimmed = (value || '').trim();
+    if (!trimmed) return '';
+    if (/^(?:sandbox|file):/i.test(trimmed)) {
+      const normalized = localFileReference(trimmed);
+      if (normalized) return normalized;
+    }
+    if (trimmed.startsWith('/') || trimmed === '~' || trimmed.startsWith('~/')) return trimmed;
+    if (this.path) {
+      const resolved = localFilePath(`${this.path.replace(/\/+$/, '')}/`, trimmed);
+      if (resolved) return resolved;
+    }
+    return trimmed;
+  }
+
   browse(path) {
     return this.navigate({ path, file: null });
   }
@@ -734,7 +759,13 @@ export class FileBrowser {
     const previewScroll = { top: 0, left: 0, ...entry[this.scrollKey] };
     const restore = () => {
       if (generation !== this.navigation || this.positionRestore !== restore) return;
-      $('files-list').scrollTo(listScroll);
+      if (entry.listScroll) {
+        $('files-list').scrollTo(listScroll);
+      } else if (this.file) {
+        $('files-list').querySelector('.files-entry.selected')?.scrollIntoView?.({ block: 'nearest' });
+      } else {
+        $('files-list').scrollTo(listScroll);
+      }
       content.scrollTo(previewScroll);
     };
     this.positionRestore = restore;
@@ -782,9 +813,10 @@ export class FileBrowser {
     try {
       let directory;
       let file;
+      let forceListReload = reload;
       while (true) {
         try {
-          directory = reload || location.path !== this.path || !this.paths.has(machineId)
+          directory = forceListReload || location.path !== this.path || !this.paths.has(machineId)
             ? await api(`/machines/${encodeURIComponent(machineId)}/files${query({
               path: location.path, searchTerm: $('files-search').value.trim(), mode: $('files-search-mode').value,
             })}`)
@@ -801,6 +833,12 @@ export class FileBrowser {
           break;
         } catch (error) {
           if (generation !== this.navigation) return false;
+          if (!direction && !location.file && error.detail?.data?.isFile) {
+            const targetFile = error.detail.data.path;
+            if (!this.entries.some(item => item.path === targetFile)) forceListReload = true;
+            location = { path: error.detail.data.parent, file: targetFile };
+            continue;
+          }
           if (!direction || error.detail?.code !== 'directory_not_found') throw error;
           history.entries.splice(index, 1);
           if (index < history.index) history.index -= 1;

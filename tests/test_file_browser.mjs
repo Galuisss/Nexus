@@ -31,6 +31,8 @@ function makeNode(tag = 'div') {
     draggable: false,
     referrerPolicy: '',
     style: {},
+    offsetWidth: 0,
+    offsetHeight: 0,
     attributes: new Map(),
     isConnected: true,
     paused: false,
@@ -44,6 +46,11 @@ function makeNode(tag = 'div') {
       remove(...items) { items.forEach(item => classes.delete(item)); },
       contains(item) { return classes.has(item); },
     },
+    get firstElementChild() { return this.children[0] || null; },
+    matches() { return false; },
+    showPopover() { this._popoverOpen = true; },
+    hidePopover() { this._popoverOpen = false; },
+    focus() {},
     addEventListener(type, fn, opts) {
       const list = listeners.get(type) || [];
       list.push({ fn, once: Boolean(opts?.once) });
@@ -429,4 +436,106 @@ test('external file drag highlights list or hovered folder, uploads dropped file
   assert.equal(browser.modalClosed, true);
   assert.equal(uploads.at(-1).body.get('overwrite'), 'true');
   assert.equal(navigates.at(-1).opts.refreshPreview, true);
+});
+
+test('entering a file path in the address bar opens its parent directory and previews the file', async () => {
+  const browser = createBrowser();
+  browser.path = '/home';
+  browser.paths.set('local', '/home');
+  browser.entries = [];
+
+  assert.equal(browser.resolveAddressInput(' /tmp/notes.md '), '/tmp/notes.md');
+  assert.equal(browser.resolveAddressInput('~/notes.md'), '~/notes.md');
+  assert.equal(browser.resolveAddressInput('sub/readme.md'), '/home/sub/readme.md');
+  assert.equal(browser.resolveAddressInput('file:///tmp/notes.md'), '/tmp/notes.md');
+
+  getEl('files-directory').value = '/tmp/notes.txt';
+  const calls = [];
+  globalThis.fetch = async url => {
+    calls.push(String(url));
+    if (String(url).includes('/files?path=%2Ftmp%2Fnotes.txt')) {
+      return new Response(JSON.stringify({
+        error: {
+          message: 'Not a directory',
+          code: 'directory_not_found',
+          data: { isFile: true, path: '/tmp/notes.txt', parent: '/tmp' },
+        },
+      }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (String(url).includes('/files?path=%2Ftmp')) {
+      return new Response(JSON.stringify({
+        machineId: 'local',
+        path: '/tmp',
+        parent: '/',
+        entries: [
+          { name: 'docs', path: '/tmp/docs', isDirectory: true },
+          { name: 'notes.txt', path: '/tmp/notes.txt', isDirectory: false, size: 10 },
+        ],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (String(url).includes('/files/download?path=%2Ftmp%2Fnotes.txt')) {
+      return new Response('Hello notes', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const ok = await browser.browse('/tmp/notes.txt');
+  assert.equal(ok, true);
+  assert.equal(browser.path, '/tmp');
+  assert.equal(browser.file?.path, '/tmp/notes.txt');
+  assert.equal(getEl('files-directory').value, '/tmp');
+  assert.equal(getEl('files-preview-name').textContent, 'notes.txt');
+  assert.equal(getEl('files-workspace').classList.contains('previewing'), true);
+  assert.equal(getEl('files-error').hidden, true);
+  assert.ok(calls.some(url => url.includes('/files/download?path=%2Ftmp%2Fnotes.txt')));
+});
+
+test('context menu adds Copy path for both folders and files', async () => {
+  const browser = createBrowser();
+  browser.entries = [
+    { name: 'docs', path: '/tmp/docs', isDirectory: true },
+    { name: 'notes.md', path: '/tmp/notes.md', isDirectory: false },
+  ];
+  browser.setupContextMenu();
+
+  const copied = [];
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async text => copied.push(text) } },
+  });
+  globalThis.innerWidth = 1280;
+  globalThis.innerHeight = 800;
+
+  // Folder context menu: Open terminal, Copy path, Rename.
+  const folderRow = makeNode('div');
+  folderRow.dataset.fileEntry = '0';
+  folderRow.closest = selector => (selector === '[data-file-entry]' ? folderRow : null);
+  getEl('files-list').dispatch('contextmenu', {
+    target: folderRow, clientX: 50, clientY: 50, preventDefault() {},
+  });
+  const menu = globalThis.document.body.children.find(node => node.className.includes('context-menu'));
+  assert.ok(menu);
+  const folderLabels = menu.children.map(btn => btn.children.at(-1));
+  assert.deepEqual(folderLabels, ['打开终端', '复制地址', '重命名']);
+  menu.children[1].dispatch('click', {});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(copied.at(-1), '/tmp/docs');
+  assert.deepEqual(browser.toasts.at(-1), { message: '地址已复制', error: false });
+
+  // File context menu: Copy path, Rename.
+  const fileRow = makeNode('div');
+  fileRow.dataset.fileEntry = '1';
+  fileRow.closest = selector => (selector === '[data-file-entry]' ? fileRow : null);
+  getEl('files-list').dispatch('contextmenu', {
+    target: fileRow, clientX: 60, clientY: 60, preventDefault() {},
+  });
+  const fileLabels = menu.children.map(btn => btn.children.at(-1));
+  assert.deepEqual(fileLabels, ['复制地址', '重命名']);
+  menu.children[0].dispatch('click', {});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(copied.at(-1), '/tmp/notes.md');
+  assert.deepEqual(browser.toasts.at(-1), { message: '地址已复制', error: false });
 });
