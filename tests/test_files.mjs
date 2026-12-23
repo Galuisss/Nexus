@@ -23,7 +23,18 @@ globalThis.document = {
   body: { append() {} },
 };
 
-const { downloadFile, localFilePath, localFileReference } = await import('../src/nexus/static/files.js');
+const {
+  NEXUS_FILE_DRAG_TYPE,
+  collectDroppedItems,
+  downloadDragPayload,
+  downloadFile,
+  isExternalFileDrag,
+  localFilePath,
+  localFileReference,
+  snapshotDroppedEntries,
+  startFileDrag,
+  uploadDirectoryItems,
+} = await import('../src/nexus/static/files.js');
 await import('../src/nexus/static/markdown.js');
 const { marked } = await import('../src/nexus/static/vendor/marked.js');
 
@@ -177,4 +188,123 @@ test('markdown normalizes sandbox and file URI links and images before sanitizat
   assert.match(html, /<a href="\/home\/vector\/math\/proof\.md">完整证明<\/a>/);
   assert.match(html, /<img src="\/home\/vector\/circuits-web\/diagram\.png" alt="示意图">/);
   assert.match(html, /<a href="https:\/\/example\.com\/paper\.pdf">外部链接<\/a>/);
+});
+
+test('downloadDragPayload and startFileDrag format Chromium DownloadURL and internal tag', () => {
+  const payload = downloadDragPayload(
+    'remote',
+    { name: '季度报告 2026:v1.pdf', path: '/srv/docs/季度报告 2026:v1.pdf' },
+    'https://nexus.example/app/#files',
+  );
+  assert.equal(payload.mimeType, 'application/pdf');
+  assert.equal(payload.filename, '季度报告 2026_v1.pdf');
+  assert.equal(
+    payload.url,
+    'https://nexus.example/api/machines/remote/files/download?path=%2Fsrv%2Fdocs%2F%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A+2026%3Av1.pdf',
+  );
+  assert.equal(payload.downloadUrl, `application/pdf:季度报告 2026_v1.pdf:${payload.url}`);
+
+  const withHeaderMime = downloadDragPayload(
+    'local',
+    { name: 'note.txt', path: '/tmp/note.txt', mimeType: 'text/plain; charset=utf-8' },
+    'https://nexus.example/',
+  );
+  assert.equal(withHeaderMime.mimeType, 'text/plain');
+
+  const stored = new Map();
+  const dt = {
+    effectAllowed: '',
+    setData(type, value) { stored.set(type, value); },
+  };
+  startFileDrag(dt, 'local', { name: 'photo.png', path: '/tmp/photo.png' }, 'https://nexus.example/');
+  assert.equal(dt.effectAllowed, 'copy');
+  assert.equal(stored.get('DownloadURL'), 'image/png:photo.png:https://nexus.example/api/machines/local/files/download?path=%2Ftmp%2Fphoto.png');
+  assert.deepEqual(JSON.parse(stored.get(NEXUS_FILE_DRAG_TYPE)), {
+    machineId: 'local', path: '/tmp/photo.png', name: 'photo.png',
+  });
+  assert.equal(stored.has('text/uri-list'), false);
+});
+
+test('isExternalFileDrag distinguishes OS file drags from Nexus internal drags and text drags', () => {
+  assert.equal(isExternalFileDrag({ types: ['Files'], items: [{ kind: 'file' }] }, false), true);
+  assert.equal(isExternalFileDrag({ types: ['Files'] }, false), true);
+  assert.equal(isExternalFileDrag({ types: ['Files'], items: [{ kind: 'file' }] }, true), false);
+  assert.equal(isExternalFileDrag({ types: ['Files', NEXUS_FILE_DRAG_TYPE] }, false), false);
+  assert.equal(isExternalFileDrag({ types: ['text/plain'], items: [{ kind: 'string' }] }, false), false);
+});
+
+test('snapshotDroppedEntries and collectDroppedItems recursively read multi-batch folders and empty directories', async () => {
+  const makeFileEntry = (name, content) => ({
+    name,
+    isFile: true,
+    isDirectory: false,
+    file(resolve) { resolve(new File([content], name)); },
+  });
+  const makeDirEntry = (name, batches) => ({
+    name,
+    isFile: false,
+    isDirectory: true,
+    createReader() {
+      let index = 0;
+      return {
+        readEntries(resolve) {
+          resolve(batches[index++] || []);
+        },
+      };
+    },
+  });
+
+  const folder = makeDirEntry('project', [
+    [makeFileEntry('README.md', '# hi')],
+    [
+      makeDirEntry('src', [[makeFileEntry('index.js', 'console.log(1);')]]),
+      makeDirEntry('empty', []),
+    ],
+  ]);
+  const loose = makeFileEntry('standalone.txt', 'solo');
+  const items = [
+    { kind: 'file', webkitGetAsEntry: () => folder },
+    { kind: 'file', webkitGetAsEntry: () => loose },
+    { kind: 'string', webkitGetAsEntry: () => null },
+  ];
+  const dataTransfer = { items };
+  const snapshot = snapshotDroppedEntries(dataTransfer);
+  // Simulate browser clearing dataTransfer.items once drop handler yields.
+  items.length = 0;
+
+  const collected = await collectDroppedItems(snapshot);
+  assert.equal(collected.hasFolders, true);
+  assert.deepEqual(
+    collected.files.map(item => item.relativePath),
+    ['project/README.md', 'project/src/index.js', 'standalone.txt'],
+  );
+  assert.deepEqual(collected.directories, ['project/empty']);
+});
+
+test('uploadDirectoryItems sends flat or nested multipart payloads and reports progress', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url, body: init.body });
+    return new Response(JSON.stringify({ files: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  await uploadDirectoryItems('local', '/tmp/dest', {
+    files: [{ file: new File(['abc'], 'a.txt'), relativePath: 'a.txt' }],
+  });
+  assert.equal(requests[0].url, '/api/machines/local/files');
+  assert.equal(requests[0].body.get('directory'), '/tmp/dest');
+  assert.equal(requests[0].body.get('overwrite'), null);
+  assert.deepEqual(requests[0].body.getAll('relativePaths'), []);
+
+  await uploadDirectoryItems('local', '/tmp/dest', {
+    files: [{ file: new File(['abc'], 'a.txt'), relativePath: 'sub/a.txt' }],
+    directories: ['sub/empty'],
+    overwrite: true,
+  });
+  assert.equal(requests[1].body.get('overwrite'), 'true');
+  assert.deepEqual(requests[1].body.getAll('relativePaths'), ['sub/a.txt']);
+  assert.deepEqual(requests[1].body.getAll('directories'), ['sub/empty']);
 });

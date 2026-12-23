@@ -85,9 +85,13 @@ async def parse_upload_request(request: Request, spool_dir: str | None = None):
         else:
             raise NexusError("请求内容有误", status_code=422)
         uploads = [item for item in form.getlist("files") if isinstance(item, StarletteUploadFile)]
-        if not uploads:
+        relative_paths = [item for item in form.getlist("relativePaths") if isinstance(item, str)]
+        directories = [item for item in form.getlist("directories") if isinstance(item, str)]
+        if relative_paths and len(relative_paths) != len(uploads):
+            raise NexusError("请求内容有误", status_code=422)
+        if not uploads and not directories:
             raise NexusError("选择文件", status_code=422)
-        return form, directory, uploads, overwrite
+        return form, directory, uploads, overwrite, relative_paths, directories
     except BaseException:
         await form.close()
         raise
@@ -141,6 +145,15 @@ def entry_name(name: str) -> str:
     if not name or name in (".", "..") or "/" in name or "\0" in name:
         raise NexusError("请输入文件名")
     return name
+
+
+def relative_upload_path(value: str) -> PurePosixPath:
+    if not value or value.startswith("/") or value.endswith("/") or "\\" in value or "\0" in value:
+        raise NexusError("文件名无效")
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise NexusError("文件名无效")
+    return PurePosixPath(*parts)
 
 
 def file_info(path: Path, destination: str | None = None) -> dict:
@@ -533,38 +546,143 @@ class FileTransfers:
             "files": result,
         }
 
+    async def _prepare_tree(
+        self,
+        machine: dict,
+        directory: PurePosixPath,
+        rel_files: list[PurePosixPath],
+        required_dirs: list[PurePosixPath],
+        overwrite: bool,
+    ) -> None:
+        if machine.get("transport") == "ssh":
+            script = (
+                "folder=$1; overwrite=$2; dir_count=$3; shift 3; "
+                'if (test -e "$folder" || test -L "$folder") && ! test -d "$folder"; then '
+                'printf "%s\\n" "文件已存在：$folder" >&2; exit 17; fi; '
+                'mkdir -p -- "$folder" || exit 1; '
+                'i=0; while [ "$i" -lt "$dir_count" ]; do '
+                "p=$1; shift; i=$((i + 1)); "
+                'if (test -e "$p" || test -L "$p") && ! test -d "$p"; then '
+                'printf "%s\\n" "文件已存在：$p" >&2; exit 17; fi; '
+                "done; "
+                'for p in "$@"; do '
+                'if test -d "$p"; then '
+                'printf "%s\\n" "文件已存在：$p" >&2; exit 17; fi; '
+                'if [ "$overwrite" != "1" ] && (test -e "$p" || test -L "$p"); then '
+                'printf "%s\\n" "文件已存在：$p" >&2; exit 17; fi; '
+                "done"
+            )
+            args = [
+                "sh",
+                "-c",
+                script,
+                "nexus-prepare",
+                str(directory),
+                "1" if overwrite else "0",
+                str(len(required_dirs)),
+                *(str(directory / path) for path in required_dirs),
+                *(str(directory / path) for path in rel_files),
+            ]
+            await self._shell(machine, shlex.join(args))
+            return
+
+        def prepare():
+            folder = Path(directory)
+            if (folder.exists() or folder.is_symlink()) and not folder.is_dir():
+                raise NexusError("文件已存在：{0}", status_code=409, values=(str(folder),))
+            folder.mkdir(parents=True, exist_ok=True)
+            for rel_dir in required_dirs:
+                target = folder / rel_dir
+                if (target.exists() or target.is_symlink()) and not target.is_dir():
+                    raise NexusError("文件已存在：{0}", status_code=409, values=(str(target),))
+            for rel_file in rel_files:
+                target = folder / rel_file
+                if target.is_dir():
+                    raise NexusError("文件已存在：{0}", status_code=409, values=(str(target),))
+                if not overwrite and (target.exists() or target.is_symlink()):
+                    raise NexusError("文件已存在：{0}", status_code=409, values=(str(target),))
+
+        await asyncio.to_thread(prepare)
+
     async def upload(
-        self, machine_id: str, directory: str, uploads, overwrite: bool = False
+        self,
+        machine_id: str,
+        directory: str,
+        uploads,
+        overwrite: bool = False,
+        relative_paths: list[str] | None = None,
+        directories: list[str] | None = None,
     ) -> dict:
         machine = self.machine(machine_id)
         folder = absolute_path(directory)
-        names = [upload.filename or "" for upload in uploads]
-        if not names or any(
-            name in {"", ".", ".."} or "/" in name or "\\" in name or "\0" in name for name in names
-        ):
-            raise NexusError("文件名无效")
-        if len(set(names)) != len(names):
+        if relative_paths:
+            if len(relative_paths) != len(uploads):
+                raise NexusError("请求内容有误", status_code=422)
+            rel_files = [relative_upload_path(value) for value in relative_paths]
+        else:
+            names = [upload.filename or "" for upload in uploads]
+            if any(
+                name in {"", ".", ".."} or "/" in name or "\\" in name or "\0" in name
+                for name in names
+            ):
+                raise NexusError("文件名无效")
+            rel_files = [PurePosixPath(name) for name in names]
+        rel_dirs = [relative_upload_path(value) for value in (directories or [])]
+        if not rel_files and not rel_dirs:
+            raise NexusError("选择文件", status_code=422)
+        if len(set(rel_files)) != len(rel_files):
             raise NexusError("同次上传的文件名不能重复")
+        required_dirs_set: set[PurePosixPath] = set()
+        for path in rel_files:
+            parent = path.parent
+            while parent != PurePosixPath("."):
+                required_dirs_set.add(parent)
+                parent = parent.parent
+        for path in rel_dirs:
+            current = path
+            while current != PurePosixPath("."):
+                required_dirs_set.add(current)
+                current = current.parent
+        if any(path in required_dirs_set for path in rel_files):
+            raise NexusError("同次上传的文件名不能重复")
+        required_dirs = sorted(required_dirs_set, key=lambda item: (len(item.parts), str(item)))
         try:
             with tempfile.TemporaryDirectory(
                 prefix="nexus-upload-", dir=self.staging_root()
             ) as staging:
-                await self._prepare(machine, folder, names, overwrite)
-                result = []
-                for upload, name in zip(uploads, names):
-                    local = Path(staging) / name
+                await self._prepare_tree(machine, folder, rel_files, required_dirs, overwrite)
+                staging_root = Path(staging)
 
-                    def save():
-                        with local.open("wb") as stream:
-                            shutil.copyfileobj(upload.file, stream, length=1024 * 1024)
+                def stage_dirs():
+                    for rel_dir in required_dirs:
+                        (staging_root / rel_dir).mkdir(parents=True, exist_ok=True)
+
+                if required_dirs:
+                    await asyncio.to_thread(stage_dirs)
+
+                result = []
+                for upload, rel_file in zip(uploads, rel_files):
+                    local = staging_root / rel_file
+
+                    def save(source_file=upload.file, target_path=local):
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        with target_path.open("wb") as stream:
+                            shutil.copyfileobj(source_file, stream, length=1024 * 1024)
 
                     await asyncio.to_thread(save)
-                    destination = str(folder / name)
-                    await self._put(local, machine, destination, False)
-                    result.append(file_info(local, destination))
+                    result.append(file_info(local, str(folder / rel_file)))
+
+                top_names = list(dict.fromkeys(path.parts[0] for path in [*rel_files, *rel_dirs]))
+                for top_name in top_names:
+                    source = staging_root / top_name
+                    destination = str(folder / top_name)
+                    await self._put(source, machine, destination, source.is_dir())
         except OSError as exc:
             raise NexusError(str(exc)) from exc
-        return {"machineId": machine_id, "directory": str(folder), "files": result}
+        payload = {"machineId": machine_id, "directory": str(folder), "files": result}
+        if rel_dirs:
+            payload["directories"] = [str(folder / rel_dir) for rel_dir in rel_dirs]
+        return payload
 
     async def download(self, machine_id: str, path: str):
         machine = self.machine(machine_id)

@@ -470,9 +470,18 @@ def create_app(
         except OSError as exc:
             logger.exception("Failed to prepare upload staging directory")
             raise NexusError(str(exc), status_code=500) from exc
-        form, directory, files, overwrite = await parse_upload_request(request, spool_dir)
+        form, directory, files, overwrite, relative_paths, directories = await parse_upload_request(
+            request, spool_dir
+        )
         try:
-            return await service.files.upload(machine_id, directory, files, overwrite)
+            return await service.files.upload(
+                machine_id,
+                directory,
+                files,
+                overwrite,
+                relative_paths=relative_paths,
+                directories=directories,
+            )
         finally:
             await form.close()
 

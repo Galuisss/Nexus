@@ -135,3 +135,167 @@ class FileUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(stale_upload.exists())
         self.assertFalse(stale_download.exists())
         self.assertTrue(unrelated.exists())
+
+    async def test_upload_nested_folder_tree_and_empty_directories(self):
+        response = await self.client.post(
+            "/api/machines/local/files",
+            data={
+                "directory": str(self.target_dir),
+                "relativePaths": ["docs/readme.md", "docs/sub/note.txt"],
+                "directories": ["docs/empty"],
+            },
+            files=[
+                ("files", ("readme.md", b"# Hello", "text/markdown")),
+                ("files", ("note.txt", b"nested", "text/plain")),
+            ],
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(
+            [item["path"] for item in body["files"]],
+            [
+                str(self.target_dir / "docs/readme.md"),
+                str(self.target_dir / "docs/sub/note.txt"),
+            ],
+        )
+        self.assertEqual(body["directories"], [str(self.target_dir / "docs/empty")])
+        self.assertEqual((self.target_dir / "docs/readme.md").read_bytes(), b"# Hello")
+        self.assertEqual((self.target_dir / "docs/sub/note.txt").read_bytes(), b"nested")
+        self.assertTrue((self.target_dir / "docs/empty").is_dir())
+
+        empty_only = await self.client.post(
+            "/api/machines/local/files",
+            headers={"Content-Type": "multipart/form-data; boundary=emptybound"},
+            content=(
+                b'--emptybound\r\nContent-Disposition: form-data; name="directory"\r\n\r\n'
+                + str(self.target_dir).encode()
+                + b'\r\n--emptybound\r\nContent-Disposition: form-data; name="directories"\r\n\r\n'
+                + b"solo-empty/nested\r\n--emptybound--\r\n"
+            ),
+        )
+        self.assertEqual(empty_only.status_code, 200, empty_only.text)
+        self.assertTrue((self.target_dir / "solo-empty/nested").is_dir())
+
+    async def test_upload_nested_conflicts_are_atomic_and_overwrite_merges(self):
+        (self.target_dir / "docs").mkdir(parents=True)
+        (self.target_dir / "docs/keep.txt").write_bytes(b"keep")
+        (self.target_dir / "docs/existing.txt").write_bytes(b"old")
+
+        conflict = await self.client.post(
+            "/api/machines/local/files",
+            data={
+                "directory": str(self.target_dir),
+                "relativePaths": ["docs/new.txt", "docs/existing.txt"],
+            },
+            files=[
+                ("files", ("new.txt", b"fresh", "text/plain")),
+                ("files", ("existing.txt", b"updated", "text/plain")),
+            ],
+        )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertFalse((self.target_dir / "docs/new.txt").exists())
+        self.assertEqual((self.target_dir / "docs/existing.txt").read_bytes(), b"old")
+
+        replaced = await self.client.post(
+            "/api/machines/local/files",
+            data={
+                "directory": str(self.target_dir),
+                "overwrite": "true",
+                "relativePaths": ["docs/new.txt", "docs/existing.txt"],
+            },
+            files=[
+                ("files", ("new.txt", b"fresh", "text/plain")),
+                ("files", ("existing.txt", b"updated", "text/plain")),
+            ],
+        )
+        self.assertEqual(replaced.status_code, 200, replaced.text)
+        self.assertEqual((self.target_dir / "docs/keep.txt").read_bytes(), b"keep")
+        self.assertEqual((self.target_dir / "docs/new.txt").read_bytes(), b"fresh")
+        self.assertEqual((self.target_dir / "docs/existing.txt").read_bytes(), b"updated")
+
+        # Cannot replace an existing directory with a file, or a file with a directory.
+        dir_as_file = await self.client.post(
+            "/api/machines/local/files",
+            data={"directory": str(self.target_dir), "overwrite": "true"},
+            files=[("files", ("docs", b"nope", "text/plain"))],
+        )
+        self.assertEqual(dir_as_file.status_code, 409)
+
+        file_as_dir = await self.client.post(
+            "/api/machines/local/files",
+            data={
+                "directory": str(self.target_dir),
+                "overwrite": "true",
+                "relativePaths": ["docs/keep.txt/child.txt"],
+            },
+            files=[("files", ("child.txt", b"nope", "text/plain"))],
+        )
+        self.assertEqual(file_as_dir.status_code, 409)
+
+    async def test_upload_rejects_invalid_relative_paths(self):
+        for bad_path in ("../escape.txt", "/abs.txt", "a//b.txt", "a/./b.txt", "a\\b.txt"):
+            response = await self.client.post(
+                "/api/machines/local/files",
+                data={"directory": str(self.target_dir), "relativePaths": [bad_path]},
+                files=[("files", ("x.txt", b"data", "text/plain"))],
+            )
+            self.assertEqual(response.status_code, 400, f"expected 400 for {bad_path}")
+
+        mismatch = await self.client.post(
+            "/api/machines/local/files",
+            data={"directory": str(self.target_dir), "relativePaths": ["a.txt", "b.txt"]},
+            files=[("files", ("a.txt", b"data", "text/plain"))],
+        )
+        self.assertEqual(mismatch.status_code, 422)
+
+        collision = await self.client.post(
+            "/api/machines/local/files",
+            data={"directory": str(self.target_dir), "relativePaths": ["dup", "dup/child.txt"]},
+            files=[
+                ("files", ("dup", b"1", "text/plain")),
+                ("files", ("child.txt", b"2", "text/plain")),
+            ],
+        )
+        self.assertEqual(collision.status_code, 400)
+
+    async def test_ssh_nested_upload_batches_prepare_and_recursive_scp(self):
+        files_service = self.app.state.service.files
+        ssh_machine = {"id": "remote", "transport": "ssh", "host": "devbox", "user": "alice"}
+        shell_calls = []
+        scp_calls = []
+
+        async def fake_shell(machine, script):
+            shell_calls.append(script)
+            return b""
+
+        async def fake_scp(machine, source, target, recursive=False):
+            scp_calls.append((Path(source).name, Path(source).is_dir(), target, recursive))
+
+        with (
+            patch.object(files_service, "machine", return_value=ssh_machine),
+            patch.object(files_service, "_shell", side_effect=fake_shell),
+            patch.object(files_service, "_scp", side_effect=fake_scp),
+        ):
+            response = await self.client.post(
+                "/api/machines/remote/files",
+                data={
+                    "directory": "/srv/work",
+                    "relativePaths": ["pkg/a.py", "pkg/sub/b.py", "top.txt"],
+                    "directories": ["pkg/empty"],
+                },
+                files=[
+                    ("files", ("a.py", b"a", "text/x-python")),
+                    ("files", ("b.py", b"b", "text/x-python")),
+                    ("files", ("top.txt", b"t", "text/plain")),
+                ],
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(shell_calls), 1)
+        self.assertEqual(
+            scp_calls,
+            [
+                ("pkg", True, "alice@devbox:/srv/work", True),
+                ("top.txt", False, "alice@devbox:/srv/work", False),
+            ],
+        )

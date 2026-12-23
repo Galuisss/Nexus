@@ -1,7 +1,10 @@
 import { errorText, setFeedback } from './feedback.js';
 import { t } from './i18n.js';
 import { api, query, responseError } from './api.js';
-import { fileUrl, filePreviewUrl, localFilePath, newImageVersion } from './files.js';
+import {
+  collectDroppedItems, filePreviewUrl, fileUrl, isExternalFileDrag,
+  localFilePath, newImageVersion, snapshotDroppedEntries, startFileDrag, uploadDirectoryItems,
+} from './files.js';
 import { icon } from './icons.js';
 import { h } from './views.js';
 import { markdown } from './markdown.js';
@@ -34,6 +37,11 @@ function htmlWithBase(html, baseUrl) {
   return `${tag}${html}`;
 }
 const editorText = text => text.replace(/\r\n?/g, '\n');
+const directoryName = path => {
+  if (!path || path === '/') return '/';
+  const trimmed = path.replace(/\/+$/, '');
+  return trimmed.split('/').pop() || '/';
+};
 const positionStorageKey = 'nexus-file-positions';
 const positionKey = (machineId, path) => JSON.stringify([machineId, path]);
 
@@ -52,7 +60,15 @@ export class FileBrowser {
     this.entries = [];
     this.navigation = 0;
     this.objectUrl = null;
+    this.draggingOut = false;
+    this.dropTarget = null;
+    this.draggedElement = null;
+    this.uploadQueue = [];
+    this.uploading = false;
+    this.uploadAbort = null;
+    this.uploadShowTimer = null;
     this.setupContextMenu();
+    this.setupDragAndDrop();
     $('files-open-nav').addEventListener('click', onOpenNavigation);
     this.machineFilter = setupMachineFilter(([machine]) => {
       this.open({ machines: this.machines, machineId: machine.id });
@@ -217,6 +233,293 @@ export class FileBrowser {
       const bounds = event.target.getBoundingClientRect();
       show(event, bounds.left + 20, event.target === list ? bounds.top + 20 : bounds.bottom);
     });
+  }
+
+  setupDragAndDrop() {
+    const workspace = $('files-workspace');
+    const list = $('files-list');
+    const previewToolbar = $('files-preview-toolbar');
+    const previewContent = $('files-preview-content');
+
+    const beginFileDrag = (event, file, { useCustomGhost = true, draggedElement = null } = {}) => {
+      if (!file || file.isDirectory || !this.machineId) return;
+      clearTimeout(this.longPress);
+      this.longPress = null;
+      this.draggingOut = true;
+      this.clearDropTarget();
+      startFileDrag(event.dataTransfer, this.machineId, file);
+      if (useCustomGhost && event.dataTransfer?.setDragImage && document.body) {
+        const ghost = document.createElement('div');
+        ghost.className = 'files-drag-ghost';
+        ghost.innerHTML = `${icon(fileIcon(file.name))}<span>${h(file.name)}</span>`;
+        document.body.append(ghost);
+        event.dataTransfer.setDragImage(ghost, 18, 18);
+        requestAnimationFrame(() => ghost.remove());
+      }
+      if (draggedElement) {
+        draggedElement.classList.add('dragging');
+        this.draggedElement = draggedElement;
+      }
+    };
+
+    const endFileDrag = () => {
+      this.draggingOut = false;
+      this.draggedElement?.classList.remove('dragging');
+      this.draggedElement = null;
+      this.clearDropTarget();
+    };
+
+    list.addEventListener('dragstart', event => {
+      const row = event.target.closest?.('[data-file-entry]');
+      const file = row && this.entries[Number(row.dataset.fileEntry)];
+      if (!file || file.isDirectory) {
+        event.preventDefault();
+        return;
+      }
+      beginFileDrag(event, file, { useCustomGhost: true, draggedElement: row });
+    });
+
+    previewToolbar.addEventListener('dragstart', event => {
+      if (!this.file) return;
+      if (!event.target.closest?.('#files-preview-name, #files-preview-download')) return;
+      beginFileDrag(event, this.file, { useCustomGhost: true });
+    });
+
+    previewContent.addEventListener('dragstart', event => {
+      if (!this.file) return;
+      if (event.target.closest?.('.files-image img')) {
+        beginFileDrag(event, this.file, { useCustomGhost: false });
+      } else if (event.target.closest?.('button[data-download-path]')) {
+        beginFileDrag(event, this.file, { useCustomGhost: true });
+      }
+    });
+
+    workspace.addEventListener('dragend', endFileDrag);
+    window.addEventListener('dragend', endFileDrag);
+
+    workspace.addEventListener('dragenter', event => {
+      if (!isExternalFileDrag(event.dataTransfer, this.draggingOut)) return;
+      event.preventDefault();
+      const target = this.resolveDropTarget(event.target);
+      if (target) this.setDropTarget(target);
+    });
+
+    workspace.addEventListener('dragover', event => {
+      if (!isExternalFileDrag(event.dataTransfer, this.draggingOut)) return;
+      event.preventDefault();
+      const target = this.resolveDropTarget(event.target);
+      if (target) {
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        this.setDropTarget(target);
+      } else {
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+        this.clearDropTarget();
+      }
+    });
+
+    workspace.addEventListener('dragleave', event => {
+      if (!workspace.contains?.(event.relatedTarget)) this.clearDropTarget();
+    });
+
+    workspace.addEventListener('drop', event => {
+      if (!isExternalFileDrag(event.dataTransfer, this.draggingOut)) return;
+      event.preventDefault();
+      const target = this.resolveDropTarget(event.target);
+      this.clearDropTarget();
+      if (!target) return;
+      const snapshot = snapshotDroppedEntries(event.dataTransfer);
+      void this.handleDrop(this.machineId, target.directory, snapshot);
+    });
+
+    const showCancel = () => this.onCancelUpload?.();
+    const cancelHandler = event => {
+      if (event.target.closest?.('.files-upload-cancel')) showCancel();
+    };
+    $('files-upload-status')?.addEventListener('click', cancelHandler);
+
+    document.addEventListener('dragenter', event => {
+      if (workspace.hidden || !isExternalFileDrag(event.dataTransfer, this.draggingOut)) return;
+      workspace.classList.add('drag-active');
+    });
+    document.addEventListener('dragleave', event => {
+      if (!event.relatedTarget) this.clearDropTarget();
+    });
+    document.addEventListener('drop', () => this.clearDropTarget());
+
+    window.addEventListener('blur', () => this.clearDropTarget());
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Escape') this.clearDropTarget();
+    });
+  }
+
+  resolveDropTarget(targetNode) {
+    if (!this.machineId || !this.path) return null;
+    const row = targetNode?.closest?.('[data-file-entry]');
+    if (row) {
+      const entry = this.entries[Number(row.dataset.fileEntry)];
+      if (entry?.isDirectory) {
+        return { directory: entry.path, name: entry.name, element: row, kind: 'folder' };
+      }
+    }
+    const parentButton = targetNode?.closest?.('#files-parent');
+    if (parentButton && !parentButton.disabled && this.parent && this.parent !== this.path) {
+      return { directory: this.parent, name: directoryName(this.parent), element: parentButton, kind: 'parent' };
+    }
+    return { directory: this.path, name: directoryName(this.path), element: $('files-list'), kind: 'list' };
+  }
+
+  setDropTarget(target) {
+    const previous = this.dropTarget;
+    if (previous && previous.directory === target.directory && previous.element === target.element && previous.kind === target.kind) {
+      return;
+    }
+    if (previous) {
+      previous.element?.classList.remove('drop-target', 'drag-over');
+    }
+    $('files-workspace').classList.add('drag-active');
+    if (target.kind === 'list') {
+      $('files-list').classList.add('drag-over');
+    } else {
+      $('files-list').classList.remove('drag-over');
+      target.element?.classList.add('drop-target');
+    }
+    const indicator = $('files-drop-indicator');
+    if (indicator) {
+      indicator.innerHTML = `${icon('upload')}<span>${h(t("上传到 {0}", target.name))}</span>`;
+      indicator.hidden = false;
+    }
+    this.dropTarget = target;
+  }
+
+  clearDropTarget() {
+    if (this.dropTarget) {
+      this.dropTarget.element?.classList.remove('drop-target', 'drag-over');
+      this.dropTarget = null;
+    }
+    $('files-list').classList.remove('drag-over');
+    $('files-workspace').classList.remove('drag-active');
+    const indicator = $('files-drop-indicator');
+    if (indicator) indicator.hidden = true;
+  }
+
+  async handleDrop(machineId, directory, snapshot) {
+    let payload;
+    try {
+      payload = await collectDroppedItems(snapshot);
+    } catch {
+      this.toast("无法读取拖入的文件", true);
+      return;
+    }
+    if (!payload.files.length && !payload.directories.length) return;
+    this.uploadQueue.push({ machineId, directory, payload, overwrite: false });
+    if (!this.uploading) void this.drainUploadQueue();
+  }
+
+  async drainUploadQueue() {
+    if (this.uploading) return;
+    this.uploading = true;
+    try {
+      while (this.uploadQueue.length) {
+        const job = this.uploadQueue.shift();
+        await this.performUpload(job.machineId, job.directory, job.payload, job.overwrite);
+      }
+    } finally {
+      this.uploading = false;
+    }
+  }
+
+  showUploadStatus(label, percent, onCancel) {
+    this.onCancelUpload = onCancel;
+    const status = $('files-upload-status');
+    if (!status) return;
+    if (status.hidden || !status.querySelector('.files-upload-bar')) {
+      status.innerHTML = `<div class="files-upload-row"><span class="files-upload-label"></span><span class="files-upload-percent"></span><button type="button" class="icon-button small files-upload-cancel" aria-label="${t("取消上传")}" data-tooltip="${t("取消上传")}" data-i18n-aria-label="取消上传" data-i18n-data-tooltip="取消上传">${icon('x')}</button></div><div class="files-upload-track"><div class="files-upload-bar"></div></div>`;
+      status.hidden = false;
+    }
+    const labelNode = status.querySelector('.files-upload-label');
+    const percentNode = status.querySelector('.files-upload-percent');
+    const barNode = status.querySelector('.files-upload-bar');
+    if (labelNode) labelNode.textContent = label;
+    if (percentNode) percentNode.textContent = `${percent}%`;
+    if (barNode) barNode.style.width = `${percent}%`;
+  }
+
+  hideUploadStatus() {
+    clearTimeout(this.uploadShowTimer);
+    this.uploadShowTimer = null;
+    this.onCancelUpload = null;
+    const status = $('files-upload-status');
+    if (status) status.hidden = true;
+  }
+
+  async performUpload(machineId, directory, payload, overwrite = false) {
+    const fileCount = payload.files.length;
+    const dirCount = payload.directories.length;
+    const itemLabel = fileCount === 1 && !dirCount
+      ? payload.files[0].file.name
+      : fileCount > 0 ? t("{0} 个文件", fileCount) : t("{0} 个文件夹", dirCount);
+    const statusLabel = t("正在上传 {0}", itemLabel);
+    const controller = new AbortController();
+    this.uploadAbort = controller;
+    let progressPercent = 0;
+    let statusVisible = false;
+    this.uploadShowTimer = setTimeout(() => {
+      statusVisible = true;
+      this.showUploadStatus(statusLabel, progressPercent, () => controller.abort());
+    }, 150);
+
+    try {
+      const result = await uploadDirectoryItems(machineId, directory, {
+        files: payload.files,
+        directories: payload.directories,
+        overwrite,
+        signal: controller.signal,
+        onProgress: ({ loaded, total }) => {
+          if (!total) return;
+          progressPercent = Math.min(100, Math.round((loaded / total) * 100));
+          if (statusVisible) this.showUploadStatus(statusLabel, progressPercent, () => controller.abort());
+        },
+      });
+      this.hideUploadStatus();
+      const viewingTarget = this.machineId === machineId && (
+        this.path === directory || (this.path && directory.startsWith(`${this.path === '/' ? '' : this.path}/`))
+      );
+      if (viewingTarget) {
+        const overwrittenCurrent = Boolean(
+          this.file?.path && result?.files?.some(item => item.path === this.file.path),
+        );
+        await this.navigate(
+          { path: this.path, file: this.file?.path || null },
+          { reload: true, refreshPreview: overwrittenCurrent },
+        );
+      }
+      if (fileCount === 1 && !dirCount) {
+        this.toast({ messageTemplate: '已上传 {0}', messageValues: [payload.files[0].file.name] });
+      } else if (fileCount > 0) {
+        this.toast({ messageTemplate: '已上传 {0} 个文件', messageValues: [fileCount] });
+      } else {
+        this.toast({ messageTemplate: '已上传 {0} 个文件夹', messageValues: [dirCount] });
+      }
+    } catch (error) {
+      this.hideUploadStatus();
+      if (error?.name === 'AbortError') return;
+      if (error?.status === 409 && !overwrite && this.openModal) {
+        this.openModal({
+          title: t("文件已存在"),
+          submitLabel: t("覆盖"),
+          body: `<p class="files-conflict-message">${h(errorText(error))}</p>`,
+          onSubmit: () => {
+            this.closeModal();
+            this.uploadQueue.unshift({ machineId, directory, payload, overwrite: true });
+            if (!this.uploading) void this.drainUploadQueue();
+          },
+        });
+        return;
+      }
+      this.toast(error, true);
+    } finally {
+      if (this.uploadAbort === controller) this.uploadAbort = null;
+    }
   }
 
   create(machineId, directory, isDirectory) {
@@ -462,7 +765,7 @@ export class FileBrowser {
     $('files-parent').disabled = this.loading || !this.parent || this.path === this.parent;
   }
 
-  async navigate(destination, { index, direction = 0, reload = false } = {}) {
+  async navigate(destination, { index, direction = 0, reload = false, refreshPreview = true } = {}) {
     clearTimeout(this.searchTimer);
     const generation = ++this.navigation;
     this.abort?.abort();
@@ -506,7 +809,7 @@ export class FileBrowser {
           location = { ...history.entries[index] };
         }
       }
-      const replacePreview = this.path !== location.path || (this.file?.path || null) !== location.file || Boolean(direction) || (reload && !this.editing);
+      const replacePreview = this.path !== location.path || (this.file?.path || null) !== location.file || Boolean(direction) || (reload && refreshPreview && !this.editing);
       if (file && replacePreview) {
         try { preview = await this.readPreview(machineId, file, abort.signal); }
         catch (error) { preview = { kind: 'error', message: error }; }
@@ -564,7 +867,7 @@ export class FileBrowser {
 
   renderEntries() {
     const entries = this.entries.map((file, index) => ({ file, index }));
-    $('files-list').innerHTML = entries.length ? entries.map(({ file, index }) => `<div data-file-entry="${index}" class="files-entry ${this.file?.path === file.path ? 'selected' : ''}"><button type="button" class="files-entry-open" data-file-index="${index}" data-tooltip="${h(file.path)}">${icon(file.isDirectory ? 'folder' : fileIcon(file.name))}<span>${h(file.name)}</span>${file.isDirectory ? icon('chevron-right') : ''}</button>${file.isDirectory ? '' : `<button type="button" class="icon-button small files-entry-download" data-download-machine="${h(this.machineId)}" data-download-path="${h(file.path)}" aria-label="${t("下载 {0}", h(file.name))}" data-tooltip="${t("下载")}" data-i18n-data-tooltip="下载">${icon('download')}</button>`}</div>`).join('') : `<div class="list-empty" data-i18n="暂无文件">${t("暂无文件")}</div>`;
+    $('files-list').innerHTML = entries.length ? entries.map(({ file, index }) => `<div data-file-entry="${index}"${file.isDirectory ? '' : ' draggable="true"'} class="files-entry ${this.file?.path === file.path ? 'selected' : ''}${this.dropTarget?.kind === 'folder' && this.dropTarget.directory === file.path ? ' drop-target' : ''}"><button type="button" class="files-entry-open" data-file-index="${index}" data-tooltip="${h(file.path)}">${icon(file.isDirectory ? 'folder' : fileIcon(file.name))}<span>${h(file.name)}</span>${file.isDirectory ? icon('chevron-right') : ''}</button>${file.isDirectory ? '' : `<button type="button" class="icon-button small files-entry-download" data-download-machine="${h(this.machineId)}" data-download-path="${h(file.path)}" aria-label="${t("下载 {0}", h(file.name))}" data-tooltip="${t("下载")}" data-i18n-data-tooltip="下载">${icon('download')}</button>`}</div>`).join('') : `<div class="list-empty" data-i18n="暂无文件">${t("暂无文件")}</div>`;
   }
 
   pauseMedia() {
@@ -576,6 +879,7 @@ export class FileBrowser {
   hide() {
     this.rememberPosition();
     this.pauseMedia();
+    this.clearDropTarget();
   }
 
   resetPreview() {
@@ -599,6 +903,8 @@ export class FileBrowser {
     this.editable = false;
     $('files-workspace').classList.remove('previewing');
     $('files-preview-toolbar').hidden = true;
+    $('files-preview-name').draggable = false;
+    $('files-preview-download').draggable = false;
     $('files-edit-error').hidden = true;
     this.updateOpenInBrowser();
     this.updateEditorControls();
@@ -706,6 +1012,8 @@ export class FileBrowser {
     $('files-preview-toolbar').hidden = false;
     $('files-preview-name').textContent = file.name;
     $('files-preview-name').dataset.tooltip = file.path;
+    $('files-preview-name').draggable = true;
+    $('files-preview-download').draggable = true;
     Object.assign($('files-preview-download').dataset, { downloadMachine: this.machineId, downloadPath: file.path });
     $('files-preview-mode').hidden = true;
     const content = $('files-preview-content');
@@ -768,7 +1076,7 @@ export class FileBrowser {
   }
 
   renderDownload(message = this.file.name) {
-    $('files-preview-content').innerHTML = `<div class="files-empty">${icon(fileIcon(this.file.name))}<span>${h(message)}</span><button type="button" class="button subtle" data-download-machine="${h(this.machineId)}" data-download-path="${h(this.file.path)}">${t("{0}下载文件", icon('download'))}</button></div>`;
+    $('files-preview-content').innerHTML = `<div class="files-empty">${icon(fileIcon(this.file.name))}<span>${h(message)}</span><button type="button" class="button subtle" draggable="true" data-download-machine="${h(this.machineId)}" data-download-path="${h(this.file.path)}">${t("{0}下载文件", icon('download'))}</button></div>`;
   }
 
   renderText() {

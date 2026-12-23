@@ -63,6 +63,7 @@ document.addEventListener('focusout', event => {
   if (target?.contains(event.target)) hide();
 });
 document.addEventListener('pointerdown', hide, true);
+document.addEventListener('dragstart', hide, true);
 document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
 document.addEventListener('scroll', hide, true);
 window.addEventListener('resize', hide);

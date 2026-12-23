@@ -28,7 +28,9 @@ function makeNode(tag = 'div') {
     srcdoc: '',
     href: '',
     title: '',
+    draggable: false,
     referrerPolicy: '',
+    style: {},
     attributes: new Map(),
     isConnected: true,
     paused: false,
@@ -36,6 +38,7 @@ function makeNode(tag = 'div') {
     pauseCalls: 0,
     dataset: {},
     children: [],
+    parentElement: null,
     classList: {
       add(...items) { items.forEach(item => classes.add(item)); },
       remove(...items) { items.forEach(item => classes.delete(item)); },
@@ -51,7 +54,22 @@ function makeNode(tag = 'div') {
       listeners.set(type, list.filter(entry => !entry.once));
       for (const entry of list) entry.fn(event);
     },
-    append(...items) { this.children.push(...items); },
+    append(...items) {
+      for (const item of items) {
+        if (item && typeof item === 'object') item.parentElement = this;
+        this.children.push(item);
+      }
+    },
+    remove() {
+      if (!this.parentElement) return;
+      this.parentElement.children = this.parentElement.children.filter(child => child !== this);
+      this.parentElement = null;
+    },
+    contains(other) {
+      if (other === this) return true;
+      return (this.children || []).some(child => child === other || child.contains?.(other));
+    },
+    closest() { return null; },
     replaceChildren(...items) { this.children = [...items]; this.innerHTML = ''; },
     setAttribute(name, value) { this.attributes.set(name, String(value)); },
     getAttribute(name) { return this.attributes.get(name) ?? null; },
@@ -91,6 +109,7 @@ globalThis.document = {
   readyState: 'complete',
   fonts: { ready: Promise.resolve() },
   documentElement: { dataset: {} },
+  body: makeNode('body'),
   addEventListener() {},
   getElementById: getEl,
   querySelector() { return null; },
@@ -118,6 +137,21 @@ function createBrowser() {
   browser.editing = false;
   browser.editable = false;
   browser.saving = false;
+  browser.path = '/tmp';
+  browser.parent = '/';
+  browser.draggingOut = false;
+  browser.dropTarget = null;
+  browser.draggedElement = null;
+  browser.uploadQueue = [];
+  browser.uploading = false;
+  browser.uploadAbort = null;
+  browser.uploadShowTimer = null;
+  browser.onNavigate = () => {};
+  browser.toasts = [];
+  browser.toast = (message, error = false) => browser.toasts.push({ message, error });
+  browser.modals = [];
+  browser.openModal = options => browser.modals.push(options);
+  browser.closeModal = () => { browser.modalClosed = true; };
   return browser;
 }
 
@@ -260,4 +294,139 @@ test('HTML preview renders in sandboxed iframe without allow-same-origin, suppor
   browser.resetPreview();
   assert.equal(getEl('files-preview-open').hidden, true);
   assert.equal(getEl('files-preview-open').href, '');
+});
+
+test('renderEntries marks only files draggable and drag-out populates DownloadURL without activating drop zone', () => {
+  const browser = createBrowser();
+  browser.entries = [
+    { name: 'docs', path: '/tmp/docs', isDirectory: true },
+    { name: 'report.pdf', path: '/tmp/report.pdf', isDirectory: false, mimeType: 'application/pdf' },
+  ];
+  browser.renderEntries();
+  const listHtml = getEl('files-list').innerHTML;
+  assert.match(listHtml, /data-file-entry="0" class="files-entry/);
+  assert.match(listHtml, /data-file-entry="1" draggable="true" class="files-entry/);
+
+  browser.setupDragAndDrop();
+
+  const fileRow = makeNode('div');
+  fileRow.dataset.fileEntry = '1';
+  fileRow.closest = selector => (selector === '[data-file-entry]' ? fileRow : null);
+  const stored = new Map();
+  let dragImageSet = false;
+  const dataTransfer = {
+    effectAllowed: '',
+    types: ['Files'],
+    setData(type, value) { stored.set(type, value); },
+    setDragImage() { dragImageSet = true; },
+  };
+  getEl('files-list').dispatch('dragstart', { target: fileRow, dataTransfer, preventDefault() {} });
+
+  assert.equal(browser.draggingOut, true);
+  assert.equal(fileRow.classList.contains('dragging'), true);
+  assert.equal(dragImageSet, true);
+  assert.equal(dataTransfer.effectAllowed, 'copy');
+  assert.match(stored.get('DownloadURL'), /^application\/pdf:report\.pdf:http:\/\/localhost\/api\/machines\/local\/files\/download\?path=%2Ftmp%2Freport\.pdf$/);
+
+  // While dragging a file out of Nexus, hovering over the workspace must not trigger the upload drop zone.
+  let prevented = false;
+  getEl('files-workspace').dispatch('dragover', {
+    target: getEl('files-list'),
+    dataTransfer: { types: ['Files'], items: [{ kind: 'file' }] },
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, false);
+  assert.equal(getEl('files-workspace').classList.contains('drag-active'), false);
+
+  getEl('files-workspace').dispatch('dragend', {});
+  assert.equal(browser.draggingOut, false);
+  assert.equal(fileRow.classList.contains('dragging'), false);
+});
+
+test('external file drag highlights list or hovered folder, uploads dropped files without preview flicker, and handles 409 overwrite', async () => {
+  const browser = createBrowser();
+  browser.entries = [
+    { name: 'docs', path: '/tmp/docs', isDirectory: true },
+    { name: 'open.txt', path: '/tmp/open.txt', isDirectory: false },
+  ];
+  browser.file = browser.entries[1];
+  browser.setupDragAndDrop();
+
+  const folderRow = makeNode('div');
+  folderRow.dataset.fileEntry = '0';
+  folderRow.closest = selector => (selector === '[data-file-entry]' ? folderRow : null);
+
+  const dragData = { types: ['Files'], items: [{ kind: 'file' }], dropEffect: '' };
+  getEl('files-workspace').dispatch('dragover', {
+    target: folderRow,
+    dataTransfer: dragData,
+    preventDefault() {},
+  });
+  assert.equal(dragData.dropEffect, 'copy');
+  assert.equal(getEl('files-workspace').classList.contains('drag-active'), true);
+  assert.equal(folderRow.classList.contains('drop-target'), true);
+  assert.equal(getEl('files-drop-indicator').hidden, false);
+  assert.match(getEl('files-drop-indicator').innerHTML, /上传到 docs/);
+
+  // Dropping onto the folder uploads into /tmp/docs and refreshes without replacing unrelated preview.
+  const uploads = [];
+  const navigates = [];
+  browser.navigate = async (dest, opts) => { navigates.push({ dest, opts }); return true; };
+  globalThis.fetch = async (url, init) => {
+    uploads.push({ url, body: init.body });
+    return new Response(JSON.stringify({
+      machineId: 'local',
+      directory: '/tmp/docs',
+      files: [{ name: 'hello.txt', path: '/tmp/docs/hello.txt' }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  getEl('files-workspace').dispatch('drop', {
+    target: folderRow,
+    dataTransfer: {
+      types: ['Files'],
+      files: [new File(['hello'], 'hello.txt')],
+    },
+    preventDefault() {},
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(getEl('files-workspace').classList.contains('drag-active'), false);
+  assert.equal(folderRow.classList.contains('drop-target'), false);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].body.get('directory'), '/tmp/docs');
+  assert.equal(navigates.length, 1);
+  assert.equal(navigates[0].opts.refreshPreview, false);
+  assert.deepEqual(browser.toasts.at(-1), {
+    message: { messageTemplate: '已上传 {0}', messageValues: ['hello.txt'] },
+    error: false,
+  });
+
+  // Dropping a conflicting file (409) opens overwrite confirmation and retries with overwrite=true.
+  let attempt = 0;
+  globalThis.fetch = async (url, init) => {
+    attempt += 1;
+    if (attempt === 1) {
+      return new Response(JSON.stringify({
+        error: { message: '文件已存在：/tmp/open.txt', messageTemplate: '文件已存在：{0}', messageValues: ['/tmp/open.txt'] },
+      }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+    }
+    uploads.push({ url, body: init.body });
+    return new Response(JSON.stringify({
+      machineId: 'local',
+      directory: '/tmp',
+      files: [{ name: 'open.txt', path: '/tmp/open.txt' }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  await browser.handleDrop('local', '/tmp', { entries: [], files: [new File(['v2'], 'open.txt')] });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(browser.modals.length, 1);
+  assert.equal(browser.modals[0].submitLabel, '覆盖');
+
+  browser.modals[0].onSubmit();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(browser.modalClosed, true);
+  assert.equal(uploads.at(-1).body.get('overwrite'), 'true');
+  assert.equal(navigates.at(-1).opts.refreshPreview, true);
 });
