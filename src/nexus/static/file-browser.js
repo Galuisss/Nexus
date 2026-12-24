@@ -44,6 +44,34 @@ const directoryName = path => {
 };
 const positionStorageKey = 'nexus-file-positions';
 const positionKey = (machineId, path) => JSON.stringify([machineId, path]);
+const nonTextInputTypes = new Set([
+  'button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit',
+]);
+
+function isOtherEditable(node) {
+  if (!node) return false;
+  if (node.matches?.('.files-editor') || node.closest?.('.files-editor')) return false;
+  if (node.isContentEditable) return true;
+  const editable = node.closest?.('input, textarea, [contenteditable]');
+  if (!editable) return false;
+  if (editable.matches?.('input')) {
+    return !nonTextInputTypes.has((editable.type || 'text').toLowerCase());
+  }
+  if (editable.matches?.('[contenteditable]')) {
+    return editable.getAttribute?.('contenteditable') !== 'false';
+  }
+  return true;
+}
+
+function selectElementContents(element) {
+  const selection = window.getSelection?.();
+  if (!selection || typeof document.createRange !== 'function') return false;
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return true;
+}
 
 export class FileBrowser {
   constructor({ onNavigate, onBack, onOpenNavigation, onOpenTerminal, openModal, closeModal, toast }) {
@@ -111,13 +139,34 @@ export class FileBrowser {
     });
     $('files-edit').addEventListener('click', () => {
       this.draft = editorText(this.text);
+      this.editReturnSource = Boolean(this.source);
+      this.editorSelection = { start: 0, end: 0 };
+      const content = $('files-preview-content');
+      const entry = this.currentEntry;
+      if (entry && content.classList.contains('files-text')) {
+        entry.editorScroll = { top: content.scrollTop || 0, left: content.scrollLeft || 0 };
+      }
       this.setTextMode(true, true);
     });
     $('files-save').addEventListener('click', () => this.save());
     $('files-cancel').addEventListener('click', () => {
       if (!this.canLeave()) return;
       $('files-edit-error').hidden = true;
-      this.setTextMode(false);
+      const editor = $('files-preview-content').querySelector('.files-editor');
+      const editorScroll = editor ? { top: editor.scrollTop || 0, left: editor.scrollLeft || 0 } : null;
+      const returnSource = Boolean(this.editReturnSource);
+      const entry = this.currentEntry;
+      const returningTextView = returnSource || (
+        this.file
+        && !markdownPattern.test(this.file.name)
+        && !(this.htmlUrl && htmlPattern.test(this.file.name))
+        && !this.email
+      );
+      if (entry && editorScroll && returningTextView) {
+        entry[returnSource ? 'sourceScroll' : 'previewScroll'] = editorScroll;
+      }
+      this.setTextMode(returnSource);
+      $('files-preview-content').focus?.({ preventScroll: true });
     });
     for (const container of [$('files-list'), $('files-preview-content')]) {
       container.addEventListener('scroll', () => this.rememberPosition(), { capture: true, passive: true });
@@ -139,15 +188,10 @@ export class FileBrowser {
       this.updateEditorControls();
     });
     $('files-preview-content').addEventListener('keydown', event => {
-      if (event.key !== 'Tab' || !event.target.matches('.files-editor')) return;
-      event.preventDefault();
-      event.target.setRangeText('\t', event.target.selectionStart, event.target.selectionEnd, 'end');
-      event.target.dispatchEvent(new Event('input', { bubbles: true }));
+      this.handleEditorKeydown(event);
     });
     document.addEventListener('keydown', event => {
-      if (!this.editing || $('files-workspace').hidden || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
-      event.preventDefault();
-      this.save();
+      this.handleKeydown(event);
     });
     window.addEventListener('beforeunload', event => {
       flushPosition();
@@ -169,6 +213,75 @@ export class FileBrowser {
       const path = link.dataset.filePath;
       this.openPath(path);
     });
+  }
+
+  handleEditorKeydown(event) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    const editor = event.target;
+    if (event.key !== 'Tab' || !editor?.matches?.('.files-editor')) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || editor.readOnly || editor.disabled) return;
+    event.preventDefault();
+    let inserted = false;
+    try {
+      inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, '\t');
+    } catch {
+      inserted = false;
+    }
+    if (!inserted) {
+      editor.setRangeText('\t', editor.selectionStart, editor.selectionEnd, 'end');
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  handleKeydown(event) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if ($('files-workspace').hidden) return;
+    if (document.querySelector?.('dialog[open]')) return;
+    const mod = (event.ctrlKey !== event.metaKey) && !event.altKey && !event.shiftKey;
+    if (!mod) return;
+    const key = (event.key || '').toLowerCase();
+    if (key === 's') {
+      if (!this.editing) return;
+      event.preventDefault();
+      this.save();
+      return;
+    }
+    if (key === 'a') {
+      this.handleSelectAll(event);
+    }
+  }
+
+  handleSelectAll(event) {
+    const target = event.target?.closest ? event.target : document.activeElement;
+    if (isOtherEditable(target)) return false;
+    if (target?.matches?.('.files-editor') || document.activeElement?.matches?.('.files-editor')) return false;
+    const content = $('files-preview-content');
+    const editor = content.querySelector('.files-editor');
+    if (editor) {
+      event.preventDefault();
+      const { scrollTop, scrollLeft } = editor;
+      editor.focus?.({ preventScroll: true });
+      if (typeof editor.setSelectionRange === 'function') {
+        editor.setSelectionRange(0, editor.value.length);
+      } else {
+        editor.select?.();
+      }
+      if (scrollTop !== undefined) editor.scrollTop = scrollTop;
+      if (scrollLeft !== undefined) editor.scrollLeft = scrollLeft;
+      return true;
+    }
+    event.preventDefault();
+    if (content.classList.contains('files-text')) {
+      return selectElementContents(content.querySelector('pre') || content);
+    }
+    if (content.classList.contains('files-markdown')) {
+      return selectElementContents(content);
+    }
+    const previewError = content.querySelector('.files-preview-error');
+    if (previewError) {
+      return selectElementContents(previewError);
+    }
+    return false;
   }
 
   setupContextMenu() {
@@ -624,9 +737,11 @@ export class FileBrowser {
     if (!this.dirty || this.saving) return;
     const content = this.text.includes('\r\n') ? this.draft.replace(/\n/g, '\r\n')
       : this.text.includes('\r') && !this.text.includes('\n') ? this.draft.replace(/\n/g, '\r') : this.draft;
+    const editor = $('files-preview-content').querySelector('.files-editor');
+    const active = document.activeElement;
+    const restoreFocus = Boolean(editor && (!active || active === document.body || active === editor || active === $('files-save')));
     this.saving = true;
     this.updateEditorControls();
-    const editor = $('files-preview-content').querySelector('.files-editor');
     if (editor) editor.readOnly = true;
     try {
       await api(`/machines/${encodeURIComponent(this.machineId)}/files/text`, {
@@ -643,6 +758,10 @@ export class FileBrowser {
       this.saving = false;
       if (editor) editor.readOnly = false;
       this.updateEditorControls();
+      const after = document.activeElement;
+      if (restoreFocus && this.editing && editor?.isConnected && (!after || after === document.body || after === $('files-save'))) {
+        editor.focus?.({ preventScroll: true });
+      }
     }
   }
 
@@ -745,6 +864,10 @@ export class FileBrowser {
   }
 
   setTextMode(source, editing = false) {
+    const editor = $('files-preview-content').querySelector('.files-editor');
+    if (editor && Number.isFinite(editor.selectionStart) && Number.isFinite(editor.selectionEnd)) {
+      this.editorSelection = { start: editor.selectionStart, end: editor.selectionEnd };
+    }
     this.rememberPosition();
     this.source = source;
     this.editing = editing;
@@ -884,6 +1007,14 @@ export class FileBrowser {
       if ($('files-directory').value === draft) $('files-directory').value = this.path;
       $('files-error').hidden = true;
       this.renderEntries();
+      if (replacePreview && file && !this.editing) {
+        const content = $('files-preview-content');
+        const active = document.activeElement;
+        if ((!active || active === document.body)
+          && (content.classList.contains('files-text') || content.classList.contains('files-markdown'))) {
+          content.focus?.({ preventScroll: true });
+        }
+      }
       this.route();
       this.restorePosition(entry, generation);
       return true;
@@ -939,6 +1070,8 @@ export class FileBrowser {
     this.draft = '';
     this.editing = false;
     this.editable = false;
+    this.editReturnSource = false;
+    this.editorSelection = null;
     $('files-workspace').classList.remove('previewing');
     $('files-preview-toolbar').hidden = true;
     $('files-preview-name').draggable = false;
@@ -1151,7 +1284,10 @@ export class FileBrowser {
       content.innerHTML = `<textarea class="files-editor" aria-label="${t("文件内容")}" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" data-i18n-aria-label="文件内容"></textarea>`;
       const editor = content.querySelector('textarea');
       editor.value = text;
-      editor.focus();
+      const start = Math.min(this.editorSelection?.start ?? 0, text.length);
+      const end = Math.min(this.editorSelection?.end ?? start, text.length);
+      editor.setSelectionRange?.(start, end);
+      editor.focus({ preventScroll: true });
       return;
     }
     content.className = `files-preview-content ${rendered ? 'markdown files-markdown' : 'files-text'}`;

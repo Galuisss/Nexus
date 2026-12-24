@@ -2351,7 +2351,7 @@ document.addEventListener('keydown', composer.submitOnEnter);
 document.addEventListener('keydown', event => {
   if ($('offline-screen').open) return;
   if (state.section === 'terminals' && event.target.closest('.xterm')) return;
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); run(newThreadModal)(); }
+  if ((event.metaKey !== event.ctrlKey) && !event.altKey && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && !$('modal').open && event.key.toLowerCase() === 'k') { event.preventDefault(); run(newThreadModal)(); }
   if (event.key === 'Escape') { hideNavigation(); $('thread-menu').open = false; }
 });
 window.addEventListener('hashchange', run(async () => {

@@ -15,12 +15,18 @@ function makeNode(tag = 'div') {
   const classes = new Set();
   const node = {
     tagName: tag.toUpperCase(),
-    className: '',
+    get className() { return [...classes].join(' '); },
+    set className(value) {
+      classes.clear();
+      String(value || '').split(/\s+/).filter(Boolean).forEach(item => classes.add(item));
+    },
     innerHTML: '',
     textContent: '',
     value: '',
+    type: '',
     hidden: false,
     disabled: false,
+    readOnly: false,
     controls: false,
     preload: '',
     playsInline: false,
@@ -30,6 +36,12 @@ function makeNode(tag = 'div') {
     title: '',
     draggable: false,
     referrerPolicy: '',
+    scrollTop: 0,
+    scrollLeft: 0,
+    selectionStart: 0,
+    selectionEnd: 0,
+    focusCalls: 0,
+    lastFocusOptions: null,
     style: {},
     offsetWidth: 0,
     offsetHeight: 0,
@@ -47,14 +59,42 @@ function makeNode(tag = 'div') {
       contains(item) { return classes.has(item); },
     },
     get firstElementChild() { return this.children[0] || null; },
-    matches() { return false; },
+    matches(selector) {
+      return selector.split(',').some(part => {
+        const token = part.trim();
+        if (!token) return false;
+        if (token.startsWith('.')) return classes.has(token.slice(1));
+        if (token === '[contenteditable]') return this.attributes.has('contenteditable');
+        return token.toUpperCase() === this.tagName;
+      });
+    },
     showPopover() { this._popoverOpen = true; },
     hidePopover() { this._popoverOpen = false; },
-    focus() {},
+    focus(options) {
+      this.focusCalls += 1;
+      this.lastFocusOptions = options ?? null;
+      globalThis.document.activeElement = this;
+    },
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+    select() {
+      this.selectionStart = 0;
+      this.selectionEnd = this.value.length;
+    },
+    setRangeText(replacement, start, end) {
+      this.value = this.value.slice(0, start) + replacement + this.value.slice(end);
+      this.selectionStart = this.selectionEnd = start + replacement.length;
+    },
     addEventListener(type, fn, opts) {
       const list = listeners.get(type) || [];
       list.push({ fn, once: Boolean(opts?.once) });
       listeners.set(type, list);
+    },
+    dispatchEvent(event) {
+      this.dispatch(event.type, event);
+      return true;
     },
     dispatch(type, event = {}) {
       const list = listeners.get(type) || [];
@@ -76,8 +116,21 @@ function makeNode(tag = 'div') {
       if (other === this) return true;
       return (this.children || []).some(child => child === other || child.contains?.(other));
     },
-    closest() { return null; },
-    replaceChildren(...items) { this.children = [...items]; this.innerHTML = ''; },
+    closest(selector) {
+      let current = this;
+      while (current) {
+        if (current.matches?.(selector)) return current;
+        current = current.parentElement;
+      }
+      return null;
+    },
+    replaceChildren(...items) {
+      for (const item of items) {
+        if (item && typeof item === 'object') item.parentElement = this;
+      }
+      this.children = [...items];
+      this.innerHTML = '';
+    },
     setAttribute(name, value) { this.attributes.set(name, String(value)); },
     getAttribute(name) { return this.attributes.get(name) ?? null; },
     removeAttribute(name) {
@@ -91,11 +144,10 @@ function makeNode(tag = 'div') {
     scrollTo() {},
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
     querySelectorAll(selector) {
-      const tags = selector.split(',').map(part => part.trim().toUpperCase());
       const matches = [];
       const walk = current => {
         for (const child of current.children || []) {
-          if (tags.includes(child.tagName)) matches.push(child);
+          if (child?.matches?.(selector)) matches.push(child);
           walk(child);
         }
       };
@@ -538,4 +590,270 @@ test('context menu adds Copy path for both folders and files', async () => {
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(copied.at(-1), '/tmp/notes.md');
   assert.deepEqual(browser.toasts.at(-1), { message: '地址已复制', error: false });
+});
+
+test('Ctrl+A selects only file text in text, markdown, and editor views without hijacking other inputs or modals', () => {
+  const browser = createBrowser();
+  getEl('files-workspace').hidden = false;
+
+  const selectedRanges = [];
+  const selection = {
+    removeAllRanges() { selectedRanges.length = 0; },
+    addRange(range) { selectedRanges.push(range); },
+  };
+  globalThis.window.getSelection = () => selection;
+  globalThis.document.createRange = () => ({
+    node: null,
+    selectNodeContents(node) { this.node = node; },
+  });
+  globalThis.document.activeElement = globalThis.document.body;
+
+  // Plain text view: selects only <pre> inside #files-preview-content.
+  const content = getEl('files-preview-content');
+  const pre = makeNode('pre');
+  pre.textContent = 'line 1\nline 2';
+  content.className = 'files-preview-content files-text';
+  content.replaceChildren(pre);
+
+  let prevented = false;
+  browser.handleKeydown({
+    key: 'a',
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: globalThis.document.body,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(selectedRanges.length, 1);
+  assert.equal(selectedRanges[0].node, pre);
+
+  // Markdown view: selects only #files-preview-content.
+  selectedRanges.length = 0;
+  content.className = 'files-preview-content markdown files-markdown';
+  content.replaceChildren(makeNode('p'));
+  prevented = false;
+  browser.handleKeydown({
+    key: 'A',
+    ctrlKey: false,
+    metaKey: true,
+    altKey: false,
+    shiftKey: false,
+    target: globalThis.document.body,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(selectedRanges.length, 1);
+  assert.equal(selectedRanges[0].node, content);
+
+  // Editing mode when focus dropped outside textarea (e.g. after Save): focuses editor and selects all editor text without scroll jump.
+  const editor = makeNode('textarea');
+  editor.className = 'files-editor';
+  editor.value = 'alpha\nbeta\ngamma';
+  editor.scrollTop = 120;
+  editor.scrollLeft = 15;
+  content.className = 'files-preview-content files-editing';
+  content.replaceChildren(editor);
+  globalThis.document.activeElement = globalThis.document.body;
+
+  prevented = false;
+  browser.handleKeydown({
+    key: 'a',
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: globalThis.document.body,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(globalThis.document.activeElement, editor);
+  assert.deepEqual(editor.lastFocusOptions, { preventScroll: true });
+  assert.equal(editor.selectionStart, 0);
+  assert.equal(editor.selectionEnd, editor.value.length);
+  assert.equal(editor.scrollTop, 120);
+  assert.equal(editor.scrollLeft, 15);
+
+  // When focus is already inside .files-editor, let browser native select-all handle it.
+  prevented = false;
+  browser.handleKeydown({
+    key: 'a',
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: editor,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, false);
+
+  // When focus is inside another input (search/address bar), never intercept Ctrl+A.
+  const searchInput = makeNode('input');
+  searchInput.type = 'search';
+  globalThis.document.activeElement = searchInput;
+  prevented = false;
+  browser.handleKeydown({
+    key: 'a',
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: searchInput,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, false);
+
+  // Non-text preview (e.g. image/empty): preventDefault so Ctrl+A does not select the entire app chrome.
+  selectedRanges.length = 0;
+  content.className = 'files-preview-content';
+  content.replaceChildren(makeNode('div'));
+  globalThis.document.activeElement = globalThis.document.body;
+  prevented = false;
+  browser.handleKeydown({
+    key: 'a',
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: globalThis.document.body,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(selectedRanges.length, 0);
+
+  // When a modal dialog is open, do not intercept Ctrl+A or Ctrl+S.
+  const prevQuerySelector = globalThis.document.querySelector;
+  globalThis.document.querySelector = sel => (sel === 'dialog[open]' ? makeNode('dialog') : null);
+  try {
+    let saved = false;
+    browser.editing = true;
+    browser.save = () => { saved = true; };
+    prevented = false;
+    browser.handleKeydown({
+      key: 'a',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      target: globalThis.document.body,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, false);
+
+    browser.handleKeydown({
+      key: 's',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      target: globalThis.document.body,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, false);
+    assert.equal(saved, false);
+  } finally {
+    globalThis.document.querySelector = prevQuerySelector;
+  }
+});
+
+test('Tab in editor ignores modifiers/Shift/readOnly and uses execCommand to preserve undo history', () => {
+  const browser = createBrowser();
+  const editor = makeNode('textarea');
+  editor.className = 'files-editor';
+  editor.value = 'hello';
+  editor.setSelectionRange(2, 2);
+
+  // Ctrl+Tab, Alt+Tab, Shift+Tab must not insert a tab or preventDefault.
+  for (const mods of [
+    { ctrlKey: true },
+    { metaKey: true },
+    { altKey: true },
+    { shiftKey: true },
+  ]) {
+    let prevented = false;
+    browser.handleEditorKeydown({
+      key: 'Tab',
+      target: editor,
+      ...mods,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, false);
+    assert.equal(editor.value, 'hello');
+  }
+
+  // Read-only editor (during save) must not mutate value on Tab.
+  editor.readOnly = true;
+  let prevented = false;
+  browser.handleEditorKeydown({
+    key: 'Tab',
+    target: editor,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, false);
+  assert.equal(editor.value, 'hello');
+  editor.readOnly = false;
+
+  // Uses document.execCommand('insertText') when supported so native undo stack stays intact.
+  const commands = [];
+  globalThis.document.execCommand = (cmd, ui, val) => {
+    commands.push([cmd, ui, val]);
+    editor.setRangeText(val, editor.selectionStart, editor.selectionEnd);
+    return true;
+  };
+  try {
+    prevented = false;
+    browser.handleEditorKeydown({
+      key: 'Tab',
+      target: editor,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, true);
+    assert.deepEqual(commands, [['insertText', false, '\t']]);
+    assert.equal(editor.value, 'he\tllo');
+  } finally {
+    delete globalThis.document.execCommand;
+  }
+
+  // Falls back to setRangeText + input event when execCommand is unavailable.
+  let inputFired = false;
+  editor.addEventListener('input', () => { inputFired = true; });
+  prevented = false;
+  browser.handleEditorKeydown({
+    key: 'Tab',
+    target: editor,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(inputFired, true);
+  assert.equal(editor.value, 'he\t\tllo');
+});
+
+test('save restores focus to editor when Save button disabled focus onto body', async () => {
+  const browser = createBrowser();
+  browser.file = { name: 'notes.txt', path: '/tmp/notes.txt' };
+  browser.text = 'old';
+  browser.draft = 'new';
+  browser.editing = true;
+  browser.editable = true;
+
+  const editor = makeNode('textarea');
+  editor.className = 'files-editor';
+  editor.value = 'new';
+  getEl('files-preview-content').replaceChildren(editor);
+
+  // Simulate user clicking #files-save: activeElement is #files-save, then disabled drops focus to body.
+  globalThis.document.activeElement = getEl('files-save');
+  globalThis.fetch = async () => {
+    globalThis.document.activeElement = globalThis.document.body;
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  await browser.save();
+  assert.equal(browser.text, 'new');
+  assert.equal(globalThis.document.activeElement, editor);
+  assert.deepEqual(editor.lastFocusOptions, { preventScroll: true });
 });
