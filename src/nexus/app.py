@@ -721,6 +721,13 @@ def create_app(
             machine_id, thread_id, include_shared_context=includeSharedContext
         )
 
+    @app.get("/api/machines/{machine_id}/threads/{thread_id}/agents")
+    async def thread_agents(machine_id: str, thread_id: str):
+        return JSONResponse(
+            await service.agent_limits.list_agents(machine_id, thread_id),
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/hook")
     async def agent_control_hook(machine_id: str, thread_id: str, body: dict = Body(...)):
         return await service.agent_limits.hook(

@@ -36,7 +36,9 @@ The session header shows its six-character ID beneath the title; clicking it cop
 
 Developer input opens a side panel with three stacked selection rows: base model instructions, runtime developer instructions, and custom developer instructions. Selecting a row shows its full content below; one section is visible at a time. Up/Down and Home/End navigate the rows. Each section retains its scroll position while switching, and refreshes preserve the selection and existing content. Custom instructions include the session's Nexus Tool call rules and configured developer instructions. Copy actions retain complete instruction text and tool definitions.
 
-At widths up to 720px, the session header shows Back, the single-line session title and ID, Side Chat, and More; icon buttons have 44px targets. Background tasks, project terminal, and group membership actions appear in More. The compaction count stays out of the mobile header; the context-usage popover includes the completed compaction count. Desktop keeps its header shortcuts.
+At widths up to 720px, the session header shows Back, the single-line session title and ID, Side Chat, and More; icon buttons have 44px targets. Agents, background tasks, project terminal, and group membership actions appear in More. The compaction count stays out of the mobile header; the context-usage popover includes the completed compaction count. Desktop keeps its header shortcuts.
+
+The conversation Agents drawer lists the enclosing session's `/root` main agent and every known subagent, grouping running agents above other agents and updating live from SSE events. Clicking any entry switches directly between `/root` and subagent views while keeping the drawer open on desktop and closing it on mobile; unnamed subagents display their agent path or nickname in the header title. Subagents remain excluded from session lists and group chats.
 
 Submissions appear immediately in main and side conversations, reconcile by `clientUserMessageId` against events and snapshots, and retain failed messages with a retry action.
 

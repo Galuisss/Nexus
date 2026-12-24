@@ -866,5 +866,10 @@ export default {
   "打开路径": "Open path",
   "复制地址": "Copy path",
   "地址已复制": "Path copied",
+  "代理列表": "Agents",
+  "代理列表 · {0}": "Agents · {0}",
+  "刷新代理列表": "Refresh agents",
+  "关闭代理列表": "Close agents",
+  "暂无代理": "No agents",
   "任务完成后会在这里提醒你。": "You’ll be notified here when a task finishes.",
 };

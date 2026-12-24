@@ -10,6 +10,9 @@ export { markdown };
 export const basename = path => String(path || '').replace(/\/$/, '').split(/[\\/]/).pop() || path || '';
 export const titleOf = thread => {
   if (thread.name || thread.title) return thread.name || thread.title;
+  const agentPath = thread.agentPath || thread.source?.subAgent?.thread_spawn?.agent_path;
+  if (agentPath) return agentPath;
+  if (thread.agentNickname) return thread.agentNickname;
   const preview = thread.preview?.split('\n')[0].trim() || '';
   return preview.length > 60 ? `${preview.slice(0, 59)}…` : preview || t("新会话");
 };
@@ -443,6 +446,68 @@ export function turnFooter(turn, { busy = false, editing, settings } = {}) {
 export function backgroundTasks(tasks) {
   if (!tasks.length) return `<div class="task-empty" data-i18n="暂无后台任务">${t("暂无后台任务")}</div>`;
   return tasks.map(task => `<article class="task-item"><div class="task-item-title"><i class="status-dot connected"></i><span>${t("进程 {0}", h(task.processId))}</span></div><pre class="task-command">${h(task.command)}</pre><div class="task-cwd">${h(task.cwd)}</div><button class="button subtle" data-stop-task="${h(task.processId)}">${t("{0}停止", icon('square'))}</button></article>`).join('');
+}
+
+export function sortAgents(agents) {
+  const running = agents.filter(agent => agent.running);
+  const other = agents.filter(agent => !agent.running);
+  running.sort((a, b) => (
+    Number(!a.isRoot) - Number(!b.isRoot)
+    || (a.depth ?? 1) - (b.depth ?? 1)
+    || String(a.agentPath || '').localeCompare(String(b.agentPath || ''), undefined, { sensitivity: 'base' })
+    || (a.createdAt || 0) - (b.createdAt || 0)
+    || String(a.id).localeCompare(String(b.id))
+  ));
+  other.sort((a, b) => (
+    Number(!a.isRoot) - Number(!b.isRoot)
+    || (b.recencyAt || 0) - (a.recencyAt || 0)
+    || String(a.agentPath || '').localeCompare(String(b.agentPath || ''), undefined, { sensitivity: 'base' })
+    || String(a.id).localeCompare(String(b.id))
+  ));
+  return [...running, ...other];
+}
+
+function agentState(agent, requests) {
+  const flags = agent.status?.activeFlags || [];
+  const waitingApproval = flags.includes('waitingOnApproval');
+  const waitingInput = flags.includes('waitingOnUserInput')
+    || requests.some(request => request.threadId === agent.id);
+  if (waitingApproval) return { kind: 'waiting', label: t("等待审批") };
+  if (waitingInput) return { kind: 'waiting', label: t("等待回答") };
+  if (agent.running) return { kind: 'running', label: t("运行中") };
+  const type = statusType(agent);
+  if (type === 'systemError') return { kind: 'error', label: t("执行出错") };
+  if (type === 'idle') return { kind: 'idle', label: t("就绪") };
+  return { kind: 'inactive', label: t("未运行") };
+}
+
+function agentSubtitle(agent) {
+  if (agent.isRoot) return agent.name || '';
+  const leaf = String(agent.agentPath || '').split('/').pop();
+  const parts = [agent.agentNickname, agent.agentRole].filter(part => part && part !== leaf);
+  return parts.join(' · ');
+}
+
+export function agentList(agents, selectedThreadId, requests = []) {
+  if (!agents.length) return `<div class="task-empty" data-i18n="暂无代理">${t("暂无代理")}</div>`;
+  const ordered = sortAgents(agents);
+  const running = ordered.filter(agent => agent.running);
+  const other = ordered.filter(agent => !agent.running);
+  const renderRow = agent => {
+    const selected = agent.id === selectedThreadId;
+    const state = agentState(agent, requests);
+    const subtitle = agentSubtitle(agent);
+    return `<button type="button" class="agent-row${selected ? ' selected' : ''}${agent.isRoot ? ' root' : ''}" data-select-agent="${h(agent.id)}" aria-current="${selected ? 'true' : 'false'}" data-tooltip="${h(agent.agentPath)}"><span class="agent-row-top"><span class="agent-dot ${state.kind}" aria-hidden="true"></span><span class="agent-path">${h(agent.agentPath)}</span><span class="agent-state-label ${state.kind}">${h(state.label)}</span></span>${subtitle ? `<span class="agent-row-sub">${h(subtitle)}</span>` : ''}</button>`;
+  };
+  const sections = [];
+  if (running.length) {
+    sections.push(`<section class="agents-group" data-agent-group="running"><h4 class="agents-group-heading"><span>${t("运行中")}</span><span>${running.length}</span></h4>${running.map(renderRow).join('')}</section>`);
+  }
+  if (other.length) {
+    const heading = running.length ? `<h4 class="agents-group-heading"><span>${t("其他")}</span><span>${other.length}</span></h4>` : '';
+    sections.push(`<section class="agents-group" data-agent-group="other">${heading}${other.map(renderRow).join('')}</section>`);
+  }
+  return sections.join('');
 }
 
 function questionForm(questions, key, attributes, busy = false) {

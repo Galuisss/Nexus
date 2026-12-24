@@ -35,6 +35,7 @@ const state = {
   sessionGroups: { unarchived: true, archived: false }, collapsedMachines: new Set(),
   machineActions: new Set(),
   tasks: [], tasksOpen: false, tasksLoading: false, tasksError: '', sending: false,
+  agents: [], agentsRoot: null, agentsMachine: null, agentsOpen: false, agentsLoading: false, agentsError: '', agentsSignature: '',
   attachments: new Map(), skillInputs: new Map(), models: new Map(),
   currentModels: [], requestSignature: '', modalHandler: null,
   eventEpoch: null,
@@ -57,6 +58,8 @@ const asThread = thread => ({ ...thread, machineId: thread.machineId || state.se
 const run = fn => (...args) => Promise.resolve(fn(...args)).catch(error => toast(error, true));
 setupFileDownloads(toast);
 let listRefreshTimer;
+let agentsRefreshTimer;
+let agentsRequestId = 0;
 let searchTimer;
 let renderFrame;
 let events;
@@ -243,6 +246,7 @@ window.addEventListener('nexus:languagechange', () => {
   renderConversation();
   renderRequests();
   renderTasks();
+  renderAgents();
   sidePanel.render();
   terminalBrowser.render();
   groupChat.renderList();
@@ -537,6 +541,7 @@ function applySessionState(result) {
   if (result.tokenUsage || state.tokenUsage === null) state.tokenUsage = result.tokenUsage ?? state.tokenUsage;
   renderSessionControls();
   renderHeader();
+  renderAgents();
 }
 
 async function refreshSessionState() {
@@ -602,6 +607,7 @@ function renderRequests() {
   state.requestSignature = signature;
   renderRequestCards($('pending-requests'), requests);
   enhanceSelects($('pending-requests'));
+  renderAgents();
 }
 
 function renderTasks() {
@@ -614,6 +620,49 @@ function renderTasks() {
   $('task-list').innerHTML = state.tasksError ? `<div class="task-empty">${view.h(errorText(state.tasksError))}</div>` : state.tasksLoading && !state.tasks.length ? '<div class="task-empty"><span class="spinner"></span></div>' : view.backgroundTasks(state.tasks);
   $('clean-tasks').disabled = state.tasksLoading || !state.tasks.length;
   $('toggle-tasks').dataset.tooltip = state.tasks.length ? t("后台任务 · {0}", state.tasks.length) : t("后台任务");
+}
+
+function currentTreeAgentsLoaded() {
+  return Boolean(
+    state.selected
+    && state.agentsMachine === state.selected.machineId
+    && state.agents.some(agent => agent.id === state.selected.threadId),
+  );
+}
+
+function renderAgents() {
+  $('agents-panel').hidden = !state.agentsOpen;
+  document.querySelectorAll('[data-thread-action="agents"]').forEach(button => {
+    button.classList.toggle('active', state.agentsOpen);
+    button.setAttribute('aria-expanded', String(state.agentsOpen));
+  });
+  const loadedForCurrent = currentTreeAgentsLoaded();
+  const hasRunning = loadedForCurrent
+    ? state.agents.some(agent => agent.running && !agent.isRoot)
+    : Boolean(state.settings?.activeSubagents > 0);
+  $('toggle-agents').classList.toggle('has-running', hasRunning);
+  $('toggle-agents').dataset.tooltip = loadedForCurrent && state.agents.length
+    ? t("代理列表 · {0}", state.agents.length)
+    : t("代理列表");
+  if (!state.agentsOpen) return;
+  const requests = state.selected ? state.requests.filter(request => request.machineId === state.selected.machineId) : [];
+  const errorKey = state.agentsError ? errorText(state.agentsError) : '';
+  const signature = JSON.stringify([
+    locale(),
+    state.selected?.threadId || null,
+    state.agentsLoading && !state.agents.length,
+    errorKey,
+    state.agents,
+    requests.map(request => request.threadId),
+  ]);
+  if (signature === state.agentsSignature) return;
+  state.agentsSignature = signature;
+  $('agents-list').setAttribute('aria-busy', String(state.agentsLoading));
+  $('agents-list').innerHTML = state.agentsError && !state.agents.length
+    ? `<div class="task-empty">${view.h(errorKey)}</div>`
+    : state.agentsLoading && !state.agents.length
+      ? '<div class="task-empty"><span class="spinner"></span></div>'
+      : view.agentList(state.agents, state.selected?.threadId, requests);
 }
 
 async function refreshMachines() {
@@ -827,6 +876,13 @@ function clearSelection() {
   state.editing = null;
   state.settings = {};
   state.tokenUsage = null;
+  state.agents = [];
+  state.agentsRoot = null;
+  state.agentsMachine = null;
+  state.agentsError = '';
+  state.agentsSignature = '';
+  clearTimeout(agentsRefreshTimer);
+  renderAgents();
   closeSlashMenu();
   $('thread-view').hidden = true;
   $('app').classList.remove('mobile-detail');
@@ -880,14 +936,30 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   developerPanel.select({ machineId, threadId });
   contextPanel.select({ machineId, threadId });
   state.editing = null;
+  const knownAgent = state.agentsMachine === machineId ? state.agents.find(agent => agent.id === threadId) : null;
   state.detail = {
     id: threadId, machineId, machineName: machine(machineId)?.name, status: { type: 'notLoaded' },
+    ...(knownAgent ? {
+      name: knownAgent.name,
+      agentPath: knownAgent.agentPath,
+      agentNickname: knownAgent.agentNickname,
+      agentRole: knownAgent.agentRole,
+      status: knownAgent.status,
+      archived: knownAgent.archived,
+    } : {}),
     ...cached?.detail, ...state.threads.find(thread => thread.machineId === machineId && thread.id === threadId), archived,
   };
   state.settings = cached?.settings || {};
   state.tokenUsage = cached?.tokenUsage ?? null;
   state.currentModels = state.models.get(machineId) || [];
   state.tasks = [];
+  if (!knownAgent) {
+    state.agents = [];
+    state.agentsRoot = null;
+    state.agentsMachine = machineId;
+    state.agentsError = '';
+    state.agentsSignature = '';
+  }
   state.requestSignature = '';
   closeSlashMenu();
   if (updateHash) history.replaceState(null, '', `#${encodeURIComponent(machineId)}/${encodeURIComponent(threadId)}`);
@@ -900,6 +972,8 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   resizeComposer();
   showThreadError();
   renderList();
+  renderAgents();
+  if (state.agentsOpen) refreshAgents({ silent: Boolean(knownAgent) }).catch(() => {});
   renderConversation(cached?.atBottom ?? true, cached?.scrollTop);
   conversationScrollLoader.reset();
   renderRequests();
@@ -1037,6 +1111,43 @@ async function refreshTasks() {
     if (key === selectedKey()) state.tasksError = error;
     throw error;
   } finally { state.tasksLoading = false; renderTasks(); }
+}
+
+async function refreshAgents({ silent = false } = {}) {
+  if (!state.selected) return;
+  const { machineId, threadId } = state.selected;
+  const key = selectedKey();
+  const requestId = ++agentsRequestId;
+  if (!silent) {
+    state.agentsLoading = true;
+    renderAgents();
+  }
+  try {
+    const result = await api(`${threadPath(machineId, threadId)}/agents`);
+    if (requestId !== agentsRequestId) return;
+    if (state.selected?.machineId === machineId && (state.selected.threadId === threadId || result.data?.some(agent => agent.id === state.selected.threadId))) {
+      state.agents = result.data || [];
+      state.agentsRoot = result.rootThreadId || null;
+      state.agentsMachine = machineId;
+      state.agentsError = '';
+    }
+  } catch (error) {
+    if (requestId === agentsRequestId && key === selectedKey()) state.agentsError = error;
+    if (!silent) throw error;
+  } finally {
+    if (requestId === agentsRequestId) {
+      state.agentsLoading = false;
+      renderAgents();
+    }
+  }
+}
+
+function scheduleAgentsRefresh() {
+  if (!state.agentsOpen || !state.selected) return;
+  clearTimeout(agentsRefreshTimer);
+  agentsRefreshTimer = setTimeout(() => {
+    refreshAgents({ silent: true }).catch(() => {});
+  }, 250);
 }
 
 async function stopTask(processId) {
@@ -1689,6 +1800,7 @@ function handleEvent(event) {
           conversation.refresh({ reload: true }).catch(error => showThreadError(error));
           sidePanel.run(() => sidePanel.refresh({ reload: true }))();
         }
+        if (state.agentsOpen && state.selected) refreshAgents({ silent: true }).catch(() => {});
       }
     }).catch(() => {});
     return;
@@ -1696,25 +1808,58 @@ function handleEvent(event) {
   if (method === 'nexus/request/created' || method === 'nexus/request/resolved' || method === 'serverRequest/resolved') { refreshRequests().catch(() => {}); return; }
   if (method === 'thread/deleted') {
     applyDeleted(event.machineId, p.threadId);
+    if (event.machineId === state.agentsMachine && state.agents.some(agent => agent.id === p.threadId)) {
+      state.agents = state.agents.filter(agent => agent.id !== p.threadId);
+      renderAgents();
+    }
     scheduleListRefresh();
     return;
   }
   if (method === 'thread/started' && p.thread) {
     updateSummaries(event.machineId, [p.thread]);
+    if (event.machineId === state.selected?.machineId && p.thread.source?.subAgent) scheduleAgentsRefresh();
   }
   if (method === 'thread/name/updated') {
     const thread = state.threads.find(thread => thread.id === p.threadId && thread.machineId === event.machineId);
     if (thread) updateThread({ ...thread, name: p.threadName || p.name });
+    if (event.machineId === state.agentsMachine) {
+      const agent = state.agents.find(item => item.id === p.threadId);
+      if (agent) {
+        agent.name = p.threadName || p.name;
+        renderAgents();
+      }
+    }
     renderList();
   }
   if (method === 'thread/archived' || method === 'thread/unarchived') applyArchived(event.machineId, p.threadId, method === 'thread/archived');
   if (method === 'thread/status/changed') {
     const thread = state.threads.find(thread => thread.id === p.threadId && thread.machineId === event.machineId);
     if (thread) updateSummaries(event.machineId, [{ ...thread, status: p.status }]);
+    if (event.machineId === state.selected?.machineId) {
+      const agent = event.machineId === state.agentsMachine ? state.agents.find(item => item.id === p.threadId) : null;
+      if (agent) {
+        agent.status = p.status;
+        agent.running = p.status?.type === 'active';
+        renderAgents();
+      }
+      scheduleAgentsRefresh();
+    }
   }
-  if (method === 'turn/completed') {
-    const thread = state.threads.find(thread => thread.id === p.threadId && thread.machineId === event.machineId);
-    if (thread) updateSummaries(event.machineId, [{ ...thread, status: { type: 'idle' }, lastCompletedAt: Math.max(thread.lastCompletedAt || 0, p.turn.completedAt || 0) }]);
+  if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/closed') {
+    if (method === 'turn/completed') {
+      const thread = state.threads.find(thread => thread.id === p.threadId && thread.machineId === event.machineId);
+      if (thread) updateSummaries(event.machineId, [{ ...thread, status: { type: 'idle' }, lastCompletedAt: Math.max(thread.lastCompletedAt || 0, p.turn.completedAt || 0) }]);
+    }
+    if (event.machineId === state.selected?.machineId) {
+      const agent = event.machineId === state.agentsMachine ? state.agents.find(item => item.id === p.threadId) : null;
+      if (agent) {
+        agent.running = method === 'turn/started';
+        agent.status = { type: method === 'turn/started' ? 'active' : method === 'thread/closed' ? 'notLoaded' : 'idle' };
+        if (method === 'turn/completed' && p.turn?.completedAt) agent.recencyAt = Math.max(agent.recencyAt || 0, p.turn.completedAt);
+        renderAgents();
+      }
+      scheduleAgentsRefresh();
+    }
   }
 }
 
@@ -1725,6 +1870,8 @@ function handleThreadEvent(event, turnChanged) {
     applySessionState({ thread: p.thread });
   } else if (method === 'thread/settings/updated' || method === 'nexus/thread/settings/updated') {
     applySessionState({ settings: p.threadSettings || p.settings || p });
+    renderAgents();
+    scheduleAgentsRefresh();
     scheduleConversation();
   } else if (method === 'thread/tokenUsage/updated') {
     state.tokenUsage = p.tokenUsage;
@@ -1748,6 +1895,7 @@ function handleThreadEvent(event, turnChanged) {
       if (state.tasksOpen) refreshTasks().catch(() => {});
     }
     if (state.tasksOpen && method === 'item/completed' && p.item.type === 'commandExecution') refreshTasks().catch(() => {});
+    if (state.agentsOpen && (method === 'item/started' || method === 'item/completed') && ['subAgentActivity', 'collabAgentToolCall'].includes(p.item?.type)) scheduleAgentsRefresh();
     scheduleConversation();
   } else if (method === 'error' || method === 'nexus/upstream/changed') {
     if (method === 'error' && !p.willRetry) showThreadError(p.error || p);
@@ -1828,8 +1976,22 @@ async function setThreadArchived(machineId, threadId, archived) {
 
 async function threadAction(action, button) {
   $('thread-menu').open = false;
+  if (action === 'agents') {
+    state.agentsOpen = !state.agentsOpen;
+    if (state.agentsOpen && state.tasksOpen) {
+      state.tasksOpen = false;
+      renderTasks();
+    }
+    renderAgents();
+    if (state.agentsOpen) await refreshAgents({ silent: currentTreeAgentsLoaded() });
+    return;
+  }
   if (action === 'tasks') {
     state.tasksOpen = !state.tasksOpen;
+    if (state.tasksOpen && state.agentsOpen) {
+      state.agentsOpen = false;
+      renderAgents();
+    }
     renderTasks();
     if (state.tasksOpen) await refreshTasks();
     return;
@@ -1987,6 +2149,18 @@ $('composer-handoff').addEventListener('click', run(() => patchSettings({ comple
 composer.bindOptions($('composer-options-menu'), $('composer-options'));
 for (const id of ['interrupt-button', 'working-interrupt']) $(id).addEventListener('click', run(interruptTurn));
 for (const id of ['resume-button', 'working-resume']) $(id).addEventListener('click', run(resumeTurn));
+$('close-agents').addEventListener('click', () => { state.agentsOpen = false; renderAgents(); });
+$('refresh-agents').addEventListener('click', run(() => refreshAgents()));
+$('agents-list').addEventListener('click', run(async event => {
+  const button = event.target.closest('[data-select-agent]');
+  if (!button || !state.selected) return;
+  const targetId = button.dataset.selectAgent;
+  if (window.matchMedia('(max-width: 720px)').matches) {
+    state.agentsOpen = false;
+    renderAgents();
+  }
+  await selectThread(state.selected.machineId, targetId);
+}));
 $('close-tasks').addEventListener('click', () => { state.tasksOpen = false; renderTasks(); });
 $('refresh-tasks').addEventListener('click', run(refreshTasks));
 $('clean-tasks').addEventListener('click', run(cleanTasks));

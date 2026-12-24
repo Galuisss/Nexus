@@ -12,7 +12,7 @@ globalThis.document = {
   documentElement: { dataset: {} },
 };
 
-const { renderItem } = await import('../src/nexus/static/views.js');
+const { agentList, renderItem, sortAgents, titleOf } = await import('../src/nexus/static/views.js');
 const { setLanguage } = await import('../src/nexus/static/i18n.js');
 
 test('imageView renders image title, path, preview, and download instead of session record fallback', () => {
@@ -91,4 +91,46 @@ test('imageGeneration renders generated image preview, saved path, revised promp
   );
   assert.match(failedHtml, /<span class="tool-title">生成图片<\/span>/);
   assert.match(failedHtml, /Safety check failed/);
+});
+
+test('titleOf uses subagent path or nickname instead of New session fallback', () => {
+  assert.equal(
+    titleOf({
+      id: 'sub-1',
+      name: null,
+      preview: '',
+      source: { subAgent: { thread_spawn: { agent_path: '/root/tokens', agent_nickname: 'Boole' } } },
+    }),
+    '/root/tokens',
+  );
+  assert.equal(titleOf({ id: 'sub-2', agentNickname: 'Kepler', preview: '' }), 'Kepler');
+  assert.equal(titleOf({ id: 'root-1', name: 'Main task', agentPath: '/root' }), 'Main task');
+});
+
+test('sortAgents and agentList group running agents above others and mark current selection', () => {
+  const agents = [
+    { id: 'old', isRoot: false, depth: 1, agentPath: '/root/old', agentNickname: 'Old', running: false, status: { type: 'notLoaded' }, recencyAt: 100 },
+    { id: 'run-2', isRoot: false, depth: 2, agentPath: '/root/beta/sub', agentNickname: 'Gamma', running: true, status: { type: 'active', activeFlags: [] }, createdAt: 200 },
+    { id: 'root', isRoot: true, depth: 0, agentPath: '/root', name: 'Root task', running: false, status: { type: 'idle' }, recencyAt: 300 },
+    { id: 'run-1', isRoot: false, depth: 1, agentPath: '/root/alpha', agentNickname: 'Alpha', running: true, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, createdAt: 150 },
+    { id: 'recent', isRoot: false, depth: 1, agentPath: '/root/recent', agentNickname: 'Delta', running: false, status: { type: 'idle' }, recencyAt: 400 },
+  ];
+
+  const ordered = sortAgents(agents);
+  assert.deepEqual(ordered.map(item => item.id), ['run-1', 'run-2', 'root', 'recent', 'old']);
+
+  const html = agentList(agents, 'run-1');
+  assert.match(html, /data-agent-group="running".*运行中.*2.*data-agent-group="other".*其他.*3/s);
+  assert.match(html, /data-select-agent="run-1" aria-current="true"/);
+  assert.match(html, /等待审批/);
+  assert.match(html, /\/root\/beta\/sub/);
+  assert.match(html, /Root task/);
+  assert.match(html, /未运行/);
+
+  setLanguage('en');
+  const enHtml = agentList(agents, 'root');
+  assert.match(enHtml, /Running/);
+  assert.match(enHtml, /Other/);
+  assert.match(enHtml, /data-select-agent="root" aria-current="true"/);
+  setLanguage('zh-CN');
 });

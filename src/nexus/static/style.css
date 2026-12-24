@@ -453,10 +453,33 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .working-action:active { background: var(--selected); box-shadow: none; transform: translateY(1px); }
 .working-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: pulse 1.6s ease-in-out infinite; }
 .working-duration { color: var(--faint); font-variant-numeric: tabular-nums; flex-shrink: 0; }
-.task-panel { width: 265px; border-left: 1px solid var(--border); background: var(--subtle); display: flex; flex-direction: column; flex: 0 0 auto; overflow-y: auto; }
+.task-panel,.agents-panel { width: 265px; border-left: 1px solid var(--border); background: var(--subtle); display: flex; flex-direction: column; flex: 0 0 auto; overflow-y: auto; }
+.agents-panel { width: 280px; }
 .panel-heading { display: flex; gap: 3px; align-items: center; padding: 20px 15px 20px 21px; }
 .panel-heading h3 { margin: 0 auto 0 0; font-size: .875rem; font-weight: 500; }
 .task-list { padding: 0 20px; flex: 1; }
+.agents-list { flex: 1; padding: 0 12px 18px; display: flex; flex-direction: column; gap: 14px; }
+.agents-group { display: flex; flex-direction: column; gap: 3px; }
+.agents-group-heading { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px 4px; margin: 0; font-size: .75rem; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
+.agent-row { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 9px 10px; border-radius: 8px; text-align: left; color: var(--text); }
+.agent-row:hover { background: var(--hover); }
+.agent-row.selected { background: var(--selected); }
+.agent-row-top { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
+.agent-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--border-strong); }
+.agent-dot.running { background: var(--green); }
+.agent-dot.waiting { background: var(--orange); }
+.agent-dot.error { background: var(--red); }
+.agent-dot.idle { background: var(--faint); }
+.agent-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: .8125rem/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+.agent-row.selected .agent-path { font-weight: 600; }
+.agent-state-label { flex-shrink: 0; font-size: .75rem; color: var(--faint); white-space: nowrap; }
+.agent-state-label.running { color: var(--green); }
+.agent-state-label.waiting { color: var(--orange); }
+.agent-state-label.error { color: var(--red); }
+.agent-state-label.idle { color: var(--muted); }
+.agent-row-sub { padding-left: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .75rem; color: var(--muted); }
+#toggle-agents { position: relative; }
+#toggle-agents.has-running::after { content: ''; position: absolute; top: 6px; right: 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
 .task-empty { color: var(--faint); padding: 27px 0; font-size: .8125rem; line-height: 1.9; text-align: center; }
 .task-item { padding: 15px 0 21px; border-top: 1px solid var(--border); }
 .task-item-title { display: flex; align-items: center; gap: 8px; font-size: .8125rem; font-weight: 500; }
@@ -926,7 +949,7 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
   .nav-row { gap: 8px; }
   .conversation-width { padding: 24px 30px 20px; }
   .composer-area { padding: 10px 30px 12px; }
-  .task-panel { position: absolute; right: 0; top: 0; bottom: 0; z-index: 10; width: 270px; box-shadow: -10px 0 30px #00000008; }
+  .task-panel,.agents-panel { position: absolute; right: 0; top: 0; bottom: 0; z-index: 10; width: 280px; box-shadow: -10px 0 30px #00000008; }
   .thread-header { padding-left: 23px; padding-right: 18px; }
 }
 @media (max-width: 1080px) {
@@ -998,7 +1021,8 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
   .context-popover { width: 235px; right: 0; }
   .slash-command { min-width: 80px; }
   .slash-label { font-size: .75rem; }
-  .task-panel { width: min(310px,90vw); }
+  .task-panel,.agents-panel { width: min(320px,90vw); }
+  .agent-row { min-height: 44px; padding: 10px 12px; }
   .modal { width: calc(100vw - 24px); border-radius: 13px; }
   .modal-header { padding: 22px 21px 18px; }
   .modal-body { padding: 0 21px 20px; }

@@ -19,13 +19,22 @@ UNLOAD_GRACE_SECONDS = 10
 logger = logging.getLogger(__name__)
 
 
-def parent_id(thread: dict) -> str | None:
+def subagent_spawn(thread: dict) -> dict:
     source = thread.get("source")
-    return (
-        source.get("subAgent", {}).get("thread_spawn", {}).get("parent_thread_id")
-        if isinstance(source, dict)
-        else None
-    )
+    if isinstance(source, dict):
+        spawn = source.get("subAgent", {}).get("thread_spawn")
+        if isinstance(spawn, dict):
+            return spawn
+    return {}
+
+
+def parent_id(thread: dict) -> str | None:
+    spawn = subagent_spawn(thread)
+    if parent := spawn.get("parent_thread_id"):
+        return parent
+    if isinstance(thread.get("source"), dict) and "subAgent" in thread["source"]:
+        return thread.get("parentThreadId")
+    return None
 
 
 def configured_limit(config: dict) -> int:
@@ -407,6 +416,206 @@ class AgentLimits:
             self.parents[(key[0], child)] = key[1]
         return {tid: by_id[tid] for tid in members if tid in by_id}
 
+    async def _remember_member(self, machine_id: str, root_id: str, child_id: str) -> None:
+        if not child_id or child_id == root_id:
+            return
+        self.parents[(machine_id, child_id)] = root_id
+        key = (machine_id, root_id)
+        if key in self.trees and child_id not in self.trees[key]["members"]:
+            self.trees[key]["members"].append(child_id)
+            await self.database.run(self._save, key, self.trees[key])
+
+    async def list_agents(self, machine_id: str, thread_id: str) -> dict:
+        key = await self.root_key(machine_id, thread_id)
+        root_id = key[1]
+        loaded_ids = await self._loaded_ids(machine_id)
+        loaded_set = set(loaded_ids)
+        loaded_reads = await asyncio.gather(
+            *(self.service.rpc(machine_id, "thread/read", {"threadId": tid}) for tid in loaded_ids),
+            return_exceptions=True,
+        )
+        by_id: dict[str, dict] = {}
+        for result in loaded_reads:
+            if isinstance(result, dict) and (thread := result.get("thread")):
+                by_id[thread["id"]] = thread
+                self.service.sessions.remember_thread(machine_id, deepcopy(thread))
+
+        state = self.trees.get(key)
+        members = {root_id, thread_id}
+        if state:
+            members.update(state["members"])
+        for (mid, cid), root in list(self.parents.items()):
+            if mid == machine_id and root == root_id:
+                members.add(cid)
+
+        cached_details = {
+            cid: detail
+            for (mid, cid), detail in self.service.sessions.thread_details.items()
+            if mid == machine_id
+        }
+        all_known = {**cached_details, **by_id}
+        while (
+            children := {tid for tid, thread in all_known.items() if parent_id(thread) in members}
+            - members
+        ):
+            members.update(children)
+
+        # Read fresh metadata for root, current thread, and any uncached unloaded members.
+        to_read = [
+            tid
+            for tid in members
+            if tid not in by_id and (tid in {root_id, thread_id} or tid not in cached_details)
+        ]
+        if to_read:
+            extra_reads = await asyncio.gather(
+                *(
+                    self.service.rpc(machine_id, "thread/read", {"threadId": tid})
+                    for tid in to_read
+                ),
+                return_exceptions=True,
+            )
+            for tid, result in zip(to_read, extra_reads):
+                if isinstance(result, dict) and (thread := result.get("thread")):
+                    by_id[thread["id"]] = thread
+                    self.service.sessions.remember_thread(machine_id, deepcopy(thread))
+                elif isinstance(result, Exception) and tid == root_id and tid not in cached_details:
+                    raise result
+
+        for tid in members:
+            if tid not in by_id and tid in cached_details:
+                by_id[tid] = deepcopy(cached_details[tid])
+
+        # Capture any ancestor links revealed by newly read members.
+        extra_parents = {
+            parent
+            for tid in list(members)
+            if (parent := parent_id(by_id.get(tid, {}))) and parent not in members
+        }
+        while extra_parents:
+            members.update(extra_parents)
+            parent_reads = await asyncio.gather(
+                *(
+                    self.service.rpc(machine_id, "thread/read", {"threadId": tid})
+                    for tid in extra_parents
+                    if tid not in by_id
+                ),
+                return_exceptions=True,
+            )
+            for result in parent_reads:
+                if isinstance(result, dict) and (thread := result.get("thread")):
+                    by_id[thread["id"]] = thread
+                    self.service.sessions.remember_thread(machine_id, deepcopy(thread))
+            extra_parents = {
+                parent
+                for tid in list(extra_parents)
+                if (parent := parent_id(by_id.get(tid, {}))) and parent not in members
+            }
+
+        if state:
+            added = sorted((members - {root_id}) - set(state["members"]))
+            if added:
+                state["members"].extend(added)
+                await self.database.run(self._save, key, state)
+        for child in members - {root_id}:
+            self.parents[(machine_id, child)] = root_id
+
+        entries = []
+        active_subagents = 0
+        for tid in members:
+            thread = by_id.get(tid)
+            if not thread:
+                continue
+            is_root = tid == root_id
+            spawn = subagent_spawn(thread)
+            status = deepcopy(thread.get("status") or {"type": "notLoaded"})
+            if (
+                not self.service.demo
+                and tid not in loaded_set
+                and status.get("type") != "notLoaded"
+            ):
+                status = {"type": "notLoaded"}
+            running = (
+                status.get("type") == "active"
+                or (machine_id, tid) in self.service.sessions.active_turns
+            )
+            if running and status.get("type") != "active":
+                status = {"type": "active", "activeFlags": []}
+            if running and not is_root:
+                active_subagents += 1
+            nickname = thread.get("agentNickname") or spawn.get("agent_nickname")
+            role = thread.get("agentRole") or spawn.get("agent_role")
+            agent_path = (
+                "/root"
+                if is_root
+                else (
+                    spawn.get("agent_path")
+                    or thread.get("agentPath")
+                    or (f"/root/{nickname}" if nickname else None)
+                    or thread.get("name")
+                    or tid[-6:].lower()
+                )
+            )
+            depth = (
+                0 if is_root else (spawn.get("depth") if isinstance(spawn.get("depth"), int) else 1)
+            )
+            recency = max(
+                thread.get("recencyAt") or 0,
+                thread.get("updatedAt") or 0,
+                thread.get("createdAt") or 0,
+                thread.get("lastCompletedAt") or 0,
+            )
+            entries.append(
+                {
+                    "id": tid,
+                    "isRoot": is_root,
+                    "parentThreadId": None if is_root else parent_id(thread),
+                    "depth": depth,
+                    "agentPath": agent_path,
+                    "name": thread.get("name"),
+                    "agentNickname": nickname,
+                    "agentRole": role,
+                    "model": thread.get("model"),
+                    "reasoningEffort": thread.get("reasoningEffort"),
+                    "status": status,
+                    "running": running,
+                    "createdAt": thread.get("createdAt") or 0,
+                    "updatedAt": thread.get("updatedAt") or 0,
+                    "recencyAt": recency,
+                    "archived": bool(thread.get("archived")),
+                }
+            )
+
+        if state and state.get("activeSubagents", 0) != active_subagents:
+            state["activeSubagents"] = active_subagents
+            await self.database.run(self._save, key, state)
+            await self._emit(key)
+
+        running_entries = sorted(
+            (item for item in entries if item["running"]),
+            key=lambda item: (
+                not item["isRoot"],
+                item["depth"],
+                item["agentPath"].casefold(),
+                item["createdAt"],
+                item["id"],
+            ),
+        )
+        other_entries = sorted(
+            (item for item in entries if not item["running"]),
+            key=lambda item: (
+                not item["isRoot"],
+                -item["recencyAt"],
+                item["agentPath"].casefold(),
+                item["id"],
+            ),
+        )
+        return {
+            "machineId": machine_id,
+            "rootThreadId": root_id,
+            "currentThreadId": thread_id,
+            "data": [*running_entries, *other_entries],
+        }
+
     @staticmethod
     def _idle(threads):
         return all(
@@ -626,6 +835,20 @@ class AgentLimits:
 
     async def native_event(self, machine_id, method, params):
         thread_id = params.get("threadId") or params.get("thread", {}).get("id")
+        if method == "thread/started" and (thread := params.get("thread")):
+            if ancestor := parent_id(thread):
+                root = self.parents.get((machine_id, ancestor), ancestor)
+                await self._remember_member(machine_id, root, thread["id"])
+        elif method in {"item/started", "item/completed"} and (item := params.get("item")):
+            item_type = item.get("type")
+            if item_type == "subAgentActivity" and item.get("agentThreadId"):
+                await self._remember_member(
+                    machine_id, self.key(machine_id, thread_id)[1], item["agentThreadId"]
+                )
+            elif item_type == "collabAgentToolCall":
+                root = self.key(machine_id, thread_id)[1]
+                for child_id in item.get("receiverThreadIds") or ():
+                    await self._remember_member(machine_id, root, child_id)
         key = self.key(machine_id, thread_id)
         if method == "thread/goal/cleared":
             await self.goal_changed(machine_id, thread_id)

@@ -160,6 +160,8 @@ Assistant `item/completed` events add `params.item.nexusTps:{tokens,durationMs}`
 
 ### Agent tree control
 
+`GET /api/machines/{m}/threads/{t}/agents` → `{machineId,rootThreadId,currentThreadId,data:[{id,isRoot,parentThreadId,depth,agentPath,name,agentNickname,agentRole,model,reasoningEffort,status,running,createdAt,updatedAt,recencyAt,archived}]}` (`Cache-Control:no-store`). Accepts either the root thread or any descendant subagent thread, resolves the enclosing `/root` tree across currently loaded threads and persisted tree members, and orders running agents above non-running agents (with `/root` first in its section, running subagents sorted by depth and path, and non-running subagents sorted by recency).
+
 Creation and settings PATCH accept `maxSubagents`, a positive integer excluding the root; `null` selects the machine default. Settings add `effectiveMaxSubagents`, `activeSubagents`, `agentLimitPending`, and `agentControl:{rootThreadId,phase,execution,current,target,handoffComplete,error}`. `nexus/thread/settings/updated` publishes `{threadId,threadSettings}` for the root and its known descendants. Settings PATCH also accepts `completeHandoff:true`.
 
 `phase` is `normal|draining|switching`. `execution` independently tracks `enabled|stopping|paused`. A reduction retains the current capacity for existing agents, freezes creation, and waits for explicit handoff confirmation plus an idle tree. An increase waits for an idle tree. Pausing retains the phase and requested limit.

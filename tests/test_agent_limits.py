@@ -22,7 +22,13 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
             closing=False,
             observer_tasks=set(),
             turn_locks=defaultdict(asyncio.Lock),
-            sessions=SimpleNamespace(thread_settings={}, fresh_threads={}),
+            sessions=SimpleNamespace(
+                thread_settings={},
+                fresh_threads={},
+                thread_details={},
+                active_turns={},
+                remember_thread=lambda machine_id, thread: None,
+            ),
             events=EventBroker(),
             rpc=AsyncMock(return_value={}),
             active_turn_id=AsyncMock(side_effect=lambda machine, thread: "turn-" + thread),
@@ -328,3 +334,159 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.control._wait_unloaded(self.key, {"root"})
         self.assertEqual(self.control._loaded_ids.await_count, 3)
+
+    async def test_list_agents_resolves_tree_from_root_or_subagent_and_sorts_running_first(self):
+        self.service.demo = False
+        remembered = {}
+
+        def remember(machine_id, thread):
+            remembered[(machine_id, thread["id"])] = thread
+
+        self.service.sessions.thread_details = remembered
+        self.service.sessions.remember_thread = remember
+
+        threads = {
+            "root": {
+                "id": "root",
+                "name": "Main task",
+                "status": {"type": "idle"},
+                "createdAt": 100,
+                "updatedAt": 500,
+                "recencyAt": 500,
+            },
+            "child": {
+                "id": "child",
+                "parentThreadId": "root",
+                "source": {
+                    "subAgent": {
+                        "thread_spawn": {
+                            "parent_thread_id": "root",
+                            "depth": 1,
+                            "agent_path": "/root/alpha",
+                            "agent_nickname": "Alpha",
+                        }
+                    }
+                },
+                "agentNickname": "Alpha",
+                "status": {"type": "notLoaded"},
+                "createdAt": 110,
+                "updatedAt": 200,
+                "recencyAt": 200,
+            },
+            "running-b": {
+                "id": "running-b",
+                "parentThreadId": "root",
+                "source": {
+                    "subAgent": {
+                        "thread_spawn": {
+                            "parent_thread_id": "root",
+                            "depth": 1,
+                            "agent_path": "/root/beta",
+                            "agent_nickname": "Beta",
+                        }
+                    }
+                },
+                "agentNickname": "Beta",
+                "status": {"type": "active", "activeFlags": []},
+                "createdAt": 120,
+                "updatedAt": 600,
+                "recencyAt": 600,
+            },
+            "grandchild": {
+                "id": "grandchild",
+                "parentThreadId": "running-b",
+                "source": {
+                    "subAgent": {
+                        "thread_spawn": {
+                            "parent_thread_id": "running-b",
+                            "depth": 2,
+                            "agent_path": "/root/beta/worker",
+                            "agent_nickname": "Gamma",
+                        }
+                    }
+                },
+                "agentNickname": "Gamma",
+                "status": {"type": "active", "activeFlags": []},
+                "createdAt": 130,
+                "updatedAt": 610,
+                "recencyAt": 610,
+            },
+            "recent-idle": {
+                "id": "recent-idle",
+                "parentThreadId": "root",
+                "source": {
+                    "subAgent": {
+                        "thread_spawn": {
+                            "parent_thread_id": "root",
+                            "depth": 1,
+                            "agent_path": "/root/recent",
+                            "agent_nickname": "Delta",
+                        }
+                    }
+                },
+                "agentNickname": "Delta",
+                "status": {"type": "idle"},
+                "createdAt": 140,
+                "updatedAt": 550,
+                "recencyAt": 550,
+            },
+        }
+        self.state["members"] = ["child", "deleted-member"]
+        self.control._save(self.key, self.state)
+
+        async def fake_rpc(machine_id, method, params):
+            if method == "thread/loaded/list":
+                return {"data": ["root", "running-b", "grandchild", "recent-idle"]}
+            if method == "thread/read":
+                tid = params["threadId"]
+                if tid not in threads:
+                    raise NexusError("not found", status_code=404)
+                return {"thread": dict(threads[tid])}
+            return {}
+
+        self.service.rpc = AsyncMock(side_effect=fake_rpc)
+
+        # Querying from the depth-2 grandchild still resolves /root and the whole tree.
+        result = await self.control.list_agents("local", "grandchild")
+        self.assertEqual(result["rootThreadId"], "root")
+        self.assertEqual(result["currentThreadId"], "grandchild")
+        self.assertEqual(
+            [(item["id"], item["agentPath"], item["running"]) for item in result["data"]],
+            [
+                ("running-b", "/root/beta", True),
+                ("grandchild", "/root/beta/worker", True),
+                ("root", "/root", False),
+                ("recent-idle", "/root/recent", False),
+                ("child", "/root/alpha", False),
+            ],
+        )
+
+        # When /root is also running, /root appears at the very top of the running section.
+        threads["root"]["status"] = {"type": "active", "activeFlags": []}
+        result_root_running = await self.control.list_agents("local", "root")
+        self.assertEqual(
+            [item["id"] for item in result_root_running["data"]],
+            ["root", "running-b", "grandchild", "recent-idle", "child"],
+        )
+
+    async def test_native_event_registers_spawned_subagents_immediately(self):
+        await self.control.native_event(
+            "local",
+            "thread/started",
+            {
+                "thread": {
+                    "id": "fresh-child",
+                    "source": {
+                        "subAgent": {
+                            "thread_spawn": {
+                                "parent_thread_id": "root",
+                                "depth": 1,
+                                "agent_path": "/root/fresh",
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        self.assertIn("fresh-child", self.control.trees[self.key]["members"])
+        self.assertEqual(self.control.parents[("local", "fresh-child")], "root")
