@@ -308,7 +308,7 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
   zoomOutBtn?.addEventListener('click', onZoomOut);
   zoomInBtn?.addEventListener('click', onZoomIn);
   zoomResetBtn?.addEventListener('click', onZoomReset);
-  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('keydown', onKeyDown, { capture: true });
 
   let observer = null;
   if (typeof ResizeObserver === 'function') {
@@ -338,7 +338,7 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
       zoomOutBtn?.removeEventListener('click', onZoomOut);
       zoomInBtn?.removeEventListener('click', onZoomIn);
       zoomResetBtn?.removeEventListener('click', onZoomReset);
-      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
       observer?.disconnect();
     },
   };
