@@ -8,6 +8,7 @@ import {
 import { icon } from './icons.js';
 import { h } from './views.js';
 import { markdown, wrapPreviewImage, previewImageFromEvent } from './markdown.js';
+import { createImageViewerElement, mountImageViewer } from './image-viewer.js';
 import { mountMermaid } from './mermaid.js';
 import { setupMachineFilter } from './machine-filter.js';
 import { copyText, showContextMenu } from './context-menu.js';
@@ -1067,6 +1068,8 @@ export class FileBrowser {
     }
     this.pdfPreview?.destroy();
     this.pdfPreview = null;
+    this.imageViewer?.destroy();
+    this.imageViewer = null;
     this.positionRestore = null;
     this.previewReady = null;
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
@@ -1198,10 +1201,10 @@ export class FileBrowser {
     content.className = 'files-preview-content';
     if (preview.kind === 'image') {
       this.objectUrl = preview.objectUrl;
-      const wrapper = document.createElement('div');
-      wrapper.className = 'files-image';
-      wrapper.append(preview.image);
-      content.replaceChildren(wrapper);
+      content.className = 'files-preview-content files-image-preview';
+      const viewer = createImageViewerElement(preview.image, { className: 'files-image' });
+      content.replaceChildren(viewer);
+      this.imageViewer = mountImageViewer(viewer, { scope: content, captureKeyboard: false, allowUnzoomedDrag: true });
     } else if (preview.kind === 'audio' || preview.kind === 'video') {
       this.objectUrl = preview.objectUrl || null;
       this.renderMedia(file, preview.kind, preview.src);

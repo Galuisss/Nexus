@@ -14,6 +14,7 @@ import { installApp, installLabel, setupPWA, notificationStatus, notificationMes
 import { FileBrowser } from './file-browser.js';
 import { setupFileDownloads } from './files.js';
 import { previewImageFromEvent } from './markdown.js';
+import { createImageViewerElement, mountImageViewer } from './image-viewer.js';
 import { TerminalBrowser } from './terminals.js';
 import { GroupChat } from './groups.js';
 import * as throughput from './throughput.js';
@@ -65,6 +66,7 @@ let searchTimer;
 let renderFrame;
 let events;
 let turnTimer;
+let modalCleanup = null;
 let conversationRenderer = new ConversationRenderer($('conversation'));
 const conversation = new ConversationController({
   onSnapshot: result => {
@@ -1167,12 +1169,29 @@ function openImage(src, { title = t("图片"), alt = '' } = {}) {
   const label = alt || title || t("图片");
   openModal({
     title: title || t("图片"),
-    body: `<img class="image-preview" src="${view.h(src)}" alt="${view.h(label)}">`,
+    body: '',
     footer: false,
+    afterRender: () => {
+      const image = document.createElement('img');
+      image.className = 'image-preview';
+      image.src = src;
+      image.alt = label;
+      const viewer = createImageViewerElement(image);
+      $('modal-body').replaceChildren(viewer);
+      const controller = mountImageViewer(viewer, { scope: $('modal'), captureKeyboard: true });
+      modalCleanup = () => controller.destroy();
+    },
   });
 }
 
+function cleanupModal() {
+  const cleanup = modalCleanup;
+  modalCleanup = null;
+  cleanup?.();
+}
+
 function openModal({ title, body, submitLabel = t('保存'), onSubmit, afterRender, footer = true }) {
+  cleanupModal();
   closeSelectMenu();
   closeSlashMenu();
   $('modal-title').textContent = title;
@@ -1191,6 +1210,7 @@ function openModal({ title, body, submitLabel = t('保存'), onSubmit, afterRend
 }
 
 function closeModal() {
+  cleanupModal();
   closeSelectMenu();
   $('modal').close();
   state.modalHandler = null;
@@ -2278,7 +2298,11 @@ $('attachment-chips').addEventListener('click', event => {
 $('modal-close').addEventListener('click', closeModal);
 $('modal-cancel').addEventListener('click', closeModal);
 $('modal').addEventListener('click', event => {
-  if (event.target === $('modal') && $('modal-body').querySelector('.image-preview')) closeModal();
+  if (event.target === $('modal') && $('modal-body').querySelector('.image-viewer')) closeModal();
+});
+$('modal').addEventListener('close', () => {
+  cleanupModal();
+  state.modalHandler = null;
 });
 $('modal-form').addEventListener('submit', async event => {
   event.preventDefault();

@@ -13,6 +13,7 @@ const paths = {
   archive: '<rect x="3" y="3" width="18" height="4" rx="1"/><path d="M5 7v14h14V7m-10 4h6"/>',
   'archive-restore': '<rect x="3" y="3" width="18" height="4" rx="1"/><path d="M5 7v14h14V7m-7 10v-7m-3 3 3-3 3 3"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
   zap: '<path d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z"/>',
   'corner-down-left': '<path d="M20 4v8a3 3 0 0 1-3 3H4m5-5-5 5 5 5"/>',
   settings: '<path d="m9 3-.7 2.2-2 .9L4 5.7 2 9l1.7 1.8v2.4L2 15l2 3.3 2.3-.4 2 .9L9 21h6l.7-2.2 2-.9 2.3.4 2-3.3-1.7-1.8v-2.4L22 9l-2-3.3-2.3.4-2-.9L15 3Z"/><circle cx="12" cy="12" r="3"/>',
