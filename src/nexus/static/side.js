@@ -10,6 +10,7 @@ import * as composer from './composer.js';
 import { GoalPanel } from './goals.js';
 import { enhanceSelects, closeSelectMenu, updateSelectOptions, setSettingsDisabled } from './select.js';
 import { bindScrollTopLoad } from './scroll-older.js';
+import { previewImageFromEvent } from './markdown.js';
 
 const $ = id => document.getElementById(`side-${id}`);
 
@@ -647,8 +648,8 @@ export class SidePanel {
       onError: error => this.error(error),
     });
     $('context').addEventListener('click', event => {
-      const image = event.target.closest('[data-preview-image]')?.querySelector('img');
-      if (image) this.openImage(image.src);
+      const image = previewImageFromEvent(event);
+      if (image) this.openImage(image.currentSrc || image.src, { alt: image.alt });
     });
     $('tabs').addEventListener('click', this.run(event => { const id = event.target.closest('[data-side-id]')?.dataset.sideId; if (id) return this.select(id); }));
     $('tabs').addEventListener('keydown', this.run(event => {
@@ -687,8 +688,8 @@ export class SidePanel {
     $('conversation').addEventListener('click', this.run(async event => {
       const menuAction = event.target.closest('.turn-menu button');
       if (menuAction) menuAction.closest('.turn-menu').open = false;
-      const image = event.target.closest('[data-preview-image]')?.querySelector('img');
-      if (image) return this.openImage(image.src);
+      const image = previewImageFromEvent(event);
+      if (image) return this.openImage(image.currentSrc || image.src, { alt: image.alt });
       const agent = event.target.closest('[data-open-agent]');
       if (agent) return this.openThread(this.parent.machineId, agent.dataset.openAgent);
       const forkMessage = event.target.closest('[data-fork-message]');
@@ -748,7 +749,10 @@ export class SidePanel {
     }));
     $('attachments').addEventListener('click', event => {
       const preview = event.target.closest('[data-side-preview]');
-      if (preview) return this.openImage(this.attachments.get(this.actions.key)[Number(preview.dataset.sidePreview)].preview);
+      if (preview) {
+        const file = this.attachments.get(this.actions.key)[Number(preview.dataset.sidePreview)];
+        if (file) return this.openImage(file.preview, { title: file.name, alt: file.name });
+      }
       const remove = event.target.closest('[data-side-remove]');
       if (remove) { this.attachments.get(this.actions.key).splice(Number(remove.dataset.sideRemove), 1); this.render(); }
     });

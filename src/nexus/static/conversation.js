@@ -4,6 +4,7 @@ import { fileUrl, filePreviewUrl, localFilePath, newImageVersion } from './files
 import { icon } from './icons.js';
 import { mountVisualizations, patchVisualizationMarkdown } from './visualizations.js';
 import { mountMermaid, preserveMermaid } from './mermaid.js';
+import { wrapPreviewImage } from './markdown.js';
 
 const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'functionCall', 'functionCallOutput', 'webSearch', 'imageView', 'imageGeneration', 'collabAgentToolCall', 'collabToolCall']);
 const hoverActions = matchMedia('(hover: hover)');
@@ -186,6 +187,7 @@ function linkFiles(node, machineId, cwd, imageVersion) {
     if (!image.closest('.markdown') || image.closest('.visualization, .mermaid-block')) return;
     const path = machineId && localFilePath(base, image.getAttribute('src'));
     if (path) image.src = fileUrl(machineId, path, true, imageVersion);
+    wrapPreviewImage(image);
   });
   node.querySelectorAll('a[href]').forEach(anchor => {
     if (anchor.closest('.visualization, .mermaid-block')) return;

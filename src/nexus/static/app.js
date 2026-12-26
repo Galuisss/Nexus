@@ -13,6 +13,7 @@ import { featuresPanel, bindFeatures } from './features.js';
 import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js';
 import { FileBrowser } from './file-browser.js';
 import { setupFileDownloads } from './files.js';
+import { previewImageFromEvent } from './markdown.js';
 import { TerminalBrowser } from './terminals.js';
 import { GroupChat } from './groups.js';
 import * as throughput from './throughput.js';
@@ -110,7 +111,7 @@ const sidePanel = new SidePanel({
   toast, models: () => state.currentModels, threads: () => state.threads,
   connection: id => ({ online: state.online, machine: machine(id) }),
   openThread: selectThread,
-  openImage: src => openModal({ title: t("图片"), body: `<img class="image-preview" src="${view.h(src)}" alt="${t("用户图片")}" data-i18n-alt="用户图片">`, footer: false }),
+  openImage,
   refreshRequests, openModal, closeModal,
 });
 const developerPanel = new DeveloperPanel({ rightPanel, toast });
@@ -125,7 +126,7 @@ const terminalBrowser = new TerminalBrowser({
 });
 const fileBrowser = new FileBrowser({
   toast,
-  openModal, closeModal,
+  openModal, closeModal, openImage,
   onBack: () => {
     if (state.filesFromSession) showSessions();
     else fileBrowser.browse(fileBrowser.path);
@@ -140,7 +141,7 @@ const fileBrowser = new FileBrowser({
 });
 
 const groupChat = new GroupChat({
-  toast, openModal, closeModal, onOpenNavigation: showNavigation, onOpenThread: selectThread,
+  toast, openModal, closeModal, openImage, onOpenNavigation: showNavigation, onOpenThread: selectThread,
   requests: () => state.requests,
   onNavigate: name => {
     if (state.section !== 'groups') return;
@@ -1162,6 +1163,15 @@ async function cleanTasks() {
   toast("已请求停止全部后台任务");
 }
 
+function openImage(src, { title = t("图片"), alt = '' } = {}) {
+  const label = alt || title || t("图片");
+  openModal({
+    title: title || t("图片"),
+    body: `<img class="image-preview" src="${view.h(src)}" alt="${view.h(label)}">`,
+    footer: false,
+  });
+}
+
 function openModal({ title, body, submitLabel = t('保存'), onSubmit, afterRender, footer = true }) {
   closeSelectMenu();
   closeSlashMenu();
@@ -2168,8 +2178,8 @@ $('task-list').addEventListener('click', run(async event => { const id = event.t
 $('conversation').addEventListener('click', run(async event => {
   const menuAction = event.target.closest('.turn-menu button');
   if (menuAction) menuAction.closest('.turn-menu').open = false;
-  const image = event.target.closest('[data-preview-image]')?.querySelector('img');
-  if (image) { openModal({ title: t("图片"), body: `<img class="image-preview" src="${view.h(image.src)}" alt="${view.h(image.alt || t("图片"))}">`, footer: false }); return; }
+  const image = previewImageFromEvent(event);
+  if (image) { openImage(image.currentSrc || image.src, { alt: image.alt }); return; }
   const edit = event.target.closest('[data-edit-message]');
   if (edit) return editMessage(edit.dataset.editMessage, edit.closest('[data-turn-id]').dataset.turnId);
   if (event.target.closest('[data-cancel-edit]')) return cancelEdit();
@@ -2258,7 +2268,7 @@ $('attachment-chips').addEventListener('click', event => {
   const preview = event.target.closest('[data-preview-attachment]');
   if (preview) {
     const attachment = state.attachments.get(selectedKey())[Number(preview.dataset.previewAttachment)];
-    openModal({ title: attachment.name, body: `<img class="image-preview" src="${view.h(attachment.preview)}" alt="${view.h(attachment.name)}">`, footer: false });
+    openImage(attachment.preview, { title: attachment.name, alt: attachment.name });
   }
   const button = event.target.closest('[data-remove-attachment]');
   if (button) { state.attachments.get(selectedKey()).splice(Number(button.dataset.removeAttachment), 1); refreshComposer(); }
@@ -2267,6 +2277,9 @@ $('attachment-chips').addEventListener('click', event => {
 });
 $('modal-close').addEventListener('click', closeModal);
 $('modal-cancel').addEventListener('click', closeModal);
+$('modal').addEventListener('click', event => {
+  if (event.target === $('modal') && $('modal-body').querySelector('.image-preview')) closeModal();
+});
 $('modal-form').addEventListener('submit', async event => {
   event.preventDefault();
   const submit = $('modal-submit');

@@ -116,3 +116,34 @@ export const markdown = (text, { streaming = false } = {}) => DOMPurify.sanitize
   FORBID_TAGS: ['style', 'form', 'iframe'],
   ADD_TAGS: ['semantics', 'annotation'],
 });
+
+export function wrapPreviewImage(image) {
+  if (!image?.getAttribute?.('src')?.trim() || typeof image.replaceWith !== 'function') return null;
+  if (image.closest?.('a[href], button, [data-preview-image], .visualization, .mermaid-block')) return null;
+  const doc = image.ownerDocument || document;
+  if (typeof doc?.createElement !== 'function') return null;
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.className = 'markdown-image';
+  button.dataset.previewImage = '';
+  button.setAttribute('aria-label', t("预览图片"));
+  button.dataset.i18nAriaLabel = '预览图片';
+  image.replaceWith(button);
+  button.append(image);
+  return button;
+}
+
+export function enhanceMarkdownImages(root) {
+  for (const image of root?.querySelectorAll?.('img[src]') || []) {
+    if (!image.closest?.('.markdown')) continue;
+    wrapPreviewImage(image);
+  }
+}
+
+export function previewImageFromEvent(event) {
+  const button = event?.target?.closest?.('[data-preview-image]');
+  if (button) return button.querySelector?.('img') || null;
+  const image = event?.target?.closest?.('.markdown img[src]');
+  if (!image || image.closest?.('a[href], button, .visualization, .mermaid-block')) return null;
+  return image;
+}

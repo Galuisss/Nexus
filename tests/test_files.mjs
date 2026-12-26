@@ -35,7 +35,11 @@ const {
   startFileDrag,
   uploadDirectoryItems,
 } = await import('../src/nexus/static/files.js');
-await import('../src/nexus/static/markdown.js');
+const {
+  wrapPreviewImage,
+  enhanceMarkdownImages,
+  previewImageFromEvent,
+} = await import('../src/nexus/static/markdown.js');
 const { marked } = await import('../src/nexus/static/vendor/marked.js');
 
 test('downloadFile uses native Blob download without invoking showSaveFilePicker', async () => {
@@ -307,4 +311,126 @@ test('uploadDirectoryItems sends flat or nested multipart payloads and reports p
   assert.equal(requests[1].body.get('overwrite'), 'true');
   assert.deepEqual(requests[1].body.getAll('relativePaths'), ['sub/a.txt']);
   assert.deepEqual(requests[1].body.getAll('directories'), ['sub/empty']);
+});
+
+test('wrapPreviewImage and previewImageFromEvent enable click-to-zoom on standalone markdown images while skipping linked images', () => {
+  function makeElement(tag, attrs = {}) {
+    const attributes = new Map(Object.entries(attrs));
+    const el = {
+      tagName: tag.toUpperCase(),
+      parentNode: null,
+      children: [],
+      dataset: {},
+      className: '',
+      type: '',
+      ownerDocument: doc,
+      getAttribute(name) {
+        if (name === 'class') return this.className || null;
+        return attributes.has(name) ? attributes.get(name) : null;
+      },
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      hasAttribute(name) { return attributes.has(name); },
+      append(...nodes) {
+        for (const node of nodes) {
+          if (node.parentNode) node.parentNode.children = node.parentNode.children.filter(c => c !== node);
+          node.parentNode = this;
+          this.children.push(node);
+        }
+      },
+      replaceWith(replacement) {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const index = parent.children.indexOf(this);
+        if (index >= 0) {
+          parent.children.splice(index, 1, replacement);
+          replacement.parentNode = parent;
+          this.parentNode = null;
+        }
+      },
+      matches(selector) {
+        return selector.split(',').some(part => {
+          const token = part.trim();
+          if (token === '.markdown') return this.className.split(/\s+/).includes('markdown');
+          if (token === 'img[src]') return this.tagName === 'IMG' && this.hasAttribute('src');
+          if (token === '.markdown img[src]') return this.tagName === 'IMG' && this.hasAttribute('src') && Boolean(this.closest('.markdown'));
+          if (token === 'a[href]') return this.tagName === 'A' && this.hasAttribute('href');
+          if (token === 'button') return this.tagName === 'BUTTON';
+          if (token === '[data-preview-image]') return 'previewImage' in this.dataset;
+          if (token === '.visualization') return this.className.split(/\s+/).includes('visualization');
+          if (token === '.mermaid-block') return this.className.split(/\s+/).includes('mermaid-block');
+          return token.toUpperCase() === this.tagName;
+        });
+      },
+      closest(selector) {
+        for (let cur = this; cur; cur = cur.parentNode) if (cur.matches(selector)) return cur;
+        return null;
+      },
+      querySelector(selector) {
+        for (const child of this.children) {
+          if (child.matches(selector)) return child;
+          const found = child.querySelector(selector);
+          if (found) return found;
+        }
+        return null;
+      },
+      querySelectorAll(selector) {
+        const out = [];
+        const walk = node => {
+          for (const child of node.children) {
+            if (child.matches(selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return el;
+  }
+  const doc = { createElement: tag => makeElement(tag) };
+
+  const root = makeElement('div');
+  root.className = 'markdown';
+
+  const standaloneP = makeElement('p');
+  const standaloneImg = makeElement('img', { src: '/api/machines/local/files/download?path=grid.jpg&preview=true', alt: '效果图' });
+  standaloneImg.src = standaloneImg.getAttribute('src');
+  standaloneImg.alt = '效果图';
+  standaloneP.append(standaloneImg);
+
+  const link = makeElement('a', { href: 'https://example.com' });
+  const linkedImg = makeElement('img', { src: 'https://example.com/badge.png', alt: 'badge' });
+  linkedImg.src = linkedImg.getAttribute('src');
+  link.append(linkedImg);
+
+  const emptyImg = makeElement('img', { src: '   ' });
+  root.append(standaloneP, link, emptyImg);
+
+  enhanceMarkdownImages(root);
+
+  assert.equal(standaloneP.children.length, 1);
+  const button = standaloneP.children[0];
+  assert.equal(button.tagName, 'BUTTON');
+  assert.equal(button.type, 'button');
+  assert.equal(button.className, 'markdown-image');
+  assert.equal(button.dataset.previewImage, '');
+  assert.equal(button.getAttribute('aria-label'), '预览图片');
+  assert.equal(button.children[0], standaloneImg);
+
+  // Linked image and blank-src image are left unwrapped.
+  assert.equal(link.children[0], linkedImg);
+  assert.equal(root.children[2], emptyImg);
+  // Idempotent on second call.
+  assert.equal(wrapPreviewImage(standaloneImg), null);
+
+  // Event resolution works for wrapped images, unwrapped markdown images, and ignores linked images.
+  assert.equal(previewImageFromEvent({ target: standaloneImg }), standaloneImg);
+  assert.equal(previewImageFromEvent({ target: button }), standaloneImg);
+  assert.equal(previewImageFromEvent({ target: linkedImg }), null);
+
+  const rawMarkdownImg = makeElement('img', { src: '/tmp/raw.png' });
+  const rawContainer = makeElement('div');
+  rawContainer.className = 'markdown';
+  rawContainer.append(rawMarkdownImg);
+  assert.equal(previewImageFromEvent({ target: rawMarkdownImg }), rawMarkdownImg);
 });

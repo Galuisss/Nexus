@@ -4,6 +4,7 @@ import { api, query, threadPath, ApiError } from './api.js';
 import { icon } from './icons.js';
 import { h, markdown, basename, projectFilter, sessionSections, identicon } from './views.js';
 import { bindScrollTopLoad } from './scroll-older.js';
+import { enhanceMarkdownImages, previewImageFromEvent } from './markdown.js';
 
 const $ = id => document.getElementById(id);
 const path = name => `/groups/${encodeURIComponent(name)}`;
@@ -14,8 +15,8 @@ function groupAvatar(members) {
 }
 
 export class GroupChat {
-  constructor({ toast, openModal, closeModal, onOpenNavigation, onNavigate, onOpenThread, requests }) {
-    Object.assign(this, { toast, openModal, closeModal, onNavigate, onOpenThread, requests });
+  constructor({ toast, openModal, closeModal, openImage, onOpenNavigation, onNavigate, onOpenThread, requests }) {
+    Object.assign(this, { toast, openModal, closeModal, openImage, onNavigate, onOpenThread, requests });
     this.groups = {};
     this.creationOrder = [];
     this.summaries = {};
@@ -62,6 +63,8 @@ export class GroupChat {
       this.resizeInput();
     });
     $('group-messages').addEventListener('click', async event => {
+      const image = previewImageFromEvent(event);
+      if (image) return this.openImage?.(image.currentSrc || image.src, { alt: image.alt });
       const sender = event.target.closest('[data-group-sender]');
       if (!sender) return;
       try {
@@ -268,6 +271,7 @@ export class GroupChat {
         const avatar = message.senderKind === 'human' ? `<span class="group-user-avatar">${icon('user')}</span>` : identicon(name);
         const sender = message.senderKind === 'human' ? `<span>${name}</span>` : `<button type="button" data-group-sender="${h(message.senderThreadId)}" data-tooltip="${t("查看会话")}" data-i18n-data-tooltip="查看会话">${h(name)}</button>`;
         node.innerHTML = `<span class="group-message-avatar">${avatar}</span><div class="group-message-content"><div class="group-message-meta">${sender}<time datetime="${h(message.createdAt)}" data-tooltip="${h(date.toLocaleString(locale()))}">${h(date.toLocaleTimeString(locale(), { hour12: false }))}</time><span class="group-delivery"></span></div><div class="group-bubble markdown">${markdown(message.text || t("[附件]"))}</div></div>`;
+        enhanceMarkdownImages(node);
         this.nodes.set(message.id, node);
       }
       const sender = node.querySelector('.group-message-meta > span');

@@ -7,7 +7,7 @@ import {
 } from './files.js';
 import { icon } from './icons.js';
 import { h } from './views.js';
-import { markdown } from './markdown.js';
+import { markdown, wrapPreviewImage, previewImageFromEvent } from './markdown.js';
 import { mountMermaid } from './mermaid.js';
 import { setupMachineFilter } from './machine-filter.js';
 import { copyText, showContextMenu } from './context-menu.js';
@@ -74,12 +74,13 @@ function selectElementContents(element) {
 }
 
 export class FileBrowser {
-  constructor({ onNavigate, onBack, onOpenNavigation, onOpenTerminal, openModal, closeModal, toast }) {
+  constructor({ onNavigate, onBack, onOpenNavigation, onOpenTerminal, openModal, closeModal, openImage, toast }) {
     this.onNavigate = onNavigate;
     this.toast = toast;
     this.onOpenTerminal = onOpenTerminal;
     this.openModal = openModal;
     this.closeModal = closeModal;
+    this.openImage = openImage;
     this.paths = new Map();
     this.histories = new Map();
     this.positions = new Map();
@@ -201,6 +202,12 @@ export class FileBrowser {
     });
     $('files-preview-content').addEventListener('click', event => {
       if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const image = previewImageFromEvent(event);
+      if (image && this.openImage) {
+        event.preventDefault();
+        this.openImage(image.currentSrc || image.src, { alt: image.alt });
+        return;
+      }
       const anchor = event.target.closest('a[href^="#"]:not([data-file-path])');
       if (anchor) {
         event.preventDefault();
@@ -1298,6 +1305,7 @@ export class FileBrowser {
       const source = image.getAttribute('src');
       const path = localFilePath(this.file.path, source);
       if (path) image.src = fileUrl(this.machineId, path, true);
+      wrapPreviewImage(image);
     }
     for (const link of content.querySelectorAll('a[href]')) {
       const href = link.getAttribute('href');
