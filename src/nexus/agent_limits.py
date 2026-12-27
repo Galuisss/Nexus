@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import OrderedDict, defaultdict
 from copy import deepcopy
 
 from .developer_inputs import developer_inputs
@@ -14,9 +15,26 @@ from .network import REVERSE_PORT
 
 LIMIT_KEY = "agents.max_concurrent_threads_per_session"
 V2_LIMIT_KEY = "features.multi_agent_v2.max_concurrent_threads_per_session"
+NATIVE_LIMIT_CEILING = 64
+RESERVATION_TTL_SECONDS = 5.0
 HOOK_EVENTS = ("PreToolUse", "UserPromptSubmit", "PostToolUse", "SubagentStart")
+DRAIN_BLOCKED_TOOLS = ("spawn_agent", "create_thread", "fork_thread", "spawn_agents_on_csv")
+SPAWN_TOOLS = ("spawn_agent", "spawn_agents_on_csv")
+WAKE_TOOLS = ("followup_task", "resume_agent", "send_input")
 UNLOAD_GRACE_SECONDS = 10
 logger = logging.getLogger(__name__)
+
+
+def native_limit_for(limit: int) -> int:
+    return max(limit, NATIVE_LIMIT_CEILING)
+
+
+def _is_spawn_tool(tool_name: str) -> bool:
+    return not tool_name.startswith("mcp__") and tool_name.endswith(SPAWN_TOOLS)
+
+
+def _is_wake_tool(tool_name: str) -> bool:
+    return not tool_name.startswith("mcp__") and tool_name.endswith(WAKE_TOOLS)
 
 
 def subagent_spawn(thread: dict) -> dict:
@@ -94,6 +112,11 @@ class AgentLimits:
         self.parents: dict[tuple[str, str], str] = {}
         self._activity_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self.hook_approvals: dict[str, dict[str, dict]] = {}
+        self._prepared_limits: OrderedDict[int, int] = OrderedDict()
+        self._quota_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._reservations: dict[tuple[str, str], list[float]] = {}
+        self._starting_subagents: dict[tuple[str, str], dict[str, float]] = {}
+        self._prev_active: dict[tuple[str, str], set[str]] = {}
         with self.database.lock, self.database.connection as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS agent_trees (
                 machine_id TEXT, thread_id TEXT, state TEXT NOT NULL,
@@ -118,11 +141,12 @@ class AgentLimits:
         payload = {event: config[f"hooks.{event}"] for event in HOOK_EVENTS}
         return f"{machine_id}:{json.dumps(payload, sort_keys=True, ensure_ascii=False)}"
 
-    def _seed_hook_approvals(self, machine_id: str, config: dict) -> None:
+    @staticmethod
+    def _trusted_hook_entries(config: dict) -> dict[str, dict]:
         hooks_state = config.get("hooks.state")
         if not isinstance(hooks_state, dict):
-            return
-        approvals = {
+            return {}
+        return {
             hook_key: deepcopy(entry)
             for hook_key, entry in hooks_state.items()
             if isinstance(hook_key, str)
@@ -131,8 +155,34 @@ class AgentLimits:
             and entry.get("enabled") is True
             and isinstance(entry.get("trusted_hash"), str)
         }
+
+    def _seed_hook_approvals(self, machine_id: str, config: dict) -> None:
+        approvals = self._trusted_hook_entries(config)
         if approvals and (signature := self._hooks_signature(machine_id, config)):
             self.hook_approvals[signature] = approvals
+
+    def _has_trusted_hooks(self, config: dict) -> bool:
+        return all(f"hooks.{event}" in config for event in HOOK_EVENTS) and bool(
+            self._trusted_hook_entries(config)
+        )
+
+    @staticmethod
+    def _native_limit(state: dict) -> int:
+        native = state.get("nativeLimit")
+        if isinstance(native, int) and native >= 1:
+            return native
+        configured = (state.get("config") or {}).get(LIMIT_KEY)
+        if isinstance(configured, int) and configured >= 1:
+            return configured
+        return state["current"]
+
+    def _hooks_active(self, state: dict) -> bool:
+        if "hooksActive" in state:
+            return bool(state["hooksActive"])
+        return self._has_trusted_hooks(state.get("config") or {})
+
+    def _can_apply_live(self, state: dict, target: int) -> bool:
+        return self._hooks_active(state) and target <= self._native_limit(state)
 
     @staticmethod
     def validate(value):
@@ -168,12 +218,14 @@ class AgentLimits:
             )
 
     @staticmethod
-    def _initial(limit, override, config):
-        return {
+    def _initial(limit, override, config, *, native_limit=None, hooks_active=None):
+        native = native_limit if native_limit is not None else config.get(LIMIT_KEY, limit)
+        state = {
             "current": limit,
             "target": limit,
             "override": override,
             "targetOverride": override,
+            "nativeLimit": native,
             "phase": "normal",
             "execution": "enabled",
             "handoffComplete": False,
@@ -182,6 +234,9 @@ class AgentLimits:
             "error": None,
             "activeSubagents": 0,
         }
+        if hooks_active is not None:
+            state["hooksActive"] = bool(hooks_active)
+        return state
 
     def key(self, machine_id, thread_id):
         return machine_id, self.parents.get((machine_id, thread_id), thread_id)
@@ -242,8 +297,9 @@ class AgentLimits:
 
     def _managed_config(self, machine_id, base, overrides, limit):
         config = dict(overrides)
-        config[LIMIT_KEY] = limit
-        config[V2_LIMIT_KEY] = limit + 1
+        native_limit = native_limit_for(limit)
+        config[LIMIT_KEY] = native_limit
+        config[V2_LIMIT_KEY] = native_limit + 1
         feature = (base.get("features") or {}).get("multi_agent_v2", False)
         if isinstance(feature, bool):
             config.setdefault("features.multi_agent_v2.enabled", feature)
@@ -284,7 +340,9 @@ class AgentLimits:
                 }
             )
             if event == "PostToolUse":
-                groups[-1]["matcher"] = ".*(spawn_agent|followup_task|send_message)$"
+                groups[-1]["matcher"] = (
+                    ".*(spawn_agent|followup_task|send_message|resume_agent|spawn_agents_on_csv)$"
+                )
             config[field] = groups
         if (signature := self._hooks_signature(machine_id, config)) and (
             cached := self.hook_approvals.get(signature)
@@ -296,15 +354,17 @@ class AgentLimits:
             }
         return config
 
-    async def prepare(self, machine_id: str, method: str, params: dict, connection=None) -> dict:
+    async def prepare_request(
+        self, machine_id: str, method: str, params: dict, connection=None
+    ) -> tuple[dict, int | None]:
         if method in {"turn/start", "turn/steer"}:
             state = self.trees.get(self.key(machine_id, params["threadId"]))
             if state and (state["execution"] != "enabled" or state["phase"] == "switching"):
                 raise NexusError("代理树已暂停或正在切换子代理上限", status_code=409)
         if method not in {"thread/start", "thread/resume", "thread/fork"}:
-            return params
+            return params, None
         if params.get("ephemeral"):
-            return params
+            return params, None
         params = dict(params)
         config = dict(params.get("config") or {})
         config["features.defer_mailbox_preemption"] = True
@@ -313,9 +373,9 @@ class AgentLimits:
             key = self.key(machine_id, params["threadId"])
             state = self.trees.get(key)
             if not state or key[1] != params["threadId"]:
-                return params
+                return params, None
             params["config"] = {**self._runtime_config(state["config"]), **config}
-            return params
+            return params, None
         base = (
             await self._rpc(
                 machine_id,
@@ -332,21 +392,51 @@ class AgentLimits:
             value = source["current"] if source else None
         limit = value or configured_limit(base)
         params["config"] = self._managed_config(machine_id, base, config, limit)
-        return params
+        return params, limit
 
-    async def remember_created(self, machine_id, method, params, result):
+    async def prepare(self, machine_id: str, method: str, params: dict, connection=None) -> dict:
+        prepared, limit = await self.prepare_request(machine_id, method, params, connection)
+        if limit is not None:
+            self._prepared_limits[id(prepared)] = limit
+            if len(self._prepared_limits) > 256:
+                self._prepared_limits.popitem(last=False)
+        return prepared
+
+    async def remember_created(self, machine_id, method, params, result, *, limit=None):
         if method in {"thread/start", "thread/fork"} and not params.get("ephemeral"):
-            await self.database.run(self.remember_result, machine_id, method, params, result)
+            await self.database.run(self.remember_result, machine_id, method, params, result, limit)
 
-    def remember_result(self, machine_id: str, method: str, params: dict, result: dict) -> None:
+    def remember_result(
+        self, machine_id: str, method: str, params: dict, result: dict, limit: int | None = None
+    ) -> None:
         if method in {"thread/start", "thread/fork"} and not params.get("ephemeral"):
             config = params.get("config") or {}
-            limit = config.get(LIMIT_KEY)
-            if limit is not None:
+            prepared_limit = self._prepared_limits.pop(id(params), None)
+            logical_limit = (
+                limit
+                if limit is not None
+                else (prepared_limit if prepared_limit is not None else config.get(LIMIT_KEY))
+            )
+            if logical_limit is not None:
                 key = (machine_id, result["thread"]["id"])
                 inherited = self.trees.get(self.key(machine_id, params.get("threadId")))
-                override = inherited["override"] if inherited and method == "thread/fork" else limit
-                self._save(key, self._initial(limit, override, self._runtime_config(config)))
+                override = (
+                    inherited["override"]
+                    if inherited and method == "thread/fork"
+                    else logical_limit
+                )
+                native_limit = config.get(LIMIT_KEY, logical_limit)
+                hooks_active = self.service.demo or self._has_trusted_hooks(config)
+                self._save(
+                    key,
+                    self._initial(
+                        logical_limit,
+                        override,
+                        self._runtime_config(config),
+                        native_limit=native_limit,
+                        hooks_active=hooks_active,
+                    ),
+                )
 
     def creation_override(self, machine_id, thread_id, value):
         key = (machine_id, thread_id)
@@ -364,7 +454,8 @@ class AgentLimits:
             return
         async with self.service.turn_locks[key]:
             config = deepcopy(state["config"])
-            if await self._approve_hooks(key, config):
+            changed, found = await self._approve_hooks(key, config)
+            if changed:
                 state["config"] = config
                 await self.database.run(self._save, key, state)
                 try:
@@ -372,8 +463,11 @@ class AgentLimits:
                 except Exception as error:
                     await self._switch_failed(key, error)
                     raise
+            elif found and not state.get("hooksActive"):
+                state["hooksActive"] = True
+                await self.database.run(self._save, key, state)
 
-    async def _approve_hooks(self, key, config):
+    async def _approve_hooks(self, key, config) -> tuple[bool, bool]:
         result = await self.service.rpc(key[0], "hooks/list", {"threadId": key[1]})
         approvals = dict(config.get("hooks.state", {}))
         nexus_approvals = {}
@@ -393,7 +487,7 @@ class AgentLimits:
             self.hook_approvals[signature] = nexus_approvals
         if changed:
             config["hooks.state"] = approvals
-        return changed
+        return changed, bool(nexus_approvals)
 
     async def ensure(self, machine_id, thread_id):
         key = await self.root_key(machine_id, thread_id)
@@ -417,7 +511,13 @@ class AgentLimits:
             await self.database.run(
                 self._save,
                 key,
-                self._initial(limit, None, self._managed_config(machine_id, base, {}, limit)),
+                self._initial(
+                    limit,
+                    None,
+                    self._managed_config(machine_id, base, {}, limit),
+                    native_limit=limit,
+                    hooks_active=False,
+                ),
             )
         return key, self.trees[key]
 
@@ -426,7 +526,7 @@ class AgentLimits:
         while True:
             params = {"cursor": cursor} if cursor else {}
             page = await self.service.rpc(machine_id, "thread/loaded/list", params)
-            ids.extend(page["data"])
+            ids.extend(page.get("data") or ())
             cursor = page.get("nextCursor")
             if not cursor:
                 break
@@ -696,18 +796,35 @@ class AgentLimits:
             if state["phase"] == "switching":
                 raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
             threads = await self.loaded_tree(key)
-            state.update(target=target, targetOverride=value, error=None)
-            state["phase"] = "draining" if target < state["current"] else "normal"
-            state["handoffComplete"] = not state["members"]
-            if target == state["current"]:
-                state["override"] = value
-            await self.database.run(self._save, key, state)
-            if not self.service.demo and (
-                target > state["current"] or target < state["current"] and state["handoffComplete"]
-            ):
-                await self._hold_goal(key, state)
-            elif target == state["current"]:
+            can_live = self._can_apply_live(state, target)
+            apply_now = (
+                target == state["current"]
+                or (target > state["current"] and can_live)
+                or (target < state["current"] and can_live and not state["members"])
+            )
+            if apply_now:
+                state.update(
+                    current=target,
+                    override=value,
+                    target=target,
+                    targetOverride=value,
+                    phase="normal",
+                    handoffComplete=False,
+                    error=None,
+                )
+                await self.database.run(self._save, key, state)
                 await self._release_goal(key, state)
+            else:
+                state.update(target=target, targetOverride=value, error=None)
+                state["phase"] = "draining" if target < state["current"] else "normal"
+                state["handoffComplete"] = not state["members"]
+                await self.database.run(self._save, key, state)
+                if not self.service.demo and (
+                    target > state["current"]
+                    or target < state["current"]
+                    and state["handoffComplete"]
+                ):
+                    await self._hold_goal(key, state)
             await self._emit(key)
             if threads:
                 await self._inject(key)
@@ -719,8 +836,16 @@ class AgentLimits:
             text += "While draining, do not create new agents. Existing agents may continue or resume within the current limit to finish work and prepare handoff documents. When handoff is complete, the root must call complete_agent_handoff with its machine and thread IDs, then finish its turn so the tree can reload. Agent identities and history are retained."
         elif state["execution"] != "enabled":
             text += "The agent tree is paused. Keep queued messages and wait for the user to resume the root."
+        elif state["target"] > state["current"]:
+            text += (
+                f"Normal scheduling is enabled within the current limit of {state['current']} concurrent subagents "
+                "(excluding /root). A requested increase becomes available after the idle-tree switch."
+            )
         else:
-            text += "Normal scheduling is enabled within the current limit. A requested increase becomes available after the idle-tree switch."
+            text += (
+                f"Normal scheduling is enabled. Enforce the Nexus subagent limit of {state['current']} concurrent subagents "
+                "(excluding /root), which supersedes any higher native concurrency slot count."
+            )
         return text
 
     async def _inject(self, key):
@@ -764,6 +889,144 @@ class AgentLimits:
         finally:
             self._activity_tasks.pop(key, None)
 
+    def _prune_quota_state(
+        self, key: tuple[str, str], now: float
+    ) -> tuple[list[float], dict[str, float]]:
+        reservations = [exp for exp in self._reservations.get(key, ()) if exp > now]
+        if reservations:
+            self._reservations[key] = reservations
+        else:
+            self._reservations.pop(key, None)
+        starting = {
+            tid: exp for tid, exp in self._starting_subagents.get(key, {}).items() if exp > now
+        }
+        if starting:
+            self._starting_subagents[key] = starting
+        else:
+            self._starting_subagents.pop(key, None)
+        return reservations, starting
+
+    def _note_subagent_active(self, key: tuple[str, str], child_id: str) -> None:
+        if not child_id or child_id == key[1] or key not in self.trees:
+            return
+        now = asyncio.get_running_loop().time()
+        reservations, _ = self._prune_quota_state(key, now)
+        prev = self._prev_active.setdefault(key, set())
+        if child_id not in prev:
+            prev.add(child_id)
+            if reservations:
+                reservations.pop(0)
+                if not reservations:
+                    self._reservations.pop(key, None)
+
+    def _note_subagent_inactive(self, key: tuple[str, str], child_id: str) -> None:
+        if not child_id or child_id == key[1]:
+            return
+        if starting := self._starting_subagents.get(key):
+            starting.pop(child_id, None)
+            if not starting:
+                self._starting_subagents.pop(key, None)
+        if prev := self._prev_active.get(key):
+            prev.discard(child_id)
+
+    @staticmethod
+    def _target_matches_active(
+        key: tuple[str, str],
+        caller_thread_id: str,
+        tool_input: dict | None,
+        threads: dict[str, dict],
+        live_active: set[str],
+    ) -> bool:
+        if not isinstance(tool_input, dict):
+            return False
+        target = tool_input.get("target") or tool_input.get("id") or tool_input.get("agent_id")
+        if not isinstance(target, str) or not target.strip():
+            return False
+        target = target.strip()
+        if target in live_active:
+            return True
+        caller = threads.get(caller_thread_id)
+        caller_path = "/root"
+        if caller and caller_thread_id != key[1]:
+            caller_spawn = subagent_spawn(caller)
+            caller_path = caller_spawn.get("agent_path") or caller.get("agentPath") or "/root"
+        candidates = {target}
+        if not target.startswith("/"):
+            candidates.add(f"{caller_path.rstrip('/')}/{target}")
+        for tid in live_active:
+            thread = threads.get(tid)
+            if not thread:
+                continue
+            spawn = subagent_spawn(thread)
+            names = {
+                tid,
+                spawn.get("agent_path"),
+                thread.get("agentPath"),
+                spawn.get("agent_nickname"),
+                thread.get("agentNickname"),
+            }
+            if candidates.intersection(name for name in names if name):
+                return True
+        return False
+
+    async def _acquire_slot(
+        self,
+        key: tuple[str, str],
+        thread_id: str,
+        event: str,
+        tool_name: str,
+        tool_input: dict | None,
+    ) -> str | None:
+        async with self._quota_locks[key]:
+            state = self.trees.get(key)
+            if not state:
+                return None
+            limit = state["current"]
+            threads = await self.loaded_tree(key)
+            now = asyncio.get_running_loop().time()
+            reservations, starting = self._prune_quota_state(key, now)
+            active_ids = {
+                tid
+                for tid, thread in threads.items()
+                if tid != key[1] and thread.get("status", {}).get("type") == "active"
+            }
+            live_active = active_ids | set(starting)
+            prev = self._prev_active.get(key, set())
+            newly_active = len(live_active - prev)
+            if newly_active and reservations:
+                del reservations[:newly_active]
+                if not reservations:
+                    self._reservations.pop(key, None)
+            self._prev_active[key] = set(live_active)
+
+            if event == "SubagentStart":
+                live_others = live_active - ({thread_id} if thread_id != key[1] else set())
+                if len(live_others) >= limit:
+                    return f"已达到当前最大子代理数上限（{limit}），请等待现有子代理完成后重试"
+                if thread_id != key[1]:
+                    already_known = thread_id in live_active
+                    starting[thread_id] = now + RESERVATION_TTL_SECONDS
+                    self._starting_subagents[key] = starting
+                    self._prev_active[key].add(thread_id)
+                    if not already_known and reservations:
+                        reservations.pop(0)
+                        if not reservations:
+                            self._reservations.pop(key, None)
+                return None
+
+            if _is_wake_tool(tool_name) and self._target_matches_active(
+                key, thread_id, tool_input, threads, live_active
+            ):
+                return None
+
+            occupied = len(live_active) + len(reservations)
+            if occupied >= limit:
+                return f"已达到当前最大子代理数上限（{limit}），请等待现有子代理完成后重试"
+
+            reservations.append(now + RESERVATION_TTL_SECONDS)
+            self._reservations[key] = reservations
+            return None
+
     async def hook(self, machine_id, thread_id, event, tool_name="", tool_input=None):
         key, state = await self.ensure(machine_id, thread_id)
         if event == "PostToolUse":
@@ -774,13 +1037,24 @@ class AgentLimits:
             return {}
         blocked = state["execution"] != "enabled" or state["phase"] == "switching"
         reason = "代理树已暂停或正在切换子代理上限"
-        if state["phase"] == "draining" and tool_name.endswith(
-            ("spawn_agent", "create_thread", "fork_thread", "spawn_agents_on_csv")
+        if (
+            not blocked
+            and event == "PreToolUse"
+            and state["phase"] == "draining"
+            and tool_name.endswith(DRAIN_BLOCKED_TOOLS)
         ):
             blocked, reason = (
                 True,
                 "正在收尾交接，请使用现有代理，完成后调用 complete_agent_handoff",
             )
+        if not blocked and (
+            event == "SubagentStart"
+            or (event == "PreToolUse" and (_is_spawn_tool(tool_name) or _is_wake_tool(tool_name)))
+        ):
+            if quota_reason := await self._acquire_slot(
+                key, thread_id, event, tool_name, tool_input
+            ):
+                blocked, reason = True, quota_reason
         if blocked:
             if event in {"UserPromptSubmit", "SubagentStart"}:
                 return {"continue": False, "stopReason": reason}
@@ -1011,6 +1285,7 @@ class AgentLimits:
             if ancestor := parent_id(thread):
                 root = self.parents.get((machine_id, ancestor), ancestor)
                 await self._remember_member(machine_id, root, thread["id"])
+                self._note_subagent_active((machine_id, root), thread["id"])
         elif method in {"item/started", "item/completed"} and (item := params.get("item")):
             item_type = item.get("type")
             if item_type == "subAgentActivity" and item.get("agentThreadId"):
@@ -1024,6 +1299,11 @@ class AgentLimits:
         key = self.key(machine_id, thread_id)
         if method == "thread/goal/cleared":
             await self.goal_changed(machine_id, thread_id)
+        if key in self.trees and thread_id and thread_id != key[1]:
+            if method == "turn/started":
+                self._note_subagent_active(key, thread_id)
+            elif method in {"turn/completed", "thread/closed"}:
+                self._note_subagent_inactive(key, thread_id)
         if key in self.trees and method in {
             "turn/completed",
             "thread/closed",
@@ -1099,6 +1379,24 @@ class AgentLimits:
                     pending = state["current"] != state["target"] or state["phase"] == "switching"
                     ready = state["phase"] != "draining" or state["handoffComplete"]
                     if pending and ready and self._idle(threads):
+                        if state["phase"] != "switching" and self._can_apply_live(
+                            state, state["target"]
+                        ):
+                            state.update(
+                                current=state["target"],
+                                override=state["targetOverride"],
+                                phase="normal",
+                                handoffComplete=False,
+                                error=None,
+                            )
+                            await self.database.run(self._save, key, state)
+                            await self._emit(key)
+                            if threads:
+                                await self._inject(key)
+                            await self._release_goal(key, state)
+                            if state["execution"] == "enabled":
+                                self.flush(*key)
+                            return
                         await self._switch(key, threads)
                         return
                     if (not pending or not ready) and not state.get("activeSubagents"):
@@ -1221,18 +1519,27 @@ class AgentLimits:
             if key[1] in threads:
                 await self.service.rpc(key[0], "thread/unsubscribe", {"threadId": key[1]})
                 await self._wait_unloaded(key, {key[1]})
-        config = {**state["config"], LIMIT_KEY: state["target"], V2_LIMIT_KEY: state["target"] + 1}
+        native_limit = native_limit_for(state["target"])
+        config = {
+            **state["config"],
+            LIMIT_KEY: native_limit,
+            V2_LIMIT_KEY: native_limit + 1,
+        }
         await self.service.rpc(
             key[0], "thread/resume", {"threadId": key[1], "excludeTurns": True, "config": config}
         )
-        if not self.service.demo and await self._approve_hooks(key, config):
-            await self.service.rpc(key[0], "thread/unsubscribe", {"threadId": key[1]})
-            await self._wait_unloaded(key, {key[1]})
-            await self.service.rpc(
-                key[0],
-                "thread/resume",
-                {"threadId": key[1], "excludeTurns": True, "config": config},
-            )
+        hooks_active = True
+        if not self.service.demo:
+            changed, found = await self._approve_hooks(key, config)
+            if changed:
+                await self.service.rpc(key[0], "thread/unsubscribe", {"threadId": key[1]})
+                await self._wait_unloaded(key, {key[1]})
+                await self.service.rpc(
+                    key[0],
+                    "thread/resume",
+                    {"threadId": key[1], "excludeTurns": True, "config": config},
+                )
+            hooks_active = found
         restored = {
             name: settings[name]
             for name in ("model", "serviceTier", "approvalPolicy", "collaborationMode", "summary")
@@ -1249,6 +1556,8 @@ class AgentLimits:
         state.update(
             current=state["target"],
             override=state["targetOverride"],
+            nativeLimit=native_limit,
+            hooksActive=hooks_active,
             phase="normal",
             handoffComplete=False,
             config=config,
@@ -1334,6 +1643,10 @@ class AgentLimits:
 
         await self.database.run(erase)
         self.trees.pop(key, None)
+        self._quota_locks.pop(key, None)
+        self._reservations.pop(key, None)
+        self._starting_subagents.pop(key, None)
+        self._prev_active.pop(key, None)
         self.parents = {
             child: root
             for child, root in self.parents.items()

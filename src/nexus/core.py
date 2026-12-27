@@ -202,8 +202,10 @@ class SessionService:
                 elif kind == "disconnected":
                     await self.runtime.disconnected(machine_id, source, payload)
                 elif kind == "result":
-                    method, params, result, snapshot, future = payload
-                    await self.agent_limits.remember_created(machine_id, method, params, result)
+                    method, params, result, snapshot, future, prepared_limit = payload
+                    await self.agent_limits.remember_created(
+                        machine_id, method, params, result, limit=prepared_limit
+                    )
                     await self.sessions.apply_response(machine_id, method, params, result)
                     if snapshot:
                         snapshot_opts = snapshot if isinstance(snapshot, dict) else {}
@@ -227,7 +229,9 @@ class SessionService:
         *,
         snapshot: bool = False,
     ) -> dict:
-        params = await self.agent_limits.prepare(machine_id, method, params, connection)
+        params, prepared_limit = await self.agent_limits.prepare_request(
+            machine_id, method, params, connection
+        )
         params = await self._session_model_params(machine_id, method, params, connection)
         params, tool_token = await self.tool_context.configure(machine_id, method, params)
         future = asyncio.get_running_loop().create_future()
@@ -239,7 +243,7 @@ class SessionService:
                     "result",
                     machine_id,
                     connection,
-                    (method, params, result, snapshot, future),
+                    (method, params, result, snapshot, future, prepared_limit),
                 ),
             )
             result = await future
@@ -1064,7 +1068,9 @@ class SessionService:
                 task.cancel()
         try:
             if self.demo_network:
-                params = await self.agent_limits.prepare(machine_id, method, params)
+                params, prepared_limit = await self.agent_limits.prepare_request(
+                    machine_id, method, params
+                )
                 params = await self._session_model_params(machine_id, method, params)
                 params, tool_token = await self.tool_context.configure(machine_id, method, params)
                 result = await self.demo_network.rpc(machine_id, method, params)
@@ -1072,7 +1078,9 @@ class SessionService:
                     await self.database.run(
                         self.tool_context.bind, tool_token, result["thread"]["id"]
                     )
-                await self.agent_limits.remember_created(machine_id, method, params, result)
+                await self.agent_limits.remember_created(
+                    machine_id, method, params, result, limit=prepared_limit
+                )
                 await self.sessions.apply_response(machine_id, method, params, result)
             else:
                 result = await self._rpc_connection(
@@ -2252,12 +2260,18 @@ class SessionService:
             await self.agent_limits.set_limit(machine_id, thread_id, settings.pop("maxSubagents"))
             if not settings:
                 state = await self.thread_state(machine_id, thread_id)
-                return {**state, "appliesTo": "whenIdle"}
+                applies_to = (
+                    "whenIdle" if state["settings"].get("agentLimitPending") else "activeTurn"
+                )
+                return {**state, "appliesTo": applies_to}
         if settings.pop("completeHandoff", False):
             await self.agent_limits.complete(machine_id, thread_id)
             if not settings:
                 state = await self.thread_state(machine_id, thread_id)
-                return {**state, "appliesTo": "whenIdle"}
+                applies_to = (
+                    "whenIdle" if state["settings"].get("agentLimitPending") else "activeTurn"
+                )
+                return {**state, "appliesTo": applies_to}
         if "toolCallId" in settings:
             raise NexusError("工具调用编号在会话创建时确定", status_code=409)
         settings.pop("toolCallCompact", None)

@@ -1,5 +1,6 @@
 """Read saved developer inputs, or generate a native preview for a new thread."""
 
+import asyncio
 import json
 from difflib import unified_diff
 
@@ -73,14 +74,18 @@ async def preview_inputs(service, machine_id: str, thread_id: str) -> list[dict]
     state = await service.thread_state(machine_id, thread_id)
     settings, thread = state["settings"], state["thread"]
     machine = service.machine(machine_id)
+    from .agent_limits import native_limit_for
+
+    effective_limit = settings.get("effectiveMaxSubagents", settings.get("maxSubagents"))
+    native_limit = (
+        native_limit_for(effective_limit) if isinstance(effective_limit, int) else effective_limit
+    )
     overrides = {
         "model": settings.get("model"),
         "model_provider": thread.get("modelProvider"),
         "model_reasoning_effort": settings.get("reasoningEffort"),
         "approval_policy": settings.get("approvalPolicy"),
-        "agents.max_concurrent_threads_per_session": settings.get(
-            "effectiveMaxSubagents", settings.get("maxSubagents")
-        ),
+        "agents.max_concurrent_threads_per_session": native_limit,
     }
     if overrides["agents.max_concurrent_threads_per_session"] is not None:
         overrides["features.multi_agent_v2.max_concurrent_threads_per_session"] = (
@@ -136,7 +141,7 @@ async def developer_inputs(
     histories = []
     while path:
         path, data = await service.message_history.read(machine_id, path, end)
-        records = rollout_records(data)
+        records = await asyncio.to_thread(rollout_records, data)
         histories.append(records)
         boundary = records[0]["payload"].get("history_base")
         if not boundary:

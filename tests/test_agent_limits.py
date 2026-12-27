@@ -6,7 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from nexus.agent_limits import LIMIT_KEY, UNLOAD_GRACE_SECONDS, V2_LIMIT_KEY, AgentLimits
+from nexus.agent_limits import (
+    LIMIT_KEY,
+    NATIVE_LIMIT_CEILING,
+    UNLOAD_GRACE_SECONDS,
+    V2_LIMIT_KEY,
+    AgentLimits,
+)
 from nexus.database import Database
 from nexus.errors import NexusError
 from nexus.events import EventBroker
@@ -112,8 +118,9 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["members"], ["child"])
         request = self.service.rpc.call_args_list[0].args
         self.assertEqual(request[1], "thread/resume")
-        self.assertEqual(request[2]["config"][LIMIT_KEY], 1)
-        self.assertEqual(request[2]["config"][V2_LIMIT_KEY], 2)
+        self.assertEqual(request[2]["config"][LIMIT_KEY], NATIVE_LIMIT_CEILING)
+        self.assertEqual(request[2]["config"][V2_LIMIT_KEY], NATIVE_LIMIT_CEILING + 1)
+        self.assertEqual(state["nativeLimit"], NATIVE_LIMIT_CEILING)
         self.service.send_message.assert_not_called()
         await restored.close()
 
@@ -670,3 +677,248 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         self.service.rpc = AsyncMock(side_effect=fake_rpc)
         await self.control.pause("local", "child")
         self.assertEqual(stopped, ["grandchild"])
+
+    async def test_live_increase_applies_immediately_without_runtime_switch(self):
+        self.service.demo = False
+        self.service.nexus_url = "http://127.0.0.1:8765"
+        self.service.machine = Mock(return_value={"transport": "local"})
+        self.service.runtime = SimpleNamespace(status={"local": {"status": "connected"}})
+        self.service.read_goal.return_value = {"goal": {"status": "active"}}
+        hook_key = "/<session-flags>/config.toml:pre_tool_use:0:0"
+        self.service.rpc = AsyncMock(
+            side_effect=[
+                {"config": {}},
+                {
+                    "data": [
+                        {
+                            "hooks": [
+                                {
+                                    "source": "sessionFlags",
+                                    "server": "nexus",
+                                    "tool": "agent_control_hook",
+                                    "key": hook_key,
+                                    "currentHash": "sha256:v1",
+                                    "trustStatus": "trusted",
+                                    "enabled": True,
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {},
+            ]
+        )
+        prepared, logical_limit = await self.control.prepare_request(
+            "local", "thread/start", {"cwd": "/work", "maxSubagents": 2}
+        )
+        self.assertEqual(logical_limit, 2)
+        self.assertEqual(prepared["config"][LIMIT_KEY], NATIVE_LIMIT_CEILING)
+        self.assertEqual(prepared["config"][V2_LIMIT_KEY], NATIVE_LIMIT_CEILING + 1)
+        self.control.remember_result(
+            "local", "thread/start", prepared, {"thread": {"id": "live-root"}}, limit=logical_limit
+        )
+        await self.control.activate_hooks("local", "live-root")
+        state = self.control.trees[("local", "live-root")]
+        self.assertEqual(state["current"], 2)
+        self.assertEqual(state["nativeLimit"], NATIVE_LIMIT_CEILING)
+        self.assertTrue(state["hooksActive"])
+
+        self.control.loaded_tree = AsyncMock(
+            return_value={
+                "live-root": {"id": "live-root", "status": {"type": "active"}},
+                "child-1": {"id": "child-1", "status": {"type": "active"}},
+                "child-2": {"id": "child-2", "status": {"type": "active"}},
+            }
+        )
+        self.control._switch = AsyncMock()
+        await self.control.set_limit("local", "live-root", 5)
+
+        self.assertEqual((state["current"], state["target"], state["phase"]), (5, 5, "normal"))
+        self.assertFalse(self.control.settings("local", "live-root")["agentLimitPending"])
+        self.control._switch.assert_not_awaited()
+        rpc_methods = [call.args[1] for call in self.service.rpc.call_args_list]
+        self.assertNotIn("thread/goal/set", rpc_methods)
+        inject_calls = [
+            call.args[2]
+            for call in self.service.rpc.call_args_list
+            if call.args[1] == "thread/inject_items"
+        ]
+        self.assertEqual(len(inject_calls), 1)
+        injected_text = inject_calls[0]["items"][0]["content"][0]["text"]
+        self.assertIn("current subagent limit=5; requested limit=5", injected_text)
+
+    async def test_increase_above_native_ceiling_or_without_hooks_waits_for_idle_switch(self):
+        self.service.demo = False
+        self.service.runtime = SimpleNamespace(status={"local": {"status": "connected"}})
+        self.service.read_goal.return_value = {"goal": {"status": "active"}}
+        self.control.loaded_tree = AsyncMock(
+            return_value={"root": {"id": "root", "status": {"type": "active"}}}
+        )
+        self.control.schedule = Mock()
+
+        # Legacy / adopted session with small nativeLimit and hooksActive=False falls back to switch.
+        self.state.update(
+            current=3, target=3, phase="normal", members=[], nativeLimit=3, hooksActive=False
+        )
+        await self.control.set_limit(*self.key, 6)
+        self.assertEqual((self.state["current"], self.state["target"]), (3, 6))
+        self.assertTrue(self.control.settings(*self.key)["agentLimitPending"])
+        self.assertTrue(self.state["switchGoal"])
+
+        # Hook-active session exceeding native ceiling also waits for idle switch.
+        self.state.update(
+            current=3,
+            target=3,
+            phase="normal",
+            members=[],
+            nativeLimit=NATIVE_LIMIT_CEILING,
+            hooksActive=True,
+        )
+        self.state.pop("switchGoal", None)
+        await self.control.set_limit(*self.key, NATIVE_LIMIT_CEILING + 10)
+        self.assertEqual(
+            (self.state["current"], self.state["target"]), (3, NATIVE_LIMIT_CEILING + 10)
+        )
+        self.assertTrue(self.control.settings(*self.key)["agentLimitPending"])
+        self.assertTrue(self.state["switchGoal"])
+
+    async def test_hook_enforces_soft_limit_for_parallel_spawns_wakes_and_live_increase(self):
+        self.state.update(
+            current=2,
+            target=2,
+            override=2,
+            targetOverride=2,
+            phase="normal",
+            members=[],
+            nativeLimit=NATIVE_LIMIT_CEILING,
+            hooksActive=True,
+        )
+        tree = {
+            "root": {"id": "root", "status": {"type": "active"}},
+            "child-idle": {
+                "id": "child-idle",
+                "parentThreadId": "root",
+                "source": {
+                    "subAgent": {
+                        "thread_spawn": {
+                            "parent_thread_id": "root",
+                            "agent_path": "/root/idle_worker",
+                        }
+                    }
+                },
+                "status": {"type": "idle"},
+            },
+        }
+        self.control.loaded_tree = AsyncMock(side_effect=lambda key: dict(tree))
+
+        # Three parallel spawn_agent PreToolUse calls with limit=2: first two pass, third denied.
+        first = await self.control.hook(*self.key, "PreToolUse", "collaboration.spawn_agent")
+        second = await self.control.hook(*self.key, "PreToolUse", "collaboration.spawn_agent")
+        third = await self.control.hook(*self.key, "PreToolUse", "collaboration.spawn_agent")
+        self.assertEqual(first, {})
+        self.assertEqual(second, {})
+        self.assertEqual(third["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # SubagentStart for the two reserved children succeeds without double counting; 3rd is denied.
+        self.control.parents[("local", "c1")] = "root"
+        self.control.parents[("local", "c2")] = "root"
+        self.control.parents[("local", "c3")] = "root"
+        self.assertEqual(await self.control.hook("local", "c1", "SubagentStart"), {})
+        self.assertEqual(await self.control.hook("local", "c2", "SubagentStart"), {})
+        denied_start = await self.control.hook("local", "c3", "SubagentStart")
+        self.assertFalse(denied_start["continue"])
+
+        # Once c1 and c2 are active in loaded_tree:
+        tree["c1"] = {
+            "id": "c1",
+            "parentThreadId": "root",
+            "source": {
+                "subAgent": {
+                    "thread_spawn": {"parent_thread_id": "root", "agent_path": "/root/worker_1"}
+                }
+            },
+            "status": {"type": "active"},
+        }
+        tree["c2"] = {
+            "id": "c2",
+            "parentThreadId": "root",
+            "source": {
+                "subAgent": {
+                    "thread_spawn": {"parent_thread_id": "root", "agent_path": "/root/worker_2"}
+                }
+            },
+            "status": {"type": "active"},
+        }
+        # Followup to an already-active subagent is allowed even at the limit.
+        active_followup = await self.control.hook(
+            *self.key,
+            "PreToolUse",
+            "collaboration.followup_task",
+            {"target": "worker_1", "message": "status"},
+        )
+        self.assertEqual(active_followup, {})
+        # Followup to an idle subagent is denied while at the limit.
+        idle_followup = await self.control.hook(
+            *self.key,
+            "PreToolUse",
+            "collaboration.followup_task",
+            {"target": "idle_worker", "message": "wake up"},
+        )
+        self.assertEqual(idle_followup["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Raising the limit while running takes effect immediately for both spawn and wake.
+        await self.control.set_limit(*self.key, 4)
+        self.assertEqual(self.state["current"], 4)
+        self.assertEqual(
+            await self.control.hook(*self.key, "PreToolUse", "collaboration.spawn_agent"), {}
+        )
+        self.assertEqual(
+            await self.control.hook(
+                *self.key,
+                "PreToolUse",
+                "collaboration.followup_task",
+                {"target": "idle_worker", "message": "wake up"},
+            ),
+            {},
+        )
+        # Fifth concurrent slot is denied again.
+        denied_fifth = await self.control.hook(*self.key, "PreToolUse", "collaboration.spawn_agent")
+        self.assertEqual(denied_fifth["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    async def test_reduction_and_handoff_skip_runtime_switch_when_hooks_active(self):
+        self.state.update(
+            current=4,
+            target=4,
+            override=4,
+            targetOverride=4,
+            phase="normal",
+            members=[],
+            nativeLimit=NATIVE_LIMIT_CEILING,
+            hooksActive=True,
+        )
+        tree = {"root": {"id": "root", "status": {"type": "active"}}}
+        self.control.loaded_tree = AsyncMock(side_effect=lambda key: dict(tree))
+        self.control._switch = AsyncMock()
+
+        # Without existing members, reduction applies immediately without runtime switch.
+        await self.control.set_limit(*self.key, 2)
+        self.assertEqual(
+            (self.state["current"], self.state["target"], self.state["phase"]), (2, 2, "normal")
+        )
+        self.control._switch.assert_not_awaited()
+
+        # With existing members, reduction still enters draining and applies without _switch once idle.
+        self.state["members"] = ["child"]
+        tree["child"] = {"id": "child", "status": {"type": "active"}}
+        await self.control.set_limit(*self.key, 1)
+        self.assertEqual(
+            (self.state["current"], self.state["target"], self.state["phase"]), (2, 1, "draining")
+        )
+        await self.control.complete(*self.key)
+        tree["root"]["status"] = {"type": "idle"}
+        tree["child"]["status"] = {"type": "idle"}
+        await asyncio.wait_for(self.control.tasks[self.key], 2)
+        self.assertEqual(
+            (self.state["current"], self.state["target"], self.state["phase"]), (1, 1, "normal")
+        )
+        self.control._switch.assert_not_awaited()

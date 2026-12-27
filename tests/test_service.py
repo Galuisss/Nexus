@@ -45,6 +45,53 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["settings"]["agentControl"]["phase"], "switching")
         self.assertEqual(result["settings"]["effectiveMaxSubagents"], 3)
 
+    async def test_update_thread_settings_reports_active_turn_for_live_subagent_increase(self):
+        key = ("local", "live-limit-thread")
+        state = self.service.agent_limits._initial(
+            2,
+            2,
+            {"agents.max_concurrent_threads_per_session": 64},
+            native_limit=64,
+            hooks_active=True,
+        )
+        self.service.agent_limits._save(key, state)
+        self.service.sessions.thread_details[key] = {
+            "id": key[1],
+            "cwd": "/project",
+            "status": {"type": "active"},
+        }
+        self.service.sessions.thread_settings[key] = {"model": "saved-model", "summary": "auto"}
+        with (
+            patch.object(
+                self.service.agent_limits,
+                "loaded_tree",
+                new=AsyncMock(return_value={key[1]: {"id": key[1], "status": {"type": "active"}}}),
+            ),
+            patch.object(self.service, "rpc", new=AsyncMock(return_value={})),
+            patch.object(
+                self.service,
+                "thread_state",
+                new=AsyncMock(
+                    side_effect=lambda m, t: {
+                        "thread": self.service.sessions.thread_details[(m, t)],
+                        "settings": {
+                            **self.service.sessions.thread_settings[(m, t)],
+                            **self.service.agent_limits.settings(m, t),
+                        },
+                    }
+                ),
+            ),
+        ):
+            live = await self.service.update_thread_settings(*key, {"maxSubagents": 6})
+            self.assertEqual(live["appliesTo"], "activeTurn")
+            self.assertEqual(live["settings"]["effectiveMaxSubagents"], 6)
+            self.assertFalse(live["settings"]["agentLimitPending"])
+
+            pending = await self.service.update_thread_settings(*key, {"maxSubagents": 80})
+            self.assertEqual(pending["appliesTo"], "whenIdle")
+            self.assertEqual(pending["settings"]["effectiveMaxSubagents"], 6)
+            self.assertTrue(pending["settings"]["agentLimitPending"])
+
     async def consumed(self, source):
         self.service._enqueue("notification", "local", source, ("check/end", {}))
         async with asyncio.timeout(2):
