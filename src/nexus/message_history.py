@@ -5,17 +5,75 @@ import base64
 import io
 import json
 import logging
+import shlex
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import zstandard
 
 from .errors import NexusError
+from .ssh import SSH_OPTIONS, ssh_target
 
 logger = logging.getLogger(__name__)
+
+SSH_READ_SCRIPT = """
+path=$1
+end=$2
+if [ ! -f "$path" ] && [ "${path%.zst}" = "$path" ] && [ -f "$path.zst" ]; then
+    path="$path.zst"
+fi
+if [ ! -f "$path" ]; then
+    printf 'No such file or directory: %s (os error 2)\\n' "$path" >&2
+    exit 2
+fi
+printf '%s\\0' "$path"
+if [ -n "$end" ] && [ "${path%.zst}" = "$path" ]; then
+    head -c "$end" -- "$path"
+else
+    cat -- "$path"
+fi
+"""
+
+
+def _decompress_zst(stream, end: int | None = None) -> bytes:
+    with zstandard.ZstdDecompressor().stream_reader(stream) as reader:
+        if end is None:
+            return reader.read()
+        remaining = max(0, end)
+        chunks = []
+        while remaining > 0:
+            chunk = reader.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+
+def _open_local(path: str):
+    try:
+        return path, Path(path).open("rb")
+    except FileNotFoundError as exc:
+        if path.endswith(".zst"):
+            raise NexusError(str(exc), status_code=404) from exc
+        compressed = f"{path}.zst"
+        try:
+            return compressed, Path(compressed).open("rb")
+        except FileNotFoundError as zst_exc:
+            raise NexusError(str(zst_exc), status_code=404) from zst_exc
+    except OSError as exc:
+        raise NexusError(str(exc), status_code=502) from exc
+
+
+def _read_local(path: str, end: int | None = None) -> tuple[str, bytes]:
+    actual, stream = _open_local(path)
+    with stream:
+        if actual.endswith(".zst"):
+            return actual, _decompress_zst(stream, end)
+        return actual, stream.read() if end is None else stream.read(max(0, end))
 
 
 def rollout_records(data: bytes) -> list[dict]:
@@ -55,7 +113,68 @@ class MessageHistory:
             event.set()
             await self.service._notification(machine_id, "thread/reverted", {"threadId": thread_id})
 
+    def _machine(self, machine_id: str) -> dict | None:
+        getter = getattr(self.service, "machine", None)
+        return getter(machine_id) if callable(getter) else None
+
+    async def _read_ssh(
+        self, machine: dict, path: str, end: int | None = None
+    ) -> tuple[str, bytes]:
+        script = shlex.join(
+            [
+                "sh",
+                "-c",
+                SSH_READ_SCRIPT,
+                "nexus-rollout-read",
+                path,
+                "" if end is None else str(max(0, end)),
+            ]
+        )
+        command = [
+            "ssh",
+            "-T",
+            *SSH_OPTIONS,
+            "-p",
+            str(machine.get("port") or 22),
+            "--",
+            ssh_target(machine),
+            script,
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise NexusError(str(exc), status_code=502) from exc
+        try:
+            stdout, stderr = await process.communicate()
+        except asyncio.CancelledError:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            raise
+        if process.returncode:
+            message = stderr.decode(errors="replace").strip() or "文件传输失败"
+            raise NexusError(message, status_code=404 if process.returncode == 2 else 502)
+        actual_raw, sep, payload = stdout.partition(b"\0")
+        if not sep:
+            raise NexusError("文件传输失败", status_code=502)
+        actual = actual_raw.decode()
+        if actual.endswith(".zst"):
+            payload = await asyncio.to_thread(_decompress_zst, io.BytesIO(payload), end)
+        elif end is not None:
+            payload = payload[: max(0, end)]
+        return actual, payload
+
     async def read(self, machine_id: str, path: str, end: int | None = None) -> tuple[str, bytes]:
+        machine = self._machine(machine_id)
+        if machine is not None and not machine.get("demo"):
+            if machine.get("transport") == "ssh":
+                return await self._read_ssh(machine, path, end)
+            return await asyncio.to_thread(_read_local, path, end)
         try:
             result = await self.service.rpc(machine_id, "fs/readFile", {"path": path})
         except NexusError as exc:
@@ -65,9 +184,10 @@ class MessageHistory:
             result = await self.service.rpc(machine_id, "fs/readFile", {"path": path})
         data = base64.b64decode(result["dataBase64"])
         if path.endswith(".zst"):
-            with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
-                data = reader.read()
-        return path, data[:end]
+            data = await asyncio.to_thread(_decompress_zst, io.BytesIO(data), end)
+        elif end is not None:
+            data = data[: max(0, end)]
+        return path, data
 
     async def ancestor_path(self, machine_id: str, path: str, rollout_id: str) -> str:
         root = next(

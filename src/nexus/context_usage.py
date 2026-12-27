@@ -702,7 +702,7 @@ async def context_usage(service, machine_id: str, thread_id: str) -> dict:
     while path:
         path, data = await service.message_history.read(machine_id, path, end)
         # The recorder can still be appending its final JSONL line.
-        records = rollout_records(data[: data.rfind(b"\n") + 1])
+        records = await asyncio.to_thread(rollout_records, data[: data.rfind(b"\n") + 1])
         histories.append(records)
         boundary = records[0]["payload"].get("history_base")
         if not boundary:
