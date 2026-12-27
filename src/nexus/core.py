@@ -1953,6 +1953,7 @@ class SessionService:
                 self.sessions.token_usage.setdefault(key, usage)
         thread = {k: deepcopy(v) for k, v in result["thread"].items() if k != "turns"}
         thread["turns"] = []
+        self.agent_limits.register_subagent(machine_id, thread)
         if thread.get("ephemeral"):
             self.sessions.goal_support[key] = False
         elif not self.agent_limits.suppressed(machine_id, thread_id) and not needs_resume:
@@ -1993,6 +1994,7 @@ class SessionService:
     ) -> dict:
         key = (machine_id, thread_id)
         page = result.get("initialTurnsPage") or result
+        self.agent_limits.register_subagent(machine_id, self.sessions.thread_details[key])
         snapshot = {
             "thread": deepcopy(self.sessions.thread_details[key]),
             "settings": {
@@ -2255,6 +2257,9 @@ class SessionService:
         if self.agent_limits.suppressed(machine_id, thread_id):
             raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
         previous = await self.thread_state(machine_id, thread_id)
+        subagent = is_subagent(previous["thread"])
+        if subagent:
+            self.agent_limits.register_subagent(machine_id, previous["thread"])
         settings = dict(settings)
         if "maxSubagents" in settings:
             await self.agent_limits.set_limit(machine_id, thread_id, settings.pop("maxSubagents"))
@@ -2272,6 +2277,17 @@ class SessionService:
                     "whenIdle" if state["settings"].get("agentLimitPending") else "activeTurn"
                 )
                 return {**state, "appliesTo": applies_to}
+        if (
+            subagent
+            and "serviceTier" in settings
+            and (self.demo or self.tool_context.has_proxy(machine_id, thread_id))
+        ):
+            await self.agent_limits.set_subagent_service_tier(
+                machine_id, thread_id, settings.pop("serviceTier")
+            )
+            if not settings:
+                state = await self.thread_state(machine_id, thread_id)
+                return {**state, "appliesTo": "activeTurn"}
         if "toolCallId" in settings:
             raise NexusError("工具调用编号在会话创建时确定", status_code=409)
         settings.pop("toolCallCompact", None)
@@ -2280,6 +2296,7 @@ class SessionService:
         params = {}
         if (
             save_defaults
+            and not subagent
             and (model := settings.get("model"))
             and model != previous["settings"]["model"]
         ):
@@ -2289,7 +2306,19 @@ class SessionService:
             params["effort"] = params.pop("reasoningEffort")
         if "sandbox" in params:
             params["sandboxPolicy"] = params.pop("sandbox")
-        await self.rpc(machine_id, "thread/settings/update", {**params, "threadId": thread_id})
+        try:
+            await self.rpc(machine_id, "thread/settings/update", {**params, "threadId": thread_id})
+        except NexusError as exc:
+            if (
+                subagent
+                and "serviceTier" in params
+                and "direct app-server input is not allowed" in exc.message
+            ):
+                raise NexusError(
+                    "该会话创建于子代理档位代理启用前，请新建会话或在主会话重载后修改子代理服务档位",
+                    status_code=409,
+                ) from exc
+            raise
         active = await self.active_turn_id(machine_id, thread_id)
         dynamic = {
             field: params[field] for field in ("model", "effort", "serviceTier") if field in params
@@ -2324,7 +2353,7 @@ class SessionService:
             )
         state = await self.thread_state(machine_id, thread_id)
         state["appliesTo"] = applies_to
-        if save_defaults:
+        if save_defaults and not subagent:
             self.remember_session_defaults(state["settings"], save_defaults)
         return state
 

@@ -628,6 +628,128 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.context.service.rpc.assert_awaited_once_with("local", "account/read", {})
 
+    async def test_passthrough_proxy_rewrites_subagent_service_tier_only(self):
+        from nexus.agent_limits import AgentLimits
+
+        agent_limits = AgentLimits(self.context.service)
+        self.context.service.agent_limits = agent_limits
+        self.context.service.store.data["features"] = {"toolCallId": False}
+        self.context.service.rpc.side_effect = [
+            {"config": {}},
+            {"account": {"type": "chatgpt"}},
+        ]
+        params, token = await self.context.configure("local", "thread/start", {"cwd": "/work"})
+        self.assertIsNotNone(token)
+        self.assertIn("openai_base_url", params["config"])
+        self.assertNotIn("developerInstructions", params)
+        self.assertNotIn("dynamicTools", params)
+        self.context.bind(token, "root")
+        self.assertEqual(self.context.settings("local", "root"), {"toolCallId": False})
+        self.assertTrue(self.context.has_proxy("local", "root"))
+
+        tree_state = agent_limits._initial(
+            4,
+            4,
+            {"agents.max_concurrent_threads_per_session": 64},
+            native_limit=64,
+            hooks_active=True,
+        )
+        agent_limits._save(("local", "root"), tree_state)
+        agent_limits.record_spawn_service_tier(
+            ("local", "root"), "root", {"task_name": "fast_worker", "service_tier": "priority"}
+        )
+
+        sent = []
+
+        def respond(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"output": []})
+
+        self.context.http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+        def make_req(body, headers=None):
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            req = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/responses",
+                    "headers": [
+                        (k.lower().encode(), v.encode()) for k, v in (headers or {}).items()
+                    ],
+                    "query_string": b"",
+                },
+                receive,
+            )
+            req._body = json.dumps(body).encode()
+            return req
+
+        # 1. Root keeps its priority tier untouched.
+        root_meta = json.dumps({"thread_id": "root", "agent_name": "/root", "turn_id": "t1"})
+        resp = await self.context.proxy(
+            token,
+            "backend-api/codex/responses",
+            make_req(
+                {"stream": False, "service_tier": "priority", "input": []},
+                {"x-codex-turn-metadata": root_meta},
+            ),
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(sent[-1].get("service_tier"), "priority")
+
+        # 2. Default subagent strips inherited priority tier.
+        plain_meta = json.dumps(
+            {"thread_id": "child-plain", "agent_name": "/root/plain_worker", "turn_id": "t2"}
+        )
+        resp = await self.context.proxy(
+            token,
+            "backend-api/codex/responses",
+            make_req(
+                {"stream": False, "service_tier": "priority", "input": []},
+                {"x-codex-turn-metadata": plain_meta, "x-codex-parent-thread-id": "root"},
+            ),
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("service_tier", sent[-1])
+
+        # 3. Subagent explicitly spawned with service_tier="priority" keeps priority.
+        fast_meta = json.dumps(
+            {"thread_id": "child-fast", "agent_name": "/root/fast_worker", "turn_id": "t3"}
+        )
+        resp = await self.context.proxy(
+            token,
+            "backend-api/codex/responses",
+            make_req(
+                {"stream": False, "input": []},
+                {"x-codex-turn-metadata": fast_meta, "x-codex-parent-thread-id": "root"},
+            ),
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(sent[-1].get("service_tier"), "priority")
+
+        # 4. Manual override flips child-plain to priority immediately on next step.
+        await agent_limits.set_subagent_service_tier("local", "child-plain", "priority")
+        resp = await self.context.proxy(
+            token,
+            "backend-api/codex/responses",
+            make_req(
+                {"stream": False, "input": []},
+                {"x-codex-turn-metadata": plain_meta, "x-codex-parent-thread-id": "root"},
+            ),
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(sent[-1].get("service_tier"), "priority")
+
+        # 5. Passthrough mode writes zero tool_context_calls rows.
+        with self.database.lock:
+            count = self.database.connection.execute(
+                "SELECT count(*) FROM tool_context_calls"
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+        await agent_limits.close()
+
     async def test_native_goal_output_passes_through_without_consuming_tool_id(self):
         goal = {
             "type": "function_call_output",

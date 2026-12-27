@@ -350,7 +350,7 @@ class ResponsesSocket:
             await self.open()
 
 
-async def proxy_http(context, request, state, payload, url, turn_id):
+async def proxy_http(context, request, state, payload, url, turn_id, route=None):
     token = state["token"]
     cleanup = AsyncExitStack()
     handed_off = False
@@ -424,12 +424,23 @@ async def proxy_http(context, request, state, payload, url, turn_id):
             await connection.close()
             return None
         metadata = {k: v for k, v in request.headers.items() if k in transient_headers}
-        prepared = await context.database.run(
-            context.prepare_input,
-            state,
-            {**payload, "client_metadata": {**metadata, **payload.get("client_metadata", {})}},
-            turn_id,
-        )
+        enriched = {
+            **payload,
+            "client_metadata": {**metadata, **payload.get("client_metadata", {})},
+        }
+        if hasattr(context, "prepare_payload"):
+            prepared = await context.database.run(
+                lambda: context.prepare_payload(
+                    state,
+                    enriched,
+                    turn_id,
+                    route=route,
+                    headers=request.headers,
+                    rewrite_service_tier=True,
+                )
+            )
+        else:
+            prepared = await context.database.run(context.prepare_input, state, enriched, turn_id)
         records = context.service.context_records
         if hasattr(records, "enqueue_items"):
             records.enqueue_items(state["machine"], prepared["input"])
@@ -572,13 +583,32 @@ async def proxy_websocket(context, websocket, token, path):
                     )
                     continue
                 payload = {**payload, "input": raw_input + payload.get("input", [])}
-            state, turn_id = await context.database.run(context.request_state, route, meta, payload)
+            if hasattr(context, "prepare_payload"):
+                state, turn_id = await context.database.run(
+                    context.request_state, route, meta, payload, websocket.headers
+                )
+            else:
+                state, turn_id = await context.database.run(
+                    context.request_state, route, meta, payload
+                )
             raw = payload.get("input", [])
             try:
                 async with context.serving_locks[state["token"]]:
-                    prepared = await context.database.run(
-                        context.prepare_input, state, payload, turn_id
-                    )
+                    if hasattr(context, "prepare_payload"):
+                        prepared = await context.database.run(
+                            lambda: context.prepare_payload(
+                                state,
+                                payload,
+                                turn_id,
+                                route=route,
+                                headers=websocket.headers,
+                                rewrite_service_tier=True,
+                            )
+                        )
+                    else:
+                        prepared = await context.database.run(
+                            context.prepare_input, state, payload, turn_id
+                        )
                     records = context.service.context_records
                     if hasattr(records, "enqueue_items"):
                         records.enqueue_items(state["machine"], prepared["input"])

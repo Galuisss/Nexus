@@ -45,6 +45,48 @@ def is_tool_output(item):
     return item.get("type") in OUTPUTS and "call_id" in item
 
 
+def is_passthrough_meta(meta: dict | str | None) -> bool:
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            return False
+    return isinstance(meta, dict) and meta.get("mode") == "passthrough"
+
+
+def extract_request_meta(payload, headers=None) -> tuple[str | None, str | None, str | None, bool]:
+    metadata = payload.get("client_metadata") if isinstance(payload, dict) else None
+    metadata = metadata if isinstance(metadata, dict) else {}
+    hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+    raw_turn_meta = metadata.get("x-codex-turn-metadata") or hdrs.get("x-codex-turn-metadata")
+    turn_meta = {}
+    if isinstance(raw_turn_meta, str):
+        try:
+            parsed = json.loads(raw_turn_meta)
+            if isinstance(parsed, dict):
+                turn_meta = parsed
+        except ValueError:
+            pass
+    elif isinstance(raw_turn_meta, dict):
+        turn_meta = raw_turn_meta
+    thread = (
+        metadata.get("thread_id")
+        or metadata.get("session_id")
+        or turn_meta.get("thread_id")
+        or turn_meta.get("session_id")
+        or hdrs.get("session_id")
+        or (payload.get("prompt_cache_key") if isinstance(payload, dict) else None)
+    )
+    turn_id = metadata.get("turn_id") or turn_meta.get("turn_id") or None
+    agent_name = turn_meta.get("agent_name")
+    is_subagent_hdr = bool(
+        hdrs.get("x-codex-parent-thread-id")
+        or hdrs.get("x-openai-subagent")
+        or (isinstance(agent_name, str) and agent_name and agent_name != "/root")
+    )
+    return thread, turn_id, agent_name, is_subagent_hdr
+
+
 def transaction(function):
     @wraps(function)
     def call(self, *args, **kwargs):
@@ -150,6 +192,18 @@ class ToolContext:
     def has_thread(self, machine, thread):
         return (machine, thread) in self._known_threads
 
+    def has_proxy(self, machine, thread):
+        if not thread:
+            return False
+        if (machine, thread) in self._known_threads:
+            return True
+        agent_limits = getattr(self.service, "agent_limits", None)
+        if agent_limits is not None:
+            root = agent_limits.key(machine, thread)[1]
+            if root != thread and (machine, root) in self._known_threads:
+                return True
+        return False
+
     def thread(self, machine, thread):
         if thread is None or (machine, thread) not in self._known_threads:
             return None
@@ -170,7 +224,7 @@ class ToolContext:
 
     def settings(self, machine, thread):
         state = self.thread(machine, thread)
-        return {"toolCallId": bool(state)}
+        return {"toolCallId": bool(state and not is_passthrough_meta(state.get("meta")))}
 
     def create(self, machine, meta, parent=None, thread=None):
         token = uuid4().hex
@@ -210,12 +264,36 @@ class ToolContext:
             else "https://api.openai.com/v1"
         )
 
+    async def ensure_passthrough(self, machine_id, thread_id, config_overrides=None):
+        if self.service.demo or self.has_proxy(machine_id, thread_id):
+            return
+        detail = self.service.sessions.thread_details.get((machine_id, thread_id)) or {}
+        cwd = detail.get("cwd")
+        config = (await self.service.rpc(machine_id, "config/read", {"cwd": cwd} if cwd else {}))[
+            "config"
+        ]
+        effective = {**config, **(config_overrides or {})}
+        origin_id = detail.get("modelProvider") or effective.get("model_provider") or "openai"
+        provider = deepcopy((effective.get("model_providers") or {}).get(origin_id, {}))
+        if provider.get("wire_api", "responses") != "responses" or provider.get("aws"):
+            return
+        upstream = provider.get("base_url")
+        if origin_id == "openai":
+            upstream = effective.get("openai_base_url") or upstream
+        if not upstream:
+            upstream = await self.default_upstream(machine_id)
+        meta = {"upstream": upstream, "originProvider": origin_id, "mode": "passthrough"}
+        await self.database.run(self.create, machine_id, meta, None, thread_id)
+
     async def configure(self, machine_id, method, params):
         if method not in {"thread/start", "thread/fork", "thread/resume"}:
             return params, None
         source = await self.database.run(self.thread, machine_id, params.get("threadId"))
         if method == "thread/start":
-            if params.get("ephemeral") or not self.features()["toolCallId"]:
+            if params.get("ephemeral"):
+                return params, None
+            tool_call_id = bool(self.features()["toolCallId"])
+            if self.service.demo and not tool_call_id:
                 return params, None
             config = (
                 {}
@@ -232,21 +310,30 @@ class ToolContext:
             origin_id = params.get("modelProvider") or effective.get("model_provider") or "openai"
             provider = deepcopy((effective.get("model_providers") or {}).get(origin_id, {}))
             if provider.get("wire_api", "responses") != "responses" or provider.get("aws"):
-                raise NexusError("工具调用编号需要 Responses 模型接口")
+                if tool_call_id:
+                    raise NexusError("工具调用编号需要 Responses 模型接口")
+                return params, None
             upstream = provider.get("base_url")
             if origin_id == "openai":
                 upstream = effective.get("openai_base_url") or upstream
             if not upstream:
                 upstream = await self.default_upstream(machine_id)
-            instructions = params.get("developerInstructions")
-            if instructions is None:
-                instructions = effective.get("developer_instructions") or ""
-            meta = {
-                "upstream": upstream,
-                "originProvider": origin_id,
-                "instructions": MODE_RULES + ("\n\n" + instructions if instructions else ""),
-                "promptVersion": PROMPT_VERSION,
-            }
+            if tool_call_id:
+                instructions = params.get("developerInstructions")
+                if instructions is None:
+                    instructions = effective.get("developer_instructions") or ""
+                meta = {
+                    "upstream": upstream,
+                    "originProvider": origin_id,
+                    "instructions": MODE_RULES + ("\n\n" + instructions if instructions else ""),
+                    "promptVersion": PROMPT_VERSION,
+                }
+            else:
+                meta = {
+                    "upstream": upstream,
+                    "originProvider": origin_id,
+                    "mode": "passthrough",
+                }
             state = await self.database.run(self.create, machine_id, meta)
         elif method == "thread/fork":
             if not source:
@@ -263,6 +350,7 @@ class ToolContext:
 
     def params(self, state, params, method):
         meta = json.loads(state["meta"])
+        passthrough = is_passthrough_meta(meta)
         machine = self.service.machine(state["machine"])
         base = (
             f"http://127.0.0.1:{REVERSE_PORT}"
@@ -281,15 +369,16 @@ class ToolContext:
             **params,
             "modelProvider": provider_id,
             "config": config,
-            "developerInstructions": meta["instructions"],
         }
-        if method == "thread/start":
-            tools = list(params.get("dynamicTools") or [])
-            tool = deepcopy(READ_ORIGINAL_TOOL)
-            if tools and any("type" not in entry for entry in tools):
-                tool.pop("type")
-            tools.append(tool)
-            result["dynamicTools"] = tools
+        if not passthrough:
+            result["developerInstructions"] = meta["instructions"]
+            if method == "thread/start":
+                tools = list(params.get("dynamicTools") or [])
+                tool = deepcopy(READ_ORIGINAL_TOOL)
+                if tools and any("type" not in entry for entry in tools):
+                    tool.pop("type")
+                tools.append(tool)
+                result["dynamicTools"] = tools
         return result
 
     def find_call(self, token, call_id):
@@ -419,8 +508,60 @@ class ToolContext:
             (boundary, token),
         )
 
-    @transaction
+    def apply_service_tier(
+        self, state, payload, *, route=None, headers=None, rewrite_service_tier=True
+    ):
+        if not rewrite_service_tier or not isinstance(payload, dict):
+            return payload
+        agent_limits = getattr(self.service, "agent_limits", None)
+        if agent_limits is None:
+            return payload
+        _, _, agent_name, is_sub_hdr = extract_request_meta(payload, headers)
+        root_id = route["thread"] if route else None
+        thread_id = state.get("thread")
+        is_sub = (
+            is_sub_hdr
+            or bool(state.get("parent"))
+            or bool(root_id and thread_id and thread_id != root_id)
+            or bool(thread_id and agent_limits.key(state["machine"], thread_id)[1] != thread_id)
+        )
+        if not is_sub:
+            return payload
+        tier = agent_limits.resolve_subagent_service_tier(
+            state["machine"],
+            thread_id,
+            root_thread_id=root_id,
+            agent_name=agent_name,
+            persist=True,
+        )
+        if tier is None:
+            return payload
+        updated = dict(payload)
+        if tier == "default":
+            updated.pop("service_tier", None)
+        else:
+            updated["service_tier"] = tier
+        return updated
+
     def prepare_input(self, state, payload, turn_id):
+        if is_passthrough_meta(state.get("meta")):
+            return payload
+        return self._prepare_tool_context_input(state, payload, turn_id)
+
+    def prepare_payload(
+        self, state, payload, turn_id, *, route=None, headers=None, rewrite_service_tier=True
+    ):
+        prepared = self.prepare_input(state, payload, turn_id)
+        return self.apply_service_tier(
+            state,
+            prepared,
+            route=route,
+            headers=headers,
+            rewrite_service_tier=rewrite_service_tier,
+        )
+
+    @transaction
+    def _prepare_tool_context_input(self, state, payload, turn_id):
         token = state["token"]
         items = list(payload.get("input", []))
         if not state["initialized"] or state["rebase"]:
@@ -754,11 +895,11 @@ class ToolContext:
             url += "?" + request.url.query
         return route, meta, suffix, url
 
-    def request_state(self, route, meta, payload):
+    def request_state(self, route, meta, payload, headers=None):
         route = self.by_token(route["token"])
-        metadata = payload.get("client_metadata", {})
-        thread = metadata.get("thread_id") or metadata.get("session_id") or route["thread"]
-        turn_id = metadata.get("turn_id") or self.service.sessions.active_turns.get(
+        extracted_thread, extracted_turn, _, _ = extract_request_meta(payload, headers)
+        thread = extracted_thread or route["thread"]
+        turn_id = extracted_turn or self.service.sessions.active_turns.get(
             (route["machine"], thread)
         )
         state = route
@@ -809,14 +950,15 @@ class ToolContext:
             ):
                 sessions.record_response_completed(state["machine"], state["thread"], output_tokens)
         elif event_type in {"response.output_item.added", "response.output_item.done"}:
-            item = event["item"]
-            item_type = item.get("type")
-            if item_type in CALLS or (
-                event_type == "response.output_item.done"
-                and item_type == "compaction"
-                and (item.get("encrypted_content") or item.get("id"))
-            ):
-                await self.database.run(self.observe_output, state, event, turn_id)
+            if not is_passthrough_meta(state.get("meta")):
+                item = event["item"]
+                item_type = item.get("type")
+                if item_type in CALLS or (
+                    event_type == "response.output_item.done"
+                    and item_type == "compaction"
+                    and (item.get("encrypted_content") or item.get("id"))
+                ):
+                    await self.database.run(self.observe_output, state, event, turn_id)
         elif event_type in {"error", "response.failed"}:
             payload = event.get("response") or event
             status = event.get("status", event.get("status_code"))
@@ -849,7 +991,9 @@ class ToolContext:
         state = route
         turn_id = None
         if payload is not None:
-            state, turn_id = await self.database.run(self.request_state, route, meta, payload)
+            state, turn_id = await self.database.run(
+                self.request_state, route, meta, payload, request.headers
+            )
         if (
             suffix == "responses"
             and request.method == "POST"
@@ -858,12 +1002,21 @@ class ToolContext:
         ):
             from .responses_socket import proxy_http
 
-            response = await proxy_http(self, request, state, payload, url, turn_id)
+            response = await proxy_http(self, request, state, payload, url, turn_id, route=route)
             if response is not None:
                 return response
         if payload is not None and suffix in {"responses", "responses/compact"}:
             async with self.serving_locks[state["token"]]:
-                payload = await self.database.run(self.prepare_input, state, payload, turn_id)
+                payload = await self.database.run(
+                    lambda: self.prepare_payload(
+                        state,
+                        payload,
+                        turn_id,
+                        route=route,
+                        headers=request.headers,
+                        rewrite_service_tier=suffix == "responses",
+                    )
+                )
                 records = self.service.context_records
                 if hasattr(records, "enqueue_items"):
                     records.enqueue_items(state["machine"], payload["input"])
@@ -929,7 +1082,11 @@ class ToolContext:
                     turn_id,
                     upstream_error(body, upstream.status_code, upstream.reason_phrase),
                 )
-            if upstream.status_code < 400 and suffix == "responses/compact":
+            if (
+                upstream.status_code < 400
+                and suffix == "responses/compact"
+                and not is_passthrough_meta(state.get("meta"))
+            ):
                 compacted = json.loads(content)
                 await self.database.run(self.mark_compaction, state, compacted.get("output", []))
             return Response(content, status_code=upstream.status_code, headers=response_headers)

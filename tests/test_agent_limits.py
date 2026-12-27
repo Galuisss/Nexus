@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from nexus.agent_limits import (
+    EXPOSE_SERVICE_TIER_KEY,
     LIMIT_KEY,
     NATIVE_LIMIT_CEILING,
     UNLOAD_GRACE_SECONDS,
@@ -922,3 +923,96 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
             (self.state["current"], self.state["target"], self.state["phase"]), (1, 1, "normal")
         )
         self.control._switch.assert_not_awaited()
+
+    async def test_managed_config_exposes_spawn_service_tier_only_on_supported_codex(self):
+        self.service.nexus_url = "http://127.0.0.1:8765"
+        self.service.machine = Mock(return_value={"transport": "local"})
+        self.service.runtime = SimpleNamespace(status={"local": {"version": "0.180.0"}})
+        cfg_180 = self.control._managed_config("local", {}, {}, 3)
+        self.assertTrue(cfg_180[EXPOSE_SERVICE_TIER_KEY])
+
+        self.service.runtime = SimpleNamespace(status={"local": {"version": "0.169.0"}})
+        cfg_169 = self.control._managed_config("local", {}, {}, 3)
+        self.assertNotIn(EXPOSE_SERVICE_TIER_KEY, cfg_169)
+
+    async def test_subagent_service_tier_defaults_and_honors_spawn_and_manual_overrides(self):
+        self.state.update(
+            current=4,
+            target=4,
+            override=4,
+            targetOverride=4,
+            phase="normal",
+            members=[],
+            nativeLimit=NATIVE_LIMIT_CEILING,
+            hooksActive=True,
+        )
+        self.service.tool_context = SimpleNamespace(has_proxy=lambda m, t: True)
+        self.control.loaded_tree = AsyncMock(
+            return_value={"root": {"id": "root", "status": {"type": "active"}}}
+        )
+
+        # Spawn without explicit service_tier -> defaults to "default".
+        self.assertEqual(
+            await self.control.hook(
+                *self.key,
+                "PreToolUse",
+                "collaboration.spawn_agent",
+                {"task_name": "worker_plain", "message": "do work"},
+            ),
+            {},
+        )
+        await self.control.native_event(
+            "local",
+            "thread/started",
+            {
+                "thread": {
+                    "id": "child-plain",
+                    "source": {
+                        "subAgent": {
+                            "thread_spawn": {
+                                "parent_thread_id": "root",
+                                "agent_path": "/root/worker_plain",
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        self.assertEqual(self.control.settings("local", "child-plain")["serviceTier"], "default")
+
+        # Spawn with explicit service_tier="priority" -> honors root agent's choice.
+        self.assertEqual(
+            await self.control.hook(
+                *self.key,
+                "PreToolUse",
+                "collaboration.spawn_agent",
+                {"task_name": "worker_fast", "message": "urgent", "service_tier": "priority"},
+            ),
+            {},
+        )
+        await self.control.native_event(
+            "local",
+            "thread/started",
+            {
+                "thread": {
+                    "id": "child-fast",
+                    "source": {
+                        "subAgent": {
+                            "thread_spawn": {
+                                "parent_thread_id": "root",
+                                "agent_path": "/root/worker_fast",
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        self.assertEqual(self.control.settings("local", "child-fast")["serviceTier"], "priority")
+
+        # Manual override in Nexus updates either subagent immediately and persists.
+        await self.control.set_subagent_service_tier("local", "child-plain", "priority")
+        self.assertEqual(self.control.settings("local", "child-plain")["serviceTier"], "priority")
+        await self.control.set_subagent_service_tier("local", "child-fast", "default")
+        self.assertEqual(self.control.settings("local", "child-fast")["serviceTier"], "default")
+        # Root thread itself does not get forced into subagent default.
+        self.assertNotIn("serviceTier", self.control.settings("local", "root"))

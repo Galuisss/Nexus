@@ -92,7 +92,8 @@ async def preview_inputs(service, machine_id: str, thread_id: str) -> list[dict]
             overrides["agents.max_concurrent_threads_per_session"] + 1
         )
     if context := await service.database.run(service.tool_context.thread, machine_id, thread_id):
-        overrides["developer_instructions"] = json.loads(context["meta"])["instructions"]
+        if instructions := json.loads(context["meta"]).get("instructions"):
+            overrides["developer_instructions"] = instructions
     sandbox = settings.get("sandbox")
     if sandbox:
         overrides["sandbox_mode"] = (

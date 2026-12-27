@@ -92,6 +92,69 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pending["settings"]["effectiveMaxSubagents"], 6)
             self.assertTrue(pending["settings"]["agentLimitPending"])
 
+    async def test_update_thread_settings_updates_proxied_subagent_service_tier_live(self):
+        root_key = ("local", "root-proxied")
+        sub_key = ("local", "sub-proxied")
+        state = self.service.agent_limits._initial(
+            4,
+            4,
+            {"agents.max_concurrent_threads_per_session": 64},
+            native_limit=64,
+            hooks_active=True,
+        )
+        state["members"] = ["sub-proxied"]
+        self.service.agent_limits._save(root_key, state)
+        self.service.agent_limits.parents[sub_key] = "root-proxied"
+        self.service.tool_context.create(
+            "local",
+            {
+                "upstream": "https://chatgpt.com/backend-api/codex",
+                "originProvider": "openai",
+                "mode": "passthrough",
+            },
+            thread="root-proxied",
+        )
+        self.service.sessions.thread_details[sub_key] = {
+            "id": "sub-proxied",
+            "cwd": "/project",
+            "status": {"type": "active"},
+            "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root-proxied"}}},
+        }
+        self.service.sessions.thread_settings[sub_key] = {
+            "model": "gpt-6.3-astra",
+            "serviceTier": "priority",
+        }
+        with (
+            patch.object(self.service, "rpc", new=AsyncMock()) as rpc,
+            patch.object(
+                self.service,
+                "thread_state",
+                new=AsyncMock(
+                    side_effect=lambda m, t: {
+                        "thread": self.service.sessions.thread_details[(m, t)],
+                        "settings": {
+                            **self.service.sessions.thread_settings[(m, t)],
+                            **self.service.agent_limits.settings(m, t),
+                        },
+                    }
+                ),
+            ),
+        ):
+            updated = await self.service.update_thread_settings(
+                *sub_key, {"serviceTier": "priority"}, save_defaults=["serviceTier"]
+            )
+            self.assertEqual(updated["appliesTo"], "activeTurn")
+            self.assertEqual(updated["settings"]["serviceTier"], "priority")
+            rpc.assert_not_awaited()
+            self.assertNotIn("sessionDefaults", self.service.store.data)
+
+            reset = await self.service.update_thread_settings(
+                *sub_key, {"serviceTier": "default"}, save_defaults=["serviceTier"]
+            )
+            self.assertEqual(reset["appliesTo"], "activeTurn")
+            self.assertEqual(reset["settings"]["serviceTier"], "default")
+            rpc.assert_not_awaited()
+
     async def consumed(self, source):
         self.service._enqueue("notification", "local", source, ("check/end", {}))
         async with asyncio.timeout(2):
