@@ -881,6 +881,20 @@ class AgentLimits:
                 thread.get("createdAt") or 0,
                 thread.get("lastCompletedAt") or 0,
             )
+            cached_settings = self.service.sessions.thread_settings.get((machine_id, tid)) or {}
+            if not is_root and (
+                self._has_proxy(machine_id, tid)
+                or (state and tid in (state.get("subagentServiceTiers") or {}))
+            ):
+                service_tier = self.resolve_subagent_service_tier(
+                    machine_id,
+                    tid,
+                    root_thread_id=root_id,
+                    agent_name=agent_path,
+                    persist=False,
+                )
+            else:
+                service_tier = cached_settings.get("serviceTier") or thread.get("serviceTier")
             entries.append(
                 {
                     "id": tid,
@@ -891,8 +905,10 @@ class AgentLimits:
                     "name": thread.get("name"),
                     "agentNickname": nickname,
                     "agentRole": role,
-                    "model": thread.get("model"),
-                    "reasoningEffort": thread.get("reasoningEffort"),
+                    "model": cached_settings.get("model") or thread.get("model"),
+                    "reasoningEffort": cached_settings.get("reasoningEffort")
+                    or thread.get("reasoningEffort"),
+                    "serviceTier": service_tier,
                     "status": status,
                     "running": running,
                     "createdAt": thread.get("createdAt") or 0,
@@ -1011,7 +1027,7 @@ class AgentLimits:
                 f"Normal scheduling is enabled. Enforce the Nexus subagent limit of {state['current']} concurrent subagents "
                 "(excluding /root), which supersedes any higher native concurrency slot count. "
                 'Spawned subagents default to serviceTier="default" (non-fast) regardless of /root speed; '
-                'to change a subagent speed tier, call Nexus MCP update_thread_settings(machine_id, subagent_thread_id, {"serviceTier": "priority"|"default"}).'
+                'use Nexus MCP list_agents to inspect subagent IDs and tiers, and update_thread_settings(machine_id, subagent_thread_id, {"serviceTier": "priority"|"default"}) to change a subagent speed tier.'
             )
         return text
 

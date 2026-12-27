@@ -141,3 +141,67 @@ class HistoryToolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(
                                 request.call_args.kwargs["params"], {**params, "scope": "loaded"}
                             )
+
+
+class AgentTreeToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_list_agents_resolves_caller_or_explicit_thread(self):
+        server = create_mcp_server("http://nexus.test")
+        tools = {tool.name: tool for tool in await server.list_tools()}
+        self.assertNotIn("ctx", tools["list_agents"].input_schema["properties"])
+        context = Context(
+            request_context=SimpleNamespace(meta={"threadId": "root-thread"}), mcp_server=server
+        )
+        payload = {
+            "machineId": "local",
+            "rootThreadId": "root-thread",
+            "currentThreadId": "root-thread",
+            "data": [{"id": "root-thread", "agentPath": "/root", "serviceTier": "priority"}],
+        }
+        with patch.object(
+            NexusAPI,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[
+                {"machineId": "local", "threadId": "root-thread"},
+                payload,
+                payload,
+                {"machineId": "remote", "threadId": "full-thread-id"},
+                payload,
+            ],
+        ) as request:
+            # 1. No args -> resolves caller's own tree from MCP context metadata.
+            result = await server.call_tool("list_agents", {}, context=context)
+            self.assertFalse(result.is_error)
+            self.assertEqual(result.structured_content, payload)
+            self.assertEqual(
+                request.await_args_list[0].args,
+                ("GET", "/api/threads/resolve"),
+            )
+            self.assertEqual(
+                request.await_args_list[0].kwargs["params"], {"threadId": "root-thread"}
+            )
+            self.assertEqual(
+                request.await_args_list[1].args,
+                ("GET", "/api/machines/local/threads/root-thread/agents"),
+            )
+
+            # 2. Explicit machine_id + thread_id -> calls /agents directly.
+            result = await server.call_tool(
+                "list_agents",
+                {"machine_id": "local", "thread_id": "root-thread"},
+                context=context,
+            )
+            self.assertFalse(result.is_error)
+            self.assertEqual(
+                request.await_args_list[2].args,
+                ("GET", "/api/machines/local/threads/root-thread/agents"),
+            )
+
+            # 3. Only thread_id (short or full) -> resolves machine + full ID, then calls /agents.
+            result = await server.call_tool("list_agents", {"thread_id": "52aa4c"}, context=context)
+            self.assertFalse(result.is_error)
+            self.assertEqual(request.await_args_list[3].kwargs["params"], {"threadId": "52aa4c"})
+            self.assertEqual(
+                request.await_args_list[4].args,
+                ("GET", "/api/machines/remote/threads/full-thread-id/agents"),
+            )

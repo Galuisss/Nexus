@@ -471,10 +471,24 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
 
         # When /root is also running, /root appears at the very top of the running section.
         threads["root"]["status"] = {"type": "active", "activeFlags": []}
+        self.service.tool_context = SimpleNamespace(has_proxy=lambda m, t: True)
+        self.service.sessions.thread_settings = {("local", "root"): {"serviceTier": "priority"}}
+        self.state["subagentServiceTiers"] = {"grandchild": "priority"}
         result_root_running = await self.control.list_agents("local", "root")
         self.assertEqual(
             [item["id"] for item in result_root_running["data"]],
             ["root", "running-b", "grandchild", "recent-idle", "child"],
+        )
+        tiers = {item["id"]: item["serviceTier"] for item in result_root_running["data"]}
+        self.assertEqual(
+            tiers,
+            {
+                "root": "priority",
+                "running-b": "default",
+                "grandchild": "priority",
+                "recent-idle": "default",
+                "child": "default",
+            },
         )
 
     async def test_native_event_registers_spawned_subagents_immediately(self):

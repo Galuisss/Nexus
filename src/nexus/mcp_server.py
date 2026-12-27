@@ -415,6 +415,37 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         return await api.request("GET", f"{_thread_path(machine_id, thread_id)}/state")
 
     @server.tool()
+    async def list_agents(
+        ctx: Context,
+        machine_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """List the root and all subagents in a conversation's agent tree.
+
+        Returns each agent's thread id, agentPath, parentThreadId, depth, model, reasoningEffort,
+        effective serviceTier, and running status (running agents first).
+        Omit machine_id and thread_id to list the caller's own agent tree.
+        """
+        if not thread_id:
+            caller = _caller_thread(ctx)
+            resolved = await api.request(
+                "GET",
+                "/api/threads/resolve",
+                params=_params(threadId=caller, machineId=machine_id),
+            )
+            machine_id = resolved["machineId"]
+            thread_id = resolved["threadId"]
+        elif not machine_id:
+            resolved = await api.request(
+                "GET",
+                "/api/threads/resolve",
+                params={"threadId": thread_id},
+            )
+            machine_id = resolved["machineId"]
+            thread_id = resolved["threadId"]
+        return await api.request("GET", f"{_thread_path(machine_id, thread_id)}/agents")
+
+    @server.tool()
     async def complete_agent_handoff(
         machine_id: str, thread_id: str, ctx: Context
     ) -> dict[str, Any]:
