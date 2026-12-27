@@ -1,4 +1,5 @@
 import { t } from './i18n.js';
+import { icon } from './icons.js';
 import { marked, Renderer } from './vendor/marked.js';
 import DOMPurify from './vendor/purify.js';
 import katex from './vendor/katex.js';
@@ -39,13 +40,16 @@ function renderMath(token) {
   return formulas.get(key);
 }
 
+function codeCopyButton() {
+  return `<button type="button" class="icon-button small code-copy" data-copy-code aria-label="${t("复制代码")}" data-tooltip="${t("复制代码")}" data-i18n-aria-label="复制代码" data-i18n-data-tooltip="复制代码">${icon('copy')}</button>`;
+}
+
 marked.use({
   breaks: true,
   gfm: true,
   renderer: {
     code(token) {
-      const language = token.lang?.trim().split(/\s+/)[0];
-      if (!language) return false;
+      const language = token.lang?.trim().split(/\s+/)[0] || '';
       if (language.toLowerCase() === 'mermaid') {
         const fence = token.raw.match(/^ {0,3}(`{3,}|~{3,})/);
         const closed = fence && new RegExp(`\\n {0,3}${fence[1][0]}{${fence[1].length},}[\\t ]*(?:\\n)?$`).test(token.raw);
@@ -55,7 +59,8 @@ marked.use({
 `;
         }
       }
-      return `<div class="code-block"><div class="code-language">${this.text({ text: language })}</div>${Renderer.prototype.code.call(this, token)}</div>
+      const label = `<span class="code-language">${language ? this.text({ text: language }) : ''}</span>`;
+      return `<div class="code-block"><div class="code-block-header">${label}${codeCopyButton()}</div>${Renderer.prototype.code.call(this, token)}</div>
 `;
     },
   },
@@ -146,4 +151,53 @@ export function previewImageFromEvent(event) {
   const image = event?.target?.closest?.('.markdown img[src]');
   if (!image || image.closest?.('a[href], button, .visualization, .mermaid-block')) return null;
   return image;
+}
+
+const copyTimers = new WeakMap();
+
+export function codeBlockText(button) {
+  const code = button?.closest?.('.code-block')?.querySelector?.('pre code, pre');
+  if (!code) return null;
+  return String(code.textContent ?? '').replace(/\n$/, '');
+}
+
+function setCodeCopyState(button, copied) {
+  const label = copied ? '已复制' : '复制代码';
+  button.classList?.toggle?.('copied', copied);
+  button.innerHTML = icon(copied ? 'check' : 'copy');
+  button.setAttribute?.('aria-label', t(label));
+  if (button.dataset) {
+    button.dataset.tooltip = t(label);
+    button.dataset.i18nAriaLabel = label;
+    button.dataset.i18nDataTooltip = label;
+  }
+}
+
+export async function copyCodeBlock(button, { copy = text => navigator.clipboard.writeText(text), toast, delay = 1600 } = {}) {
+  const text = codeBlockText(button);
+  if (text == null) return false;
+  try {
+    await copy(text);
+  } catch {
+    toast?.("复制失败，请检查剪贴板权限", true);
+    return false;
+  }
+  clearTimeout(copyTimers.get(button));
+  setCodeCopyState(button, true);
+  copyTimers.set(button, setTimeout(() => {
+    copyTimers.delete(button);
+    setCodeCopyState(button, false);
+  }, delay));
+  toast?.("代码已复制");
+  return true;
+}
+
+export function setupCodeCopy({ copy, toast } = {}) {
+  document.addEventListener('click', event => {
+    const button = event.target?.closest?.('[data-copy-code]');
+    if (!button) return;
+    event.preventDefault();
+    event.stopPropagation();
+    copyCodeBlock(button, { copy, toast });
+  });
 }

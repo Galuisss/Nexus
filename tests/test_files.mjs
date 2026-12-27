@@ -36,6 +36,8 @@ const {
   uploadDirectoryItems,
 } = await import('../src/nexus/static/files.js');
 const {
+  codeBlockText,
+  copyCodeBlock,
   wrapPreviewImage,
   enhanceMarkdownImages,
   previewImageFromEvent,
@@ -433,4 +435,81 @@ test('wrapPreviewImage and previewImageFromEvent enable click-to-zoom on standal
   rawContainer.className = 'markdown';
   rawContainer.append(rawMarkdownImg);
   assert.equal(previewImageFromEvent({ target: rawMarkdownImg }), rawMarkdownImg);
+});
+
+test('markdown wraps labeled and unlabeled code blocks with a copy button while keeping mermaid intact', () => {
+  const html = marked.parse([
+    '```python',
+    'print("hello")',
+    '```',
+    '',
+    '```',
+    'plain block',
+    '```',
+    '',
+    '    indented block',
+    '',
+    '```mermaid',
+    'graph TD; A-->B;',
+    '```',
+  ].join('\n'));
+
+  const copyButtons = html.match(/data-copy-code/g) || [];
+  assert.equal(copyButtons.length, 3);
+  assert.match(html, /<div class="code-block"><div class="code-block-header"><span class="code-language">python<\/span><button type="button" class="icon-button small code-copy" data-copy-code/);
+  assert.match(html, /<div class="code-block"><div class="code-block-header"><span class="code-language"><\/span><button type="button" class="icon-button small code-copy" data-copy-code/);
+  assert.match(html, /<div class="mermaid-block" data-mermaid-source="/);
+  assert.doesNotMatch(html, /mermaid-block[\s\S]*data-copy-code/);
+});
+
+test('codeBlockText and copyCodeBlock copy code without trailing newline and restore icon cleanly', async () => {
+  const classes = new Set(['icon-button', 'small', 'code-copy']);
+  const attrs = new Map();
+  const codeNode = { textContent: 'echo "hi"\necho "bye"\n' };
+  const blockNode = {
+    querySelector(selector) {
+      return selector.includes('code') ? codeNode : null;
+    },
+  };
+  const button = {
+    dataset: { tooltip: '复制代码' },
+    innerHTML: '',
+    classList: {
+      toggle(name, force) {
+        if (force) classes.add(name);
+        else classes.delete(name);
+      },
+    },
+    setAttribute(name, value) { attrs.set(name, value); },
+    closest(selector) { return selector === '.code-block' ? blockNode : null; },
+  };
+
+  assert.equal(codeBlockText(button), 'echo "hi"\necho "bye"');
+
+  const copied = [];
+  const toasts = [];
+  const ok = await copyCodeBlock(button, {
+    copy: async text => { copied.push(text); },
+    toast: (message, isError = false) => toasts.push({ message, isError }),
+    delay: 15,
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(copied, ['echo "hi"\necho "bye"']);
+  assert.equal(classes.has('copied'), true);
+  assert.equal(attrs.get('aria-label'), '已复制');
+  assert.equal(button.dataset.tooltip, '已复制');
+  assert.deepEqual(toasts, [{ message: '代码已复制', isError: false }]);
+
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(classes.has('copied'), false);
+  assert.equal(attrs.get('aria-label'), '复制代码');
+  assert.equal(button.dataset.tooltip, '复制代码');
+
+  const failed = await copyCodeBlock(button, {
+    copy: async () => { throw new Error('denied'); },
+    toast: (message, isError = false) => toasts.push({ message, isError }),
+    delay: 15,
+  });
+  assert.equal(failed, false);
+  assert.deepEqual(toasts.at(-1), { message: '复制失败，请检查剪贴板权限', isError: true });
 });

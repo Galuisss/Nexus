@@ -13,7 +13,7 @@ import { featuresPanel, bindFeatures } from './features.js';
 import { installApp, installLabel, setupPWA, notificationStatus, notificationMessages, toggleNotifications, restoreNotifications, testNotification } from './pwa.js';
 import { FileBrowser } from './file-browser.js';
 import { setupFileDownloads } from './files.js';
-import { previewImageFromEvent } from './markdown.js';
+import { previewImageFromEvent, setupCodeCopy } from './markdown.js';
 import { createImageViewerElement, mountImageViewer } from './image-viewer.js';
 import { TerminalBrowser } from './terminals.js';
 import { GroupChat } from './groups.js';
@@ -153,6 +153,7 @@ const groupChat = new GroupChat({
 });
 
 setupTextContextMenu(toast);
+setupCodeCopy({ copy: copyText, toast });
 
 function showSessions({ updateHash = true } = {}) {
   fileBrowser.hide();

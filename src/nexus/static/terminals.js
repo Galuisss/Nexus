@@ -123,8 +123,8 @@ export class TerminalBrowser {
     if (!id) return;
     try {
       await api(`/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (localStorage.getItem('nexus-terminal') === id) localStorage.removeItem('nexus-terminal');
       await this.refresh();
-      if (!this.selected && this.items.length) this.select(this.items[0].id);
     } catch (error) { this.toast(error, true); }
   }
 
