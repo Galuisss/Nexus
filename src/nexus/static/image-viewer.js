@@ -15,9 +15,32 @@ function normalizeWheelDelta(event) {
   return (event.deltaY || 0) * factor;
 }
 
+const nonTextInputTypes = new Set([
+  'button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit',
+]);
+
 function isEditableElement(node) {
   if (!node || typeof node.closest !== 'function') return false;
-  return Boolean(node.closest('input, textarea, select, [contenteditable]'));
+  const editable = node.closest('input, textarea, select, [contenteditable]');
+  if (!editable) return false;
+  if (editable.tagName === 'INPUT') {
+    return !nonTextInputTypes.has((editable.type || 'text').toLowerCase());
+  }
+  return true;
+}
+
+export function createZoomControlsElement(doc = document, { labelKey = '图片缩放' } = {}) {
+  const controls = doc.createElement('div');
+  controls.className = 'image-viewer-controls';
+  controls.setAttribute('role', 'group');
+  controls.setAttribute('aria-label', t(labelKey));
+  controls.dataset.i18nAriaLabel = labelKey;
+  controls.innerHTML = [
+    `<button type="button" class="icon-button small" data-zoom-out aria-label="${t('缩小')}" data-tooltip="${t('缩小')}" data-i18n-aria-label="缩小" data-i18n-data-tooltip="缩小" disabled>${icon('minus')}</button>`,
+    `<button type="button" class="image-viewer-scale" data-zoom-reset aria-label="${t('重置缩放')}" data-tooltip="${t('重置缩放')}" data-i18n-aria-label="重置缩放" data-i18n-data-tooltip="重置缩放" disabled>100%</button>`,
+    `<button type="button" class="icon-button small" data-zoom-in aria-label="${t('放大')}" data-tooltip="${t('放大')}" data-i18n-aria-label="放大" data-i18n-data-tooltip="放大">${icon('plus')}</button>`,
+  ].join('');
+  return controls;
 }
 
 export function createImageViewerElement(image, { className = '' } = {}) {
@@ -30,28 +53,19 @@ export function createImageViewerElement(image, { className = '' } = {}) {
   stage.className = 'image-viewer-stage';
   stage.append(image);
 
-  const controls = doc.createElement('div');
-  controls.className = 'image-viewer-controls';
-  controls.setAttribute('role', 'group');
-  controls.setAttribute('aria-label', t('图片缩放'));
-  controls.dataset.i18nAriaLabel = '图片缩放';
-  controls.innerHTML = [
-    `<button type="button" class="icon-button small" data-zoom-out aria-label="${t('缩小')}" data-tooltip="${t('缩小')}" data-i18n-aria-label="缩小" data-i18n-data-tooltip="缩小" disabled>${icon('minus')}</button>`,
-    `<button type="button" class="image-viewer-scale" data-zoom-reset aria-label="${t('重置缩放')}" data-tooltip="${t('重置缩放')}" data-i18n-aria-label="重置缩放" data-i18n-data-tooltip="重置缩放" disabled>100%</button>`,
-    `<button type="button" class="icon-button small" data-zoom-in aria-label="${t('放大')}" data-tooltip="${t('放大')}" data-i18n-aria-label="放大" data-i18n-data-tooltip="放大">${icon('plus')}</button>`,
-  ].join('');
+  const controls = createZoomControlsElement(doc, { labelKey: '图片缩放' });
 
   root.append(stage, controls);
   return root;
 }
 
-export function mountImageViewer(root, { scope = root, captureKeyboard = false, allowUnzoomedDrag = false } = {}) {
+export function mountImageViewer(root, { scope = root, captureKeyboard = false, allowUnzoomedDrag = false, onTap = null } = {}) {
   const stage = root.querySelector('.image-viewer-stage');
-  const image = stage?.querySelector('img');
+  const media = stage?.querySelector('img, video');
   const zoomOutBtn = root.querySelector('[data-zoom-out]');
   const zoomResetBtn = root.querySelector('[data-zoom-reset]');
   const zoomInBtn = root.querySelector('[data-zoom-in]');
-  if (!stage || !image) return { destroy() {}, reset() {}, zoomBy() {}, getState: () => ({ scale: 1, tx: 0, ty: 0 }) };
+  if (!stage || !media) return { destroy() {}, reset() {}, zoomBy() {}, getState: () => ({ scale: 1, tx: 0, ty: 0 }) };
 
   let scale = MIN_SCALE;
   let tx = 0;
@@ -63,14 +77,20 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
   let gesturePinched = false;
   let lastTap = null;
   let lastTouchToggleAt = -Infinity;
+  let tapTimer = null;
   let safariGestureStartScale = MIN_SCALE;
+
+  const clearTapTimer = () => {
+    clearTimeout(tapTimer);
+    tapTimer = null;
+  };
 
   const clampOffset = (nextScale, nextTx, nextTy) => {
     if (nextScale <= MIN_SCALE + 0.001) return { tx: 0, ty: 0 };
     const stageWidth = stage.clientWidth || 0;
     const stageHeight = stage.clientHeight || 0;
-    const baseWidth = image.offsetWidth || stageWidth;
-    const baseHeight = image.offsetHeight || stageHeight;
+    const baseWidth = media.offsetWidth || stageWidth;
+    const baseHeight = media.offsetHeight || stageHeight;
     const maxTx = Math.max(0, (baseWidth * nextScale - stageWidth) / 2);
     const maxTy = Math.max(0, (baseHeight * nextScale - stageHeight) / 2);
     return {
@@ -81,8 +101,8 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
 
   const render = () => {
     const zoomed = scale > MIN_SCALE + 0.001;
-    image.style.transform = zoomed ? `translate3d(${tx}px, ${ty}px, 0) scale(${scale})` : '';
-    image.draggable = allowUnzoomedDrag && !zoomed;
+    media.style.transform = zoomed ? `translate3d(${tx}px, ${ty}px, 0) scale(${scale})` : '';
+    media.draggable = allowUnzoomedDrag && !zoomed;
     root.dataset.zoomed = zoomed ? 'true' : 'false';
     const pct = `${Math.round(scale * 100)}%`;
     if (zoomResetBtn) {
@@ -192,6 +212,7 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
     } else if (pointers.size === 2) {
       gesturePinched = true;
       lastTap = null;
+      clearTapTimer();
       panLast = null;
       stage.classList.remove('panning');
       prevPinch = pinchMetrics();
@@ -245,23 +266,41 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
       wasSingle
       && !gesturePinched
       && event.type === 'pointerup'
-      && event.pointerType === 'touch'
       && pointerStart
       && Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) < 12
     ) {
-      const now = event.timeStamp || Date.now();
-      if (lastTap && now - lastTap.time < 320 && Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 36) {
-        lastTap = null;
-        lastTouchToggleAt = now;
-        toggleZoomAt(event.clientX, event.clientY);
-      } else {
-        lastTap = { time: now, x: event.clientX, y: event.clientY };
+      if (event.pointerType === 'touch') {
+        const now = event.timeStamp || Date.now();
+        if (lastTap && now - lastTap.time < 320 && Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 36) {
+          lastTap = null;
+          clearTapTimer();
+          lastTouchToggleAt = now;
+          toggleZoomAt(event.clientX, event.clientY);
+        } else {
+          lastTap = { time: now, x: event.clientX, y: event.clientY };
+          if (onTap) {
+            clearTapTimer();
+            tapTimer = setTimeout(() => {
+              tapTimer = null;
+              onTap();
+            }, 320);
+          }
+        }
+      } else if (onTap) {
+        clearTapTimer();
+        if ((event.detail || 0) < 2) {
+          tapTimer = setTimeout(() => {
+            tapTimer = null;
+            onTap();
+          }, 240);
+        }
       }
     }
     pointerStart = null;
   };
 
   const onDoubleClick = event => {
+    clearTapTimer();
     if ((event.timeStamp || Date.now()) - lastTouchToggleAt < 400) return;
     event.preventDefault();
     toggleZoomAt(event.clientX, event.clientY);
@@ -291,7 +330,7 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
   const onZoomOut = () => zoomBy(1 / STEP_FACTOR);
   const onZoomIn = () => zoomBy(STEP_FACTOR);
   const onZoomReset = () => reset();
-  const onImageLoad = () => setTransform(scale, tx, ty);
+  const onMediaResize = () => setTransform(scale, tx, ty);
 
   const scopeTarget = scope || root;
   scopeTarget.addEventListener('wheel', onWheel, { passive: false });
@@ -304,7 +343,9 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
   stage.addEventListener('pointerup', onPointerUp);
   stage.addEventListener('pointercancel', onPointerUp);
   stage.addEventListener('dblclick', onDoubleClick);
-  image.addEventListener('load', onImageLoad);
+  media.addEventListener('load', onMediaResize);
+  media.addEventListener('loadedmetadata', onMediaResize);
+  media.addEventListener('resize', onMediaResize);
   zoomOutBtn?.addEventListener('click', onZoomOut);
   zoomInBtn?.addEventListener('click', onZoomIn);
   zoomResetBtn?.addEventListener('click', onZoomReset);
@@ -314,6 +355,7 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
   if (typeof ResizeObserver === 'function') {
     observer = new ResizeObserver(() => setTransform(scale, tx, ty));
     observer.observe(stage);
+    observer.observe(media);
   }
 
   render();
@@ -324,6 +366,7 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
     reset,
     getState: () => ({ scale, tx, ty }),
     destroy() {
+      clearTapTimer();
       scopeTarget.removeEventListener('wheel', onWheel, { passive: false });
       scopeTarget.removeEventListener('touchmove', onTouchMove, { passive: false });
       scopeTarget.removeEventListener('gesturestart', onGestureStart, { passive: false });
@@ -334,7 +377,9 @@ export function mountImageViewer(root, { scope = root, captureKeyboard = false, 
       stage.removeEventListener('pointerup', onPointerUp);
       stage.removeEventListener('pointercancel', onPointerUp);
       stage.removeEventListener('dblclick', onDoubleClick);
-      image.removeEventListener('load', onImageLoad);
+      media.removeEventListener('load', onMediaResize);
+      media.removeEventListener('loadedmetadata', onMediaResize);
+      media.removeEventListener('resize', onMediaResize);
       zoomOutBtn?.removeEventListener('click', onZoomOut);
       zoomInBtn?.removeEventListener('click', onZoomIn);
       zoomResetBtn?.removeEventListener('click', onZoomReset);

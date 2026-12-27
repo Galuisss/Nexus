@@ -9,6 +9,7 @@ import { icon } from './icons.js';
 import { h } from './views.js';
 import { markdown, wrapPreviewImage, previewImageFromEvent } from './markdown.js';
 import { createImageViewerElement, mountImageViewer } from './image-viewer.js';
+import { createVideoViewerElement, mountMediaPlayback, mountVideoViewer } from './media-viewer.js';
 import { mountMermaid } from './mermaid.js';
 import { setupMachineFilter } from './machine-filter.js';
 import { copyText, showContextMenu } from './context-menu.js';
@@ -832,8 +833,29 @@ export class FileBrowser {
     return this.navigate({ path: this.path, file: this.file?.path || null }, { reload: true });
   }
 
+  rememberMediaPosition({ immediate = false } = {}) {
+    if ($('files-workspace').hidden || !this.file || !this.mediaPlayback) return;
+    const entry = this.currentEntry;
+    if (!entry || entry.path !== this.path || entry.file !== this.file.path) return;
+    const mediaTime = this.mediaPlayback.getPosition();
+    if (!Number.isFinite(mediaTime)) return;
+    entry.mediaTime = mediaTime;
+    const key = positionKey(this.machineId, this.file.path);
+    this.positions.set(key, { ...this.positions.get(key), mediaTime });
+    if (immediate) {
+      this.persistPositions();
+    } else {
+      clearTimeout(this.positionTimer);
+      this.positionTimer = setTimeout(() => this.persistPositions(), 150);
+    }
+  }
+
   rememberPosition() {
-    if ($('files-workspace').hidden || this.positionRestore) return;
+    if ($('files-workspace').hidden) return;
+    if (this.positionRestore) {
+      this.rememberMediaPosition();
+      return;
+    }
     const entry = this.currentEntry;
     if (!entry || entry.path !== this.path || entry.file !== (this.file?.path || null)) return;
     if ($('files-browser').getClientRects().length) {
@@ -841,14 +863,19 @@ export class FileBrowser {
       this.positions.set(positionKey(this.machineId, this.path), { listScroll: entry.listScroll });
     }
     const content = $('files-preview-content').querySelector('.files-editor') || $('files-preview-content');
-    if (this.file && content.getClientRects().length) {
-      entry[this.scrollKey] = { top: content.scrollTop, left: content.scrollLeft };
-      if (!this.editing) {
+    if (this.file) {
+      const mediaTime = this.mediaPlayback?.getPosition();
+      if (Number.isFinite(mediaTime)) entry.mediaTime = mediaTime;
+      const hasPreviewRect = Boolean(content.getClientRects().length);
+      if (hasPreviewRect) {
+        entry[this.scrollKey] = { top: content.scrollTop, left: content.scrollLeft };
+      }
+      if (!this.editing && (hasPreviewRect || Number.isFinite(mediaTime))) {
         entry.source = Boolean(this.source);
         if (this.pdfPreview?.position) entry.pdfPosition = this.pdfPreview.position;
         this.positions.set(positionKey(this.machineId, this.file.path), {
           source: entry.source, previewScroll: entry.previewScroll, sourceScroll: entry.sourceScroll,
-          pdfPosition: entry.pdfPosition,
+          pdfPosition: entry.pdfPosition, mediaTime: entry.mediaTime,
         });
       }
     }
@@ -1061,6 +1088,8 @@ export class FileBrowser {
 
   resetPreview() {
     this.file = null;
+    this.mediaPlayback?.destroy();
+    this.mediaPlayback = null;
     for (const media of $('files-preview-content').querySelectorAll('audio, video')) {
       media.pause();
       media.removeAttribute('src');
@@ -1233,31 +1262,52 @@ export class FileBrowser {
 
   renderMedia(file, kind, src) {
     const content = $('files-preview-content');
-    const wrapper = document.createElement('div');
-    wrapper.className = `files-media files-${kind}`;
+    const entry = this.currentEntry;
+    const savedTime = entry?.file === file.path && Number.isFinite(entry.mediaTime)
+      ? entry.mediaTime
+      : this.positions.get(positionKey(this.machineId, file.path))?.mediaTime;
     const media = document.createElement(kind);
-    media.controls = true;
     media.preload = 'metadata';
-    if (kind === 'video') media.playsInline = true;
     media.src = src;
     media.addEventListener('error', () => {
       if (this.file !== file || !media.isConnected) return;
+      this.mediaPlayback?.destroy();
+      this.mediaPlayback = null;
+      this.imageViewer?.destroy();
+      this.imageViewer = null;
       this.renderDownload(file.name);
     }, { once: true });
     if (kind === 'audio') {
+      media.controls = true;
+      const wrapper = document.createElement('div');
+      wrapper.className = 'files-media files-audio';
       const card = document.createElement('div');
       card.className = 'files-audio-card';
       card.innerHTML = `${icon('music')}<span class="files-audio-name">${h(file.name)}</span>`;
       card.append(media);
       wrapper.append(card);
+      content.replaceChildren(wrapper);
+      this.mediaPlayback = mountMediaPlayback(media, {
+        initialTime: savedTime,
+        onProgress: (_, { immediate }) => this.rememberMediaPosition({ immediate }),
+      });
     } else {
-      wrapper.append(media);
+      media.playsInline = true;
+      content.className = 'files-preview-content files-image-preview files-video-preview';
+      const viewer = createVideoViewerElement(media, { initialTime: savedTime });
+      content.replaceChildren(viewer);
+      this.mediaPlayback = mountMediaPlayback(media, {
+        initialTime: savedTime,
+        onProgress: (_, { immediate }) => this.rememberMediaPosition({ immediate }),
+      });
+      this.imageViewer = mountVideoViewer(viewer, { scope: content, playback: this.mediaPlayback });
     }
-    content.replaceChildren(wrapper);
   }
 
   renderDownload(message = this.file.name) {
-    $('files-preview-content').innerHTML = `<div class="files-empty">${icon(fileIcon(this.file.name))}<span>${h(message)}</span><button type="button" class="button subtle" draggable="true" data-download-machine="${h(this.machineId)}" data-download-path="${h(this.file.path)}">${t("{0}下载文件", icon('download'))}</button></div>`;
+    const content = $('files-preview-content');
+    content.className = 'files-preview-content';
+    content.innerHTML = `<div class="files-empty">${icon(fileIcon(this.file.name))}<span>${h(message)}</span><button type="button" class="button subtle" draggable="true" data-download-machine="${h(this.machineId)}" data-download-path="${h(this.file.path)}">${t("{0}下载文件", icon('download'))}</button></div>`;
   }
 
   renderText() {

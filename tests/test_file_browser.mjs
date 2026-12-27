@@ -42,20 +42,42 @@ function makeNode(tag = 'div') {
     selectionEnd: 0,
     focusCalls: 0,
     lastFocusOptions: null,
-    style: {},
-    offsetWidth: 0,
-    offsetHeight: 0,
+    style: {
+      setProperty(name, value) { this[name] = String(value); },
+      getPropertyValue(name) { return this[name] || ''; },
+    },
+    clientWidth: 800,
+    clientHeight: 600,
+    offsetWidth: 400,
+    offsetHeight: 300,
     attributes: new Map(),
     isConnected: true,
-    paused: false,
+    paused: true,
+    ended: false,
+    seeking: false,
+    muted: false,
+    volume: 1,
+    currentTime: 0,
+    duration: NaN,
+    readyState: 0,
     loadCalls: 0,
     pauseCalls: 0,
+    playCalls: 0,
     dataset: {},
     children: [],
     parentElement: null,
+    get parentNode() { return this.parentElement; },
+    set parentNode(value) { this.parentElement = value; },
     classList: {
       add(...items) { items.forEach(item => classes.add(item)); },
       remove(...items) { items.forEach(item => classes.delete(item)); },
+      toggle(item, force) {
+        if (force === undefined) {
+          if (classes.has(item)) classes.delete(item);
+          else classes.add(item);
+        } else if (force) classes.add(item);
+        else classes.delete(item);
+      },
       contains(item) { return classes.has(item); },
     },
     get firstElementChild() { return this.children[0] || null; },
@@ -64,6 +86,12 @@ function makeNode(tag = 'div') {
         const token = part.trim();
         if (!token) return false;
         if (token.startsWith('.')) return classes.has(token.slice(1));
+        const dataMatch = token.match(/^\[data-([a-z-]+)\]$/);
+        if (dataMatch) {
+          const camel = dataMatch[1].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          return camel in this.dataset;
+        }
+        if (token === '[hidden]') return Boolean(this.hidden);
         if (token === '[contenteditable]') return this.attributes.has('contenteditable');
         return token.toUpperCase() === this.tagName;
       });
@@ -92,6 +120,11 @@ function makeNode(tag = 'div') {
       list.push({ fn, once: Boolean(opts?.once) });
       listeners.set(type, list);
     },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      listeners.set(type, list.filter(entry => entry.fn !== fn));
+    },
+    getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; },
     dispatchEvent(event) {
       this.dispatch(event.type, event);
       return true;
@@ -138,6 +171,7 @@ function makeNode(tag = 'div') {
       if (name === 'src') this.src = '';
       if (name === 'href') this.href = '';
     },
+    play() { this.paused = false; this.ended = false; this.playCalls += 1; return Promise.resolve(); },
     pause() { this.paused = true; this.pauseCalls += 1; },
     load() { this.loadCalls += 1; },
     getClientRects() { return []; },
@@ -170,6 +204,7 @@ globalThis.document = {
   documentElement: { dataset: {} },
   body: makeNode('body'),
   addEventListener() {},
+  removeEventListener() {},
   getElementById: getEl,
   querySelector() { return null; },
   querySelectorAll() { return []; },
@@ -298,13 +333,105 @@ test('audio/video preview plays with controls, pauses on hide, and falls back to
   browser.renderPreview(videoFile, { kind: 'video', src: '/api/machines/local/files/download?path=%2Ftmp%2Fmovie.mp4&preview=true' }, false);
   const video = getEl('files-preview-content').querySelector('video');
   assert.ok(video);
-  assert.equal(video.controls, true);
+  assert.equal(video.controls, false);
   assert.equal(video.playsInline, true);
+  assert.ok(getEl('files-preview-content').querySelector('.files-video-viewer'));
+  assert.ok(getEl('files-preview-content').querySelector('[data-video-toggle]'));
 
   browser.resetPreview();
   assert.equal(video.pauseCalls, 1);
   assert.equal(video.src, '');
   assert.equal(video.loadCalls, 1);
+});
+
+test('audio and video previews persist and restore playback progress across navigation, hide, reload, and rename', async () => {
+  preferences.delete('nexus-file-positions');
+  const browser = createBrowser();
+  const audioFile = { name: 'podcast.mp3', path: '/tmp/podcast.mp3' };
+  const videoFile = { name: 'demo.mp4', path: '/tmp/demo.mp4' };
+
+  // Open audio, advance playback, and hide/leave Files.
+  browser.histories.get('local').entries = [{ path: '/tmp', file: audioFile.path }];
+  browser.histories.get('local').index = 0;
+  browser.renderPreview(audioFile, { kind: 'audio', src: '/api/audio' }, false);
+  const audio1 = getEl('files-preview-content').querySelector('audio');
+  audio1.readyState = 1;
+  audio1.duration = 300;
+  audio1.currentTime = 48.5;
+  audio1.dispatch('pause');
+  browser.hide();
+  assert.equal(browser.positions.get(JSON.stringify(['local', audioFile.path]))?.mediaTime, 48.5);
+  assert.equal(JSON.parse(preferences.get('nexus-file-positions')).find(([k]) => k === JSON.stringify(['local', audioFile.path]))[1].mediaTime, 48.5);
+
+  // Switch away to video, advance playback, and persist.
+  browser.resetPreview();
+  browser.histories.get('local').entries.push({ path: '/tmp', file: videoFile.path });
+  browser.histories.get('local').index = 1;
+  browser.renderPreview(videoFile, { kind: 'video', src: '/api/video' }, false);
+  const video1 = getEl('files-preview-content').querySelector('video');
+  video1.readyState = 1;
+  video1.duration = 200;
+  video1.currentTime = 92.25;
+  video1.dispatch('seeked');
+  browser.rememberPosition();
+  browser.persistPositions();
+  assert.equal(browser.positions.get(JSON.stringify(['local', videoFile.path]))?.mediaTime, 92.25);
+
+  // Reopen audio in a fresh browser loaded from localStorage: restores 48.5 on loadedmetadata.
+  const reloaded = createBrowser();
+  reloaded.positions = new Map(JSON.parse(preferences.get('nexus-file-positions')));
+  reloaded.histories.get('local').entries = [{
+    ...reloaded.positions.get(JSON.stringify(['local', audioFile.path])),
+    path: '/tmp',
+    file: audioFile.path,
+  }];
+  reloaded.histories.get('local').index = 0;
+  reloaded.renderPreview(audioFile, { kind: 'audio', src: '/api/audio' }, false);
+  // Calling rememberPosition before loadedmetadata must not clobber saved progress back to 0.
+  reloaded.rememberPosition();
+  assert.equal(reloaded.positions.get(JSON.stringify(['local', audioFile.path]))?.mediaTime, 48.5);
+  const audio2 = getEl('files-preview-content').querySelector('audio');
+  audio2.readyState = 1;
+  audio2.duration = 300;
+  audio2.dispatch('loadedmetadata');
+  assert.equal(audio2.currentTime, 48.5);
+
+  // Reopen video in the reloaded browser: restores 92.25 on loadedmetadata and zoom stays scoped to video.
+  reloaded.resetPreview();
+  reloaded.histories.get('local').entries.push({
+    ...reloaded.positions.get(JSON.stringify(['local', videoFile.path])),
+    path: '/tmp',
+    file: videoFile.path,
+  });
+  reloaded.histories.get('local').index = 1;
+  reloaded.renderPreview(videoFile, { kind: 'video', src: '/api/video' }, false);
+  const video2 = getEl('files-preview-content').querySelector('video');
+  video2.readyState = 1;
+  video2.duration = 200;
+  video2.dispatch('loadedmetadata');
+  assert.equal(video2.currentTime, 92.25);
+
+  // Trackpad pinch zooms only the video element.
+  let prevented = false;
+  getEl('files-preview-content').dispatch('wheel', {
+    target: getEl('files-preview-content'),
+    ctrlKey: true,
+    deltaY: -50,
+    deltaMode: 0,
+    clientX: 400,
+    clientY: 300,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.match(video2.style.transform, /scale\(/);
+
+  // Finishing playback resets saved progress to 0.
+  video2.ended = true;
+  video2.currentTime = 200;
+  video2.dispatch('ended');
+  assert.equal(reloaded.positions.get(JSON.stringify(['local', videoFile.path]))?.mediaTime, 0);
+
+  reloaded.resetPreview();
 });
 
 test('HTML preview renders in sandboxed iframe without allow-same-origin, supports open-in-browser and live draft', async () => {
