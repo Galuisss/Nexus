@@ -514,6 +514,9 @@ function renderSessionControls() {
   $('composer-handoff').hidden = state.settings.agentControl?.phase !== 'draining';
   setSettingsDisabled($('composer-handoff'), Boolean(state.settings.agentControl?.handoffComplete) || Boolean(state.detail?.source?.subAgent), state.settingsSaving);
   setSettingsDisabled($('composer-agent-limit'), conversation.loading || !state.selected || Boolean(state.detail?.source?.subAgent), state.settingsSaving);
+  const reloadLabel = state.settings.agentControl?.phase === 'switching' ? t("切换中") : state.settings.agentControl?.reloadPending ? t("待生效") : '';
+  if ($('composer-reload-runtime-value').textContent !== reloadLabel) $('composer-reload-runtime-value').textContent = reloadLabel;
+  setSettingsDisabled($('composer-reload-runtime'), conversation.loading || !state.selected || Boolean(state.detail?.source?.subAgent) || state.settings.agentControl?.phase === 'switching' || Boolean(state.settings.agentControl?.reloadPending), state.settingsSaving);
   const permissions = { never: t("直接执行"), 'on-request': t("按需审批"), untrusted: t("不信任") };
   const permissionLabel = permissions[state.settings.approvalPolicy] || t("权限");
   if ($('permission-label').textContent !== permissionLabel) $('permission-label').textContent = permissionLabel;
@@ -1026,6 +1029,22 @@ async function setEffort() {
 
 async function toggleFast() {
   await patchSettings({ serviceTier: composer.nextSpeedTier(state.currentModels, state.settings.model, state.settings.serviceTier) });
+}
+
+async function reloadRuntime() {
+  if (!state.selected) return;
+  $('composer-options-menu').hidePopover();
+  const key = selectedKey();
+  state.settingsSaving = true;
+  renderSessionControls();
+  try {
+    const result = await api(`${endpoint()}/agent-control/reload`, { method: 'POST', timeout: 60_000 });
+    if (key === selectedKey()) applySessionState(result);
+    toast(result.settings?.agentControl?.reloadPending ? t("空闲后自动重载运行时") : t("运行时已重载"));
+  } finally {
+    state.settingsSaving = false;
+    renderSessionControls();
+  }
 }
 
 async function toggleUltra() {
@@ -2177,6 +2196,7 @@ $('composer-ultra').addEventListener('click', run(toggleUltra));
 $('composer-fast').addEventListener('click', run(toggleFast));
 $('composer-agent-limit').addEventListener('click', agentLimitModal);
 $('composer-handoff').addEventListener('click', run(() => patchSettings({ completeHandoff: true })));
+$('composer-reload-runtime').addEventListener('click', run(reloadRuntime));
 composer.bindOptions($('composer-options-menu'), $('composer-options'));
 for (const id of ['interrupt-button', 'working-interrupt']) $(id).addEventListener('click', run(interruptTurn));
 for (const id of ['resume-button', 'working-resume']) $(id).addEventListener('click', run(resumeTurn));

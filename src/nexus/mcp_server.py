@@ -455,6 +455,7 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
 
         Read model effort choices with list_models. Changes persist for subsequent turns;
         model, effort, and service tier also apply to subsequent steps of an active turn.
+        For proxied subagents, serviceTier ("default", "priority", or "ultrafast") can be updated directly at any time.
         """
         return await api.request(
             "PATCH",

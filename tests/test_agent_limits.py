@@ -924,16 +924,58 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.control._switch.assert_not_awaited()
 
-    async def test_managed_config_exposes_spawn_service_tier_only_on_supported_codex(self):
+    async def test_managed_config_never_mutates_reserved_spawn_agent_schema(self):
         self.service.nexus_url = "http://127.0.0.1:8765"
         self.service.machine = Mock(return_value={"transport": "local"})
         self.service.runtime = SimpleNamespace(status={"local": {"version": "0.180.0"}})
-        cfg_180 = self.control._managed_config("local", {}, {}, 3)
-        self.assertTrue(cfg_180[EXPOSE_SERVICE_TIER_KEY])
+        cfg = self.control._managed_config("local", {}, {EXPOSE_SERVICE_TIER_KEY: True}, 3)
+        self.assertNotIn(EXPOSE_SERVICE_TIER_KEY, cfg)
+        self.assertNotIn(
+            EXPOSE_SERVICE_TIER_KEY,
+            self.control._runtime_config({EXPOSE_SERVICE_TIER_KEY: True, LIMIT_KEY: 64}),
+        )
 
-        self.service.runtime = SimpleNamespace(status={"local": {"version": "0.169.0"}})
-        cfg_169 = self.control._managed_config("local", {}, {}, 3)
-        self.assertNotIn(EXPOSE_SERVICE_TIER_KEY, cfg_169)
+    async def test_reload_runs_immediately_when_idle_and_queues_when_busy(self):
+        self.state.update(
+            current=4,
+            target=4,
+            override=4,
+            targetOverride=4,
+            phase="normal",
+            members=[],
+            nativeLimit=NATIVE_LIMIT_CEILING,
+            hooksActive=True,
+            config={LIMIT_KEY: NATIVE_LIMIT_CEILING, EXPOSE_SERVICE_TIER_KEY: True},
+        )
+        # Busy tree queues reloadPending until idle, then performs a real runtime switch.
+        tree = {"root": {"id": "root", "status": {"type": "active"}}}
+        self.control.loaded_tree = AsyncMock(side_effect=lambda key: dict(tree))
+        self.service.rpc = AsyncMock(return_value={})
+        queued = await self.control.reload(*self.key)
+        self.assertTrue(queued["agentLimitPending"])
+        self.assertTrue(queued["agentControl"]["reloadPending"])
+        self.service.rpc.assert_not_awaited()
+
+        tree["root"]["status"] = {"type": "idle"}
+        await asyncio.wait_for(self.control.tasks[self.key], 2)
+        self.assertFalse(self.control.settings(*self.key)["agentControl"]["reloadPending"])
+        resume_calls = [
+            call.args[2]
+            for call in self.service.rpc.call_args_list
+            if call.args[1] == "thread/resume"
+        ]
+        self.assertEqual(len(resume_calls), 1)
+        self.assertNotIn(EXPOSE_SERVICE_TIER_KEY, resume_calls[0]["config"])
+
+        # Idle tree reloads synchronously without leaving reloadPending set.
+        self.service.rpc.reset_mock()
+        done = await self.control.reload(*self.key)
+        self.assertFalse(done["agentControl"]["reloadPending"])
+        self.assertTrue(
+            any(call.args[1] == "thread/resume" for call in self.service.rpc.call_args_list)
+        )
+        with self.assertRaisesRegex(NexusError, "主代理"):
+            await self.control.reload("local", "child")
 
     async def test_subagent_service_tier_defaults_and_honors_spawn_and_manual_overrides(self):
         self.state.update(

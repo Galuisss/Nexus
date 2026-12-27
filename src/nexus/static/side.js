@@ -576,6 +576,9 @@ export class SidePanel {
     $('handoff').hidden = settings.agentControl?.phase !== 'draining';
     setSettingsDisabled($('handoff'), Boolean(settings.agentControl?.handoffComplete), this.settingsSaving);
     setSettingsDisabled($('agent-limit'), !this.id || Boolean(this.deleting), this.settingsSaving);
+    const reloadLabel = settings.agentControl?.phase === 'switching' ? t("切换中") : settings.agentControl?.reloadPending ? t("待生效") : '';
+    if ($('reload-runtime-value').textContent !== reloadLabel) $('reload-runtime-value').textContent = reloadLabel;
+    setSettingsDisabled($('reload-runtime'), !this.id || Boolean(this.deleting) || settings.agentControl?.phase === 'switching' || Boolean(settings.agentControl?.reloadPending), this.settingsSaving);
     const contextSignature = JSON.stringify([locale(), this.tokenUsage]);
     if (contextSignature !== this.contextSignature) {
       this.contextSignature = contextSignature;
@@ -671,6 +674,21 @@ export class SidePanel {
     $('effort').addEventListener('change', this.run(() => this.patch({ effort: $('effort').value })));
     $('fast').addEventListener('click', this.run(() => this.patch({ serviceTier: composer.nextSpeedTier(this.models(), this.settings.model, this.settings.serviceTier) })));
     $('handoff').addEventListener('click', this.run(() => this.patch({ completeHandoff: true })));
+    $('reload-runtime').addEventListener('click', this.run(async () => {
+      if (!this.id) return;
+      $('options-menu').hidePopover();
+      const id = this.id;
+      this.settingsSaving = true;
+      this.renderControls();
+      try {
+        const result = await api(`${this.path}/agent-control/reload`, { method: 'POST', timeout: 60_000 });
+        if (this.id === id) this.settings = result.settings;
+        this.toast(result.settings?.agentControl?.reloadPending ? "空闲后自动重载运行时" : "运行时已重载");
+      } finally {
+        this.settingsSaving = false;
+        this.renderControls();
+      }
+    }));
     composer.bindOptions($('options-menu'), $('options'));
     $('agent-limit').addEventListener('click', () => {
       $('options-menu').hidePopover();

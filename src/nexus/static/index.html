@@ -96,6 +96,7 @@
           <div id="composer-options-menu" class="composer-options-menu" popover="auto" role="menu">
             <button type="button" id="composer-agent-limit" role="menuitem"><span data-icon="users"></span><span data-i18n="最大子代理数">最大子代理数</span><span id="composer-agent-limit-value" class="menu-value"></span></button>
             <button type="button" id="composer-handoff" role="menuitem" hidden><span data-icon="check"></span><span data-i18n="完成交接">完成交接</span></button>
+            <button type="button" id="composer-reload-runtime" role="menuitem"><span data-icon="refresh"></span><span data-i18n="重载运行时">重载运行时</span><span id="composer-reload-runtime-value" class="menu-value"></span></button>
             <button type="button" id="permission-info" role="menuitem"><span data-icon="sliders"></span><span data-i18n="执行模式">执行模式</span><span id="permission-label" class="menu-value"></span></button>
           </div>
           <form class="composer" id="message-form">
@@ -138,7 +139,8 @@
         <div id="side-upload-menu" class="attachment-menu" popover="auto" role="menu"><button type="button" role="menuitem" data-side-upload="file"><span data-icon="file-code"></span><span data-i18n="上传文件">上传文件</span></button><button type="button" role="menuitem" data-side-upload="image"><span data-icon="image"></span><span data-i18n="上传图片">上传图片</span></button></div>
         <div id="side-options-menu" class="composer-options-menu" popover="auto" role="menu">
           <button type="button" id="side-agent-limit" role="menuitem"><span data-icon="users"></span><span data-i18n="最大子代理数">最大子代理数</span><span id="side-agent-limit-value" class="menu-value"></span></button>
-            <button type="button" id="side-handoff" role="menuitem" hidden><span data-icon="check"></span><span data-i18n="完成交接">完成交接</span></button>
+          <button type="button" id="side-handoff" role="menuitem" hidden><span data-icon="check"></span><span data-i18n="完成交接">完成交接</span></button>
+          <button type="button" id="side-reload-runtime" role="menuitem"><span data-icon="refresh"></span><span data-i18n="重载运行时">重载运行时</span><span id="side-reload-runtime-value" class="menu-value"></span></button>
         </div>
         <form id="side-form" class="composer">
           <textarea id="side-input" rows="2" placeholder="发送侧聊消息…" aria-label="发送侧聊消息" spellcheck="false" data-i18n-placeholder="发送侧聊消息…" data-i18n-aria-label="发送侧聊消息"></textarea>

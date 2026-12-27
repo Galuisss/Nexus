@@ -742,6 +742,11 @@ def create_app(
     async def complete_agent_handoff(machine_id: str, thread_id: str):
         return await service.agent_limits.complete(machine_id, thread_id)
 
+    @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/reload")
+    async def reload_agent_runtime(machine_id: str, thread_id: str):
+        await service.agent_limits.reload(machine_id, thread_id)
+        return await service.thread_state(machine_id, thread_id)
+
     @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/resume")
     async def resume_agent_tree(machine_id: str, thread_id: str):
         key, _ = await service.agent_limits.ensure(machine_id, thread_id)

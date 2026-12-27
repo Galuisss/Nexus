@@ -219,6 +219,7 @@ class AgentLimits:
             "sandbox_mode",
             "default_permissions",
             "cwd",
+            EXPOSE_SERVICE_TIER_KEY,
         }
         return {
             key: value
@@ -400,9 +401,14 @@ class AgentLimits:
             "maxSubagents": state["targetOverride"],
             "effectiveMaxSubagents": state["current"],
             "activeSubagents": state.get("activeSubagents", 0),
-            "agentLimitPending": state["current"] != state["target"] or state["phase"] != "normal",
+            "agentLimitPending": (
+                state["current"] != state["target"]
+                or state["phase"] != "normal"
+                or bool(state.get("reloadPending"))
+            ),
             "agentControl": {
                 "rootThreadId": key[1],
+                "reloadPending": bool(state.get("reloadPending")),
                 **{
                     name: deepcopy(state[name])
                     for name in (
@@ -461,8 +467,7 @@ class AgentLimits:
         feature = (base.get("features") or {}).get("multi_agent_v2", False)
         if isinstance(feature, bool):
             config.setdefault("features.multi_agent_v2.enabled", feature)
-        if self._supports_spawn_service_tier(machine_id):
-            config[EXPOSE_SERVICE_TIER_KEY] = True
+        config.pop(EXPOSE_SERVICE_TIER_KEY, None)
         config["thread_unload_delay_secs"] = 0
         machine = self.service.machine(machine_id)
         url = (
@@ -1005,8 +1010,8 @@ class AgentLimits:
             text += (
                 f"Normal scheduling is enabled. Enforce the Nexus subagent limit of {state['current']} concurrent subagents "
                 "(excluding /root), which supersedes any higher native concurrency slot count. "
-                'Spawned subagents default to service_tier="default" (non-fast) regardless of /root speed; '
-                'pass an explicit service_tier in spawn_agent (such as "priority") when a subagent should use a faster tier.'
+                'Spawned subagents default to serviceTier="default" (non-fast) regardless of /root speed; '
+                'to change a subagent speed tier, call Nexus MCP update_thread_settings(machine_id, subagent_thread_id, {"serviceTier": "priority"|"default"}).'
             )
         return text
 
@@ -1038,6 +1043,34 @@ class AgentLimits:
         await self.database.run(self._save, key, state)
         await self._emit(key)
         self.schedule(key)
+        return self.settings(*key)
+
+    async def reload(self, machine_id: str, thread_id: str) -> dict:
+        key, state = await self.ensure(machine_id, thread_id)
+        if key[1] != thread_id:
+            raise NexusError("请在主代理会话重载运行时", status_code=409)
+        if state["phase"] == "switching":
+            raise NexusError("运行时正在重载，请稍候", status_code=409)
+        async with self.service.turn_locks[key]:
+            if state["phase"] == "switching":
+                raise NexusError("运行时正在重载，请稍候", status_code=409)
+            threads = await self.loaded_tree(key)
+            state["error"] = None
+            if self._idle(threads):
+                state["reloadPending"] = True
+                await self.database.run(self._save, key, state)
+                try:
+                    await self._switch(key, threads)
+                except Exception as error:
+                    await self._switch_failed(key, error)
+                    raise
+            else:
+                state["reloadPending"] = True
+                await self.database.run(self._save, key, state)
+                if not self.service.demo:
+                    await self._hold_goal(key, state)
+                await self._emit(key)
+                self.schedule(key)
         return self.settings(*key)
 
     async def _refresh_activity(self, key):
@@ -1532,6 +1565,7 @@ class AgentLimits:
         if not (
             ready
             or state["phase"] == "switching"
+            or state.get("reloadPending")
             or state.get("activeSubagents")
             or state.get("restoreChild")
         ):
@@ -1550,11 +1584,20 @@ class AgentLimits:
                         await self._restore_child(key)
                     threads = await self.loaded_tree(key)
                     await self._activity(key, threads)
-                    pending = state["current"] != state["target"] or state["phase"] == "switching"
-                    ready = state["phase"] != "draining" or state["handoffComplete"]
+                    reload_pending = bool(state.get("reloadPending"))
+                    pending = (
+                        state["current"] != state["target"]
+                        or state["phase"] == "switching"
+                        or reload_pending
+                    )
+                    ready = (
+                        reload_pending or state["phase"] != "draining" or state["handoffComplete"]
+                    )
                     if pending and ready and self._idle(threads):
-                        if state["phase"] != "switching" and self._can_apply_live(
-                            state, state["target"]
+                        if (
+                            not reload_pending
+                            and state["phase"] != "switching"
+                            and self._can_apply_live(state, state["target"])
                         ):
                             state.update(
                                 current=state["target"],
@@ -1590,6 +1633,7 @@ class AgentLimits:
         # a live connection must release the input gate at the previous limit.
         rollback = state["phase"] == "switching" and self._connected(key[0])
         if rollback:
+            state.pop("reloadPending", None)
             state.update(
                 phase="normal",
                 target=state["current"],
@@ -1695,12 +1739,10 @@ class AgentLimits:
                 await self._wait_unloaded(key, {key[1]})
         native_limit = native_limit_for(state["target"])
         config = {
-            **state["config"],
+            **self._runtime_config(state["config"]),
             LIMIT_KEY: native_limit,
             V2_LIMIT_KEY: native_limit + 1,
         }
-        if self._supports_spawn_service_tier(key[0]):
-            config[EXPOSE_SERVICE_TIER_KEY] = True
         tool_context = getattr(self.service, "tool_context", None)
         if not self.service.demo and tool_context is not None:
             await tool_context.ensure_passthrough(key[0], key[1], config)
@@ -1732,6 +1774,7 @@ class AgentLimits:
             await self.service.rpc(
                 key[0], "thread/settings/update", {"threadId": key[1], **restored}
             )
+        state.pop("reloadPending", None)
         state.update(
             current=state["target"],
             override=state["targetOverride"],
