@@ -2373,7 +2373,7 @@ class SessionService:
             },
         )
         for turn in result.get("data", []):
-            if turn.get("status") == "inProgress":
+            if turn.get("status") in {"inProgress", "active"}:
                 return turn["id"]
         return None
 

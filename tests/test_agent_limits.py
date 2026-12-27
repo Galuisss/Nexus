@@ -490,3 +490,183 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("fresh-child", self.control.trees[self.key]["members"])
         self.assertEqual(self.control.parents[("local", "fresh-child")], "root")
+
+    async def test_loaded_tree_ignores_ephemeral_or_unloaded_threads(self):
+        async def fake_rpc(machine_id, method, params):
+            if method == "thread/loaded/list":
+                return {"data": ["root", "ephemeral-gone", "no-rollout", "child"]}
+            if method == "thread/read":
+                tid = params["threadId"]
+                if tid == "ephemeral-gone":
+                    raise NexusError(f"thread not loaded: {tid}", code=-32600)
+                if tid == "no-rollout":
+                    raise NexusError(f"no rollout found for thread id {tid}", code=-32600)
+                if tid == "child":
+                    return {
+                        "thread": {
+                            "id": "child",
+                            "parentThreadId": "root",
+                            "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root"}}},
+                            "status": {"type": "active"},
+                        }
+                    }
+                return {"thread": {"id": tid, "status": {"type": "idle"}}}
+            return {}
+
+        self.service.rpc = AsyncMock(side_effect=fake_rpc)
+        tree = await self.control.loaded_tree(self.key)
+        self.assertEqual(set(tree), {"root", "child"})
+
+        async def broken_rpc(machine_id, method, params):
+            if method == "thread/loaded/list":
+                return {"data": ["root"]}
+            raise NexusError("机器连接已断开", status_code=503)
+
+        self.service.rpc = AsyncMock(side_effect=broken_rpc)
+        with self.assertRaises(NexusError) as ctx:
+            await self.control.loaded_tree(self.key)
+        self.assertEqual(ctx.exception.status_code, 503)
+
+    async def test_pause_recovers_from_unloaded_child_stale_turn_and_unsubscribed_thread(self):
+        self.service.sessions.active_turns = {
+            ("local", "child-stale"): "stale-turn",
+            ("local", "child-gone"): "gone-turn",
+            ("local", "child-unsub"): "unsub-turn",
+        }
+        resumed = set()
+        interrupted = []
+        tree_state = {
+            "root": {"status": {"type": "active"}},
+            "child-gone": {"status": {"type": "active"}},
+            "child-stale": {"status": {"type": "active"}},
+            "child-unsub": {"status": {"type": "active"}},
+        }
+
+        async def fake_loaded_tree(key):
+            return {tid: dict(val) for tid, val in tree_state.items()}
+
+        async def fake_active_turn_id(machine_id, tid):
+            if cached := self.service.sessions.active_turns.get((machine_id, tid)):
+                return cached
+            if tid == "child-stale":
+                return "fresh-turn"
+            return f"turn-{tid}"
+
+        async def fake_rpc(machine_id, method, params):
+            if method == "thread/resume":
+                resumed.add(params["threadId"])
+                return {}
+            if method == "turn/interrupt":
+                tid, turn_id = params["threadId"], params["turnId"]
+                if tid == "child-gone":
+                    tree_state.pop("child-gone", None)
+                    raise NexusError(f"thread not found: {tid}", code=-32600)
+                if tid == "child-stale" and turn_id == "stale-turn":
+                    raise NexusError(
+                        "expected active turn id `fresh-turn` but found `stale-turn`",
+                        code=-32600,
+                    )
+                if tid == "child-unsub" and tid not in resumed:
+                    raise NexusError(f"connection is not subscribed to thread '{tid}'", code=-32600)
+                interrupted.append((tid, turn_id))
+                tree_state[tid]["status"] = {"type": "idle"}
+                return {}
+            return {}
+
+        self.control.loaded_tree = AsyncMock(side_effect=fake_loaded_tree)
+        self.service.active_turn_id = AsyncMock(side_effect=fake_active_turn_id)
+        self.service.rpc = AsyncMock(side_effect=fake_rpc)
+
+        result = await self.control.pause(*self.key)
+        self.assertEqual(result["agentControl"]["execution"], "paused")
+        self.assertEqual(self.state["execution"], "paused")
+        self.assertIsNone(self.state["error"])
+        self.assertEqual(resumed, {"child-unsub"})
+        self.assertEqual(
+            interrupted,
+            [
+                ("root", "turn-root"),
+                ("child-stale", "fresh-turn"),
+                ("child-unsub", "unsub-turn"),
+            ],
+        )
+        self.assertNotIn(("local", "child-gone"), self.service.sessions.active_turns)
+        self.assertNotIn(("local", "child-stale"), self.service.sessions.active_turns)
+
+    async def test_pause_caller_cancellation_still_completes_tree_pause(self):
+        release = asyncio.Event()
+        calls = 0
+
+        async def slow_loaded_tree(key):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release.wait()
+                return {"root": {"status": {"type": "active"}}}
+            return {"root": {"status": {"type": "idle"}}}
+
+        self.control.loaded_tree = AsyncMock(side_effect=slow_loaded_tree)
+        caller = asyncio.create_task(self.control.pause(*self.key))
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.state["execution"], "stopping")
+        caller.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
+        release.set()
+        await asyncio.wait_for(self.control.pausing[self.key], 2)
+        self.assertEqual(self.state["execution"], "paused")
+
+    async def test_pause_unrecoverable_error_rolls_back_stopping_state(self):
+        self.control.loaded_tree = AsyncMock(
+            side_effect=NexusError("unexpected runtime error", status_code=500)
+        )
+        with self.assertLogs("nexus.agent_limits"), self.assertRaises(NexusError):
+            await self.control.pause(*self.key)
+        self.assertEqual(self.state["execution"], "enabled")
+        self.assertEqual(self.state["error"], "unexpected runtime error")
+
+    async def test_pause_disconnect_keeps_stopping_and_reconnect_completes_to_paused(self):
+        self.service.demo = False
+        self.service.runtime = SimpleNamespace(status={"local": {"status": "disconnected"}})
+        self.control.loaded_tree = AsyncMock(
+            side_effect=NexusError("机器连接已断开", status_code=503)
+        )
+        with self.assertLogs("nexus.agent_limits"), self.assertRaises(NexusError):
+            await self.control.pause(*self.key)
+        self.assertEqual(self.state["execution"], "stopping")
+
+        self.service.runtime.status["local"]["status"] = "connected"
+        self.control.loaded_tree = AsyncMock(return_value={"root": {"status": {"type": "idle"}}})
+        self.control.connected("local")
+        await asyncio.wait_for(self.control.pausing[self.key], 2)
+        self.assertEqual(self.state["execution"], "paused")
+
+    async def test_subagent_pause_ignores_already_stopped_descendants(self):
+        self.control.loaded_tree = AsyncMock(
+            return_value={
+                "child": {
+                    "id": "child",
+                    "parentThreadId": "root",
+                    "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root"}}},
+                    "status": {"type": "active"},
+                },
+                "grandchild": {
+                    "id": "grandchild",
+                    "parentThreadId": "child",
+                    "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "child"}}},
+                    "status": {"type": "active"},
+                },
+            }
+        )
+        stopped = []
+
+        async def fake_rpc(machine_id, method, params):
+            if method == "turn/interrupt":
+                if params["threadId"] == "child":
+                    raise NexusError("no active turn to interrupt", code=-32600)
+                stopped.append(params["threadId"])
+            return {}
+
+        self.service.rpc = AsyncMock(side_effect=fake_rpc)
+        await self.control.pause("local", "child")
+        self.assertEqual(stopped, ["grandchild"])

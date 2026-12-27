@@ -45,11 +45,50 @@ def configured_limit(config: dict) -> int:
     return agents.get("max_concurrent_threads_per_session", agents.get("max_threads")) or 3
 
 
+def _is_client_rpc_error(error: BaseException) -> bool:
+    return (
+        isinstance(error, NexusError)
+        and error.status_code == 400
+        and error.code in {None, -32600, -32602}
+    )
+
+
+def _is_missing_thread_error(error: BaseException) -> bool:
+    if not isinstance(error, NexusError):
+        return False
+    if error.status_code == 404:
+        return True
+    if not _is_client_rpc_error(error):
+        return False
+    text = error.message.lower()
+    return any(
+        marker in text for marker in ("thread not loaded", "thread not found", "no rollout found")
+    )
+
+
+def _is_inactive_interrupt_error(error: BaseException) -> bool:
+    if _is_missing_thread_error(error):
+        return True
+    return _is_client_rpc_error(error) and "no active turn" in error.message.lower()
+
+
+def _is_stale_turn_error(error: BaseException) -> bool:
+    if not _is_client_rpc_error(error):
+        return False
+    text = error.message.lower()
+    return "expected active turn id" in text or "turn not found" in text
+
+
+def _is_unsubscribed_thread_error(error: BaseException) -> bool:
+    return _is_client_rpc_error(error) and "not subscribed to thread" in error.message.lower()
+
+
 class AgentLimits:
     def __init__(self, service):
         self.service = service
         self.database = service.database
         self.tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self.pausing: dict[tuple[str, str], asyncio.Task] = {}
         self.flushing: set[tuple[str, str]] = set()
         self.switching: set[tuple[str, str]] = set()
         self.parents: dict[tuple[str, str], str] = {}
@@ -395,10 +434,23 @@ class AgentLimits:
 
     async def loaded_tree(self, key):
         ids = await self._loaded_ids(key[0])
-        threads = await asyncio.gather(
-            *(self.service.rpc(key[0], "thread/read", {"threadId": thread_id}) for thread_id in ids)
+        if not ids:
+            return {}
+        reads = await asyncio.gather(
+            *(
+                self.service.rpc(key[0], "thread/read", {"threadId": thread_id})
+                for thread_id in ids
+            ),
+            return_exceptions=True,
         )
-        by_id = {item["thread"]["id"]: item["thread"] for item in threads}
+        by_id: dict[str, dict] = {}
+        for result in reads:
+            if isinstance(result, BaseException):
+                if _is_missing_thread_error(result):
+                    continue
+                raise result
+            if isinstance(result, dict) and (thread := result.get("thread")):
+                by_id[thread["id"]] = thread
         # A parent may unload while another client still observes its descendants.
         state = self.trees[key]
         known = {key[1], *state["members"]}
@@ -748,6 +800,162 @@ class AgentLimits:
             }
         return {}
 
+    async def _interrupt_thread(
+        self,
+        machine_id: str,
+        thread_id: str,
+        *,
+        sent: dict[tuple[str, str], float] | None = None,
+    ) -> None:
+        key = (machine_id, thread_id)
+        try:
+            active = await self.service.active_turn_id(machine_id, thread_id)
+        except NexusError as error:
+            if _is_missing_thread_error(error):
+                self.service.sessions.active_turns.pop(key, None)
+                return
+            raise
+        if not active:
+            return
+        now = asyncio.get_running_loop().time()
+        if sent is not None and now - sent.get((thread_id, active), float("-inf")) < 1.0:
+            return
+        resumed = False
+        refreshed = False
+        while active:
+            try:
+                await self.service.rpc(
+                    machine_id, "turn/interrupt", {"threadId": thread_id, "turnId": active}
+                )
+                if sent is not None:
+                    sent[(thread_id, active)] = asyncio.get_running_loop().time()
+                return
+            except NexusError as error:
+                if _is_inactive_interrupt_error(error):
+                    self.service.sessions.active_turns.pop(key, None)
+                    return
+                if _is_unsubscribed_thread_error(error) and not resumed:
+                    resumed = True
+                    try:
+                        await self.service.rpc(
+                            machine_id,
+                            "thread/resume",
+                            {"threadId": thread_id, "excludeTurns": True},
+                        )
+                    except NexusError as resume_error:
+                        if _is_missing_thread_error(resume_error):
+                            self.service.sessions.active_turns.pop(key, None)
+                            return
+                        raise
+                    continue
+                if _is_stale_turn_error(error) and not refreshed:
+                    refreshed = True
+                    self.service.sessions.active_turns.pop(key, None)
+                    try:
+                        fresh = await self.service.active_turn_id(machine_id, thread_id)
+                    except NexusError as list_error:
+                        if _is_missing_thread_error(list_error):
+                            return
+                        raise
+                    if not fresh or fresh == active:
+                        return
+                    active = fresh
+                    continue
+                raise
+
+    def _start_pause(self, key: tuple[str, str]) -> asyncio.Task:
+        existing = self.pausing.get(key)
+        if existing and not existing.done():
+            return existing
+        task = asyncio.create_task(self._pause_tree(key), name=f"agent-pause-{key[1]}")
+        self.pausing[key] = task
+
+        def cleanup(done: asyncio.Task) -> None:
+            if self.pausing.get(key) is done:
+                self.pausing.pop(key, None)
+            if not done.cancelled():
+                exc = done.exception()
+                if exc is not None:
+                    logger.debug("Agent tree pause ended with error for %s/%s: %s", *key, exc)
+
+        task.add_done_callback(cleanup)
+        return task
+
+    async def _pause_tree(self, key: tuple[str, str]) -> dict:
+        state = self.trees.get(key)
+        if not state:
+            return {}
+        previous_execution = state["execution"]
+        paused_goal = False
+        if state["execution"] != "stopping" or state.get("error") is not None:
+            state.update(execution="stopping", error=None)
+            await self.database.run(self._save, key, state)
+            await self._emit(key)
+        try:
+            try:
+                goal = (await self.service.read_goal(*key)).get("goal")
+            except NexusError as error:
+                if not self._connected(key[0]):
+                    raise
+                logger.warning("Could not read goal while pausing %s/%s: %s", *key, error)
+                goal = None
+            if goal and goal["status"] == "active":
+                state["resumeGoal"] = True
+                paused_goal = True
+                await self.database.run(self._save, key, state)
+                try:
+                    await self.service.rpc(
+                        key[0],
+                        "thread/goal/set",
+                        {"threadId": key[1], "status": "paused", "origin": "user"},
+                    )
+                except NexusError as error:
+                    if not self._connected(key[0]):
+                        raise
+                    logger.warning("Could not pause goal while pausing %s/%s: %s", *key, error)
+            sent: dict[tuple[str, str], float] = {}
+            while not self.service.closing:
+                if key not in self.trees:
+                    return {}
+                if state["phase"] == "switching":
+                    break
+                threads = await self.loaded_tree(key)
+                running = [
+                    tid
+                    for tid, thread in threads.items()
+                    if thread.get("status", {}).get("type") == "active"
+                ]
+                if not running:
+                    break
+                for tid in sorted(running, key=lambda tid: tid != key[1]):
+                    await self._interrupt_thread(key[0], tid, sent=sent)
+                await asyncio.sleep(0.05)
+            if self.service.closing or key not in self.trees:
+                return {}
+            if state["execution"] == "stopping":
+                state.update(execution="paused", error=None)
+                await self.database.run(self._save, key, state)
+                await self._emit(key)
+            self.schedule(key)
+            return {"agentControl": self.settings(*key)["agentControl"]}
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.exception("Could not pause agent tree %s/%s", *key)
+            if (
+                not self.service.closing
+                and self._connected(key[0])
+                and key in self.trees
+                and state["execution"] == "stopping"
+            ):
+                if paused_goal:
+                    state.pop("resumeGoal", None)
+                state["error"] = str(error)
+                state["execution"] = "paused" if previous_execution == "paused" else "enabled"
+                await self.database.run(self._save, key, state)
+                await self._emit(key)
+            raise
+
     async def pause(self, machine_id, thread_id, turn_id=None):
         key, state = await self.ensure(machine_id, thread_id)
         if thread_id != key[1]:
@@ -758,54 +966,16 @@ class AgentLimits:
                 - scope
             ):
                 scope.update(children)
-            for tid in scope:
-                if active := await self.service.active_turn_id(machine_id, tid):
-                    await self.service.rpc(
-                        machine_id, "turn/interrupt", {"threadId": tid, "turnId": active}
-                    )
+            for tid in sorted(scope, key=lambda tid: tid != thread_id):
+                await self._interrupt_thread(machine_id, tid)
             return {}
         if state["phase"] == "switching":
             state["execution"] = "paused"
             await self.database.run(self._save, key, state)
             await self._emit(key)
             return {"agentControl": self.settings(*key)["agentControl"]}
-        state.update(execution="stopping", error=None)
-        await self.database.run(self._save, key, state)
-        await self._emit(key)
-        goal = (await self.service.read_goal(*key)).get("goal")
-        if goal and goal["status"] == "active":
-            state["resumeGoal"] = True
-            await self.database.run(self._save, key, state)
-            await self.service.rpc(
-                key[0],
-                "thread/goal/set",
-                {"threadId": key[1], "status": "paused", "origin": "user"},
-            )
-        while True:
-            threads = await self.loaded_tree(key)
-            running = [
-                tid
-                for tid, thread in threads.items()
-                if thread.get("status", {}).get("type") == "active"
-            ]
-            if not running:
-                break
-            for tid in sorted(running, key=lambda tid: tid != key[1]):
-                active = await self.service.active_turn_id(key[0], tid)
-                if active:
-                    try:
-                        await self.service.rpc(
-                            key[0], "turn/interrupt", {"threadId": tid, "turnId": active}
-                        )
-                    except NexusError as error:
-                        if "no active turn" not in error.message:
-                            raise
-            await asyncio.sleep(0.05)
-        state["execution"] = "paused"
-        await self.database.run(self._save, key, state)
-        await self._emit(key)
-        self.schedule(key)
-        return {"agentControl": self.settings(*key)["agentControl"]}
+        task = self._start_pause(key)
+        return await asyncio.shield(task)
 
     async def gate_message(self, machine_id, thread_id, body):
         key = self.key(machine_id, thread_id)
@@ -817,6 +987,8 @@ class AgentLimits:
             raise NexusError("请先恢复主代理", status_code=409)
         if human and thread_id == key[1] and state["execution"] != "enabled":
             if state["execution"] == "stopping":
+                if not self.service.closing and self._connected(key[0]):
+                    self._start_pause(key)
                 raise NexusError("代理树仍在停止中", status_code=409)
             state["execution"] = "enabled"
             await self.database.run(self._save, key, state)
@@ -883,9 +1055,7 @@ class AgentLimits:
             if key[0] != machine_id:
                 continue
             if state["execution"] == "stopping":
-                task = asyncio.create_task(self.pause(*key))
-                self.service.observer_tasks.add(task)
-                task.add_done_callback(self.service.observer_tasks.discard)
+                self._start_pause(key)
             else:
                 self.schedule(key)
 
@@ -896,6 +1066,10 @@ class AgentLimits:
 
     def schedule(self, key):
         state = self.trees[key]
+        if state["execution"] == "stopping":
+            if not self.service.closing and self._connected(key[0]):
+                self._start_pause(key)
+            return
         ready = state["current"] != state["target"] and (
             state["phase"] != "draining" or state["handoffComplete"]
         )
@@ -987,7 +1161,12 @@ class AgentLimits:
         state = self.trees[key]
         for child in remaining:
             params = {"threadId": child}
-            thread = (await self.service.rpc(key[0], "thread/read", params))["thread"]
+            try:
+                thread = (await self.service.rpc(key[0], "thread/read", params))["thread"]
+            except NexusError as error:
+                if _is_missing_thread_error(error):
+                    continue
+                raise
             if thread["status"]["type"] == "notLoaded":
                 continue
             if thread["status"]["type"] != "idle" or thread.get("archived"):
@@ -1144,9 +1323,9 @@ class AgentLimits:
 
     async def forget(self, machine_id, thread_id):
         key = (machine_id, thread_id)
-        task = self.tasks.pop(key, None)
-        if task:
-            task.cancel()
+        for tasks in (self.tasks, self.pausing, self._activity_tasks):
+            if task := tasks.pop(key, None):
+                task.cancel()
 
         def erase():
             with self.database.lock, self.database.connection as db:
@@ -1162,7 +1341,7 @@ class AgentLimits:
         }
 
     async def close(self):
-        all_tasks = [*self.tasks.values(), *self._activity_tasks.values()]
+        all_tasks = [*self.tasks.values(), *self.pausing.values(), *self._activity_tasks.values()]
         for task in all_tasks:
             task.cancel()
         await asyncio.gather(*all_tasks, return_exceptions=True)
