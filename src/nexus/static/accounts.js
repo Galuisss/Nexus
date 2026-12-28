@@ -16,7 +16,7 @@ function machines(items) {
 }
 
 function windowCard(label, window) {
-  const remaining = window ? Math.max(0, Math.min(100, 100 - window.usedPercent)) : null;
+  const remaining = Number.isFinite(window?.usedPercent) ? Math.max(0, Math.min(100, 100 - window.usedPercent)) : null;
   const color = remaining === null ? 'unknown' : remaining <= 10 ? 'critical' : remaining <= 25 ? 'low' : '';
   return `<div class="quota-window ${color}"><div class="quota-window-heading"><span>${h(label)}</span><strong>${remaining === null ? '—' : h(t('剩余 {0}%', remaining))}</strong></div><div class="quota-track" ${remaining === null ? '' : `role="progressbar" aria-label="${h(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${remaining}" aria-valuetext="${h(t('剩余 {0}%', remaining))}"`}><span style="width:${remaining ?? 0}%"></span></div><div class="quota-reset"><span>${t('重置时间')}</span>${timestamp(window?.resetsAt)}</div></div>`;
 }
@@ -81,14 +81,12 @@ export class AccountLimits {
   get visible() { return Boolean(document.getElementById('modal').open && this.root); }
 
   open() {
-    clearTimeout(this.timer);
     this.openModal({
       title: t('账号限额'), footer: false,
       body: `<section id="account-limits"><div class="account-limits-toolbar"><button type="button" class="icon-button" id="refresh-account-limits" aria-label="${t('刷新限额')}" data-tooltip="${t('刷新限额')}">${icon('refresh')}</button></div><div class="account-limits-content"></div><div class="account-limits-error" role="alert"></div></section>`,
       afterRender: () => {
-        this.root.querySelector('#refresh-account-limits').addEventListener('click', () => this.refresh(true));
-        this.render();
-        this.refresh();
+        this.root.querySelector('#refresh-account-limits').addEventListener('click', () => this.refresh({ force: true }));
+        this.refresh({ opening: true });
       },
     });
   }
@@ -102,7 +100,7 @@ export class AccountLimits {
     button.setAttribute('aria-busy', String(Boolean(this.loading)));
     button.disabled = Boolean(this.loading);
     this.root.querySelector('.account-limits-error').textContent = this.error ? errorText(this.error) : '';
-    const rows = this.data ? [
+    const rows = this.data && !this.loading?.opening ? [
       ...this.data.accounts.map(account => ({ key: account.id, html: accountCard(account, this.data.accounts.some(other => other.id !== account.id && other.email === account.email)) })),
       ...this.data.otherMachines.map(machine => ({ key: `machine:${machine.id}`, html: otherMachine(machine) })),
     ] : [{ key: 'loading', html: `<div class="account-limits-empty" role="status">${this.error ? t('限额暂不可用') : t('正在读取限额…')}</div>` }];
@@ -126,23 +124,27 @@ export class AccountLimits {
     previous.forEach(node => node.remove());
   }
 
-  async refresh(force = false) {
-    if (!this.visible || this.loading) return;
+  async refresh({ force = false, opening = false } = {}) {
+    if (!this.visible || (this.loading && !opening)) return;
     clearTimeout(this.timer);
-    this.loading = api(`/accounts/usage${force ? '?refresh=true' : ''}`, { timeout: 65_000 });
+    const request = { opening };
+    this.loading = request;
+    this.dirty = false;
     this.render();
+    let data = this.data;
+    let error = '';
     try {
-      this.data = await this.loading;
-      this.error = '';
-    } catch (error) {
-      this.error = error;
-    } finally {
-      this.loading = null;
-      if (this.visible) {
-        this.render();
-        this.timer = setTimeout(() => this.refresh(), this.dirty ? 500 : 60_000);
-        this.dirty = false;
-      }
+      data = await api(`/accounts/usage${force ? '?refresh=true' : ''}`, { timeout: 65_000 });
+    } catch (cause) {
+      error = cause;
+    }
+    if (this.loading !== request) return;
+    this.loading = null;
+    this.data = data;
+    this.error = error;
+    if (this.visible) {
+      this.render();
+      this.timer = setTimeout(() => this.refresh(), this.dirty ? 500 : 60_000);
     }
   }
 

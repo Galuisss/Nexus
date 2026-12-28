@@ -64,7 +64,7 @@ Adding a missing project directory offers a neutral creation confirmation. Cance
 
 The sidebar's Account limits entry opens accounts grouped by user and workspace, with associated machine chips. Pro badges map native `prolite`, `pro`, and `promax` to `Pro 10x`, `Pro 20x`, and `Pro 50x`, preferring the latest usage snapshot's plan over the login identity. Each quota bucket shows remaining five-hour and weekly percentages and local reset times, matched by native window duration. Missing values display `—`. Credits show the rechargeable point balance with locale separators and up to two decimal places. Reset credits show the available count and expiration dates, grouped by date. A zero count hides expiration rows. Non-OAuth and signed-out machines appear as separate authentication rows.
 
-The dialog refreshes on opening, every minute while visible, and after account or connection events. Manual refresh bypasses the server cache. Refreshes retain existing content and errors until results arrive; unchanged cards keep their DOM nodes. Failed reads preserve the last snapshot and show its timestamp. The dialog height stays fixed during loading; cards stack on phones.
+Each opening shows a loading state until its own request completes. While open, the dialog refreshes every minute and after account or connection events. Manual refresh bypasses the server cache. Refreshes retain existing content and errors until results arrive. Unchanged cards keep their DOM nodes. Failed reads preserve the last snapshot and show its timestamp. The dialog height stays fixed during loading. Cards stack on phones.
 
 ## Side conversations
 
