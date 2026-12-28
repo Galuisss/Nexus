@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from contextlib import AsyncExitStack, aclosing
+from time import monotonic
 
 import anyio
 from starlette.responses import Response
@@ -21,6 +22,7 @@ TERMINAL_EVENTS = RESPONSE_TERMINAL_EVENTS | {"error"}
 TRANSPORT_ERRORS = (OSError, TimeoutError, WebSocketException)
 INTERRUPT_TIMEOUT = 10
 POST_ERROR_TIMEOUT = 5
+MAX_CONNECTION_AGE = 45 * 60
 HOP_HEADERS = {
     "host",
     "connection",
@@ -63,12 +65,16 @@ class ResponsesSocket:
         self.url = url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
         self.headers = {k: v for k, v in headers.items() if k.lower() not in HOP_HEADERS}
         self.socket = None
+        self.opened_at = None
         self.previous = None
         self.reader = None
         self.events = None
         self.on_control = None
         self.idle_close = None
         self.recover_on_cancel = recover_on_cancel
+
+    def expired(self):
+        return self.opened_at is not None and monotonic() - self.opened_at >= MAX_CONNECTION_AGE
 
     async def open(self):
         self.socket = await connect(
@@ -79,6 +85,7 @@ class ResponsesSocket:
             open_timeout=30,
             close_timeout=2,
         )
+        self.opened_at = monotonic()
         self.previous = None
         self.events = asyncio.Queue(maxsize=16)
         self.reader = asyncio.create_task(self.read_events(self.socket, self.events))
@@ -103,6 +110,7 @@ class ResponsesSocket:
             if self.idle_close is not None:
                 self.idle_close.cancel()
                 self.idle_close = None
+            self.opened_at = None
             self.previous = None
             if self.reader is not None:
                 self.reader.cancel()
@@ -175,7 +183,14 @@ class ResponsesSocket:
                 await self.close()
 
     async def stream(self, state, payload, turn_id, kind="responses"):
-        if self.socket is None or self.socket.state != State.OPEN:
+        if self.socket is None or self.socket.state != State.OPEN or self.expired():
+            if self.expired():
+                logger.info(
+                    "Responses rotate %s turn=%s age=%.0fs",
+                    state["thread"],
+                    turn_id,
+                    monotonic() - self.opened_at,
+                )
             await self.close()
             await self.open()
         properties = {
@@ -308,15 +323,29 @@ class ResponsesSocket:
                                 return
                             raise event
                         event_type = event["type"]
+                        error_code = (
+                            event.get("error", {}).get("code") if event_type == "error" else None
+                        )
                         if (
                             event_type == "error"
                             and attempt == 0
                             and not emitted_event
-                            and request.get("previous_response_id")
-                            and event.get("error", {}).get("code") == "previous_response_not_found"
+                            and (
+                                (
+                                    error_code == "previous_response_not_found"
+                                    and request.get("previous_response_id")
+                                )
+                                or error_code == "websocket_connection_limit_reached"
+                            )
                         ):
                             record["status_code"] = event.get("status", 400)
-                            record["error"] = "previous_response_not_found"
+                            record["error"] = error_code
+                            logger.info(
+                                "Responses retry %s turn=%s code=%s",
+                                state["thread"],
+                                turn_id,
+                                error_code,
+                            )
                             request = full_request
                             completed = True
                             break
@@ -414,7 +443,18 @@ async def proxy_http(context, request, state, payload, url, turn_id, route=None)
 
         cleanup.push_async_callback(release)
         try:
-            if connection.socket is None or connection.socket.state != State.OPEN:
+            if (
+                connection.socket is None
+                or connection.socket.state != State.OPEN
+                or connection.expired()
+            ):
+                if connection.expired():
+                    logger.info(
+                        "Responses rotate %s turn=%s age=%.0fs",
+                        state["thread"],
+                        turn_id,
+                        monotonic() - connection.opened_at,
+                    )
                 await connection.close()
                 await context.while_connected(request, connection.open())
                 if connection.socket is None or await request.is_disconnected():

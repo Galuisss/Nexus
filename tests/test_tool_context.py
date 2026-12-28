@@ -250,6 +250,100 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retried[1]["previous_response_id"], "new-1")
         self.assertEqual(retried[1]["input"], history[2:])
 
+    async def test_http_rotates_aged_websocket_before_connection_limit(self):
+        first_socket, first_requests = self.socket(
+            lambda payload, number: [
+                {"type": "response.completed", "response": {"id": f"resp-{number}", "output": []}}
+            ]
+        )
+        second_socket, second_requests = self.socket(
+            lambda payload, number: [
+                {"type": "response.completed", "response": {"id": f"new-{number}", "output": []}}
+            ]
+        )
+        history = [{"role": "user", "content": text} for text in ("first", "second", "third")]
+        now = 100.0
+        with (
+            patch("nexus.responses_socket.MAX_CONNECTION_AGE", 60),
+            patch("nexus.responses_socket.monotonic", side_effect=lambda: now),
+            patch(
+                "nexus.responses_socket.connect",
+                AsyncMock(side_effect=[first_socket, second_socket]),
+            ) as connect,
+        ):
+            for length in range(1, 4):
+                if length == 2:
+                    now = 161.0
+                request = self.request(True)
+                request._body = json.dumps({"stream": True, "input": history[:length]}).encode()
+                response = await self.context.proxy(self.state["token"], "responses", request)
+                self.assertEqual(response.status_code, 200)
+                chunks = [chunk async for chunk in response.body_iterator]
+                self.assertIn(b'"response.completed"', chunks[-1])
+            self.assertEqual(connect.await_count, 2)
+        first_socket.close.assert_awaited_once()
+        self.assertEqual(len(first_requests), 1)
+        self.assertNotIn("previous_response_id", second_requests[0])
+        self.assertEqual(second_requests[0]["input"], history[:2])
+        self.assertEqual(second_requests[1]["previous_response_id"], "new-1")
+        self.assertEqual(second_requests[1]["input"], history[2:])
+
+    async def test_http_retries_websocket_connection_limit_reached_on_fresh_socket(self):
+        limit_error = {
+            "type": "error",
+            "status": 400,
+            "error": {
+                "code": "websocket_connection_limit_reached",
+                "type": "invalid_request_error",
+                "message": "Responses websocket connection limit reached (60 minutes).",
+            },
+        }
+
+        def respond(payload, number):
+            if number > 1:
+                return [limit_error]
+            return [
+                {"type": "response.completed", "response": {"id": f"resp-{number}", "output": []}}
+            ]
+
+        socket, requests = self.socket(respond)
+        replacement, retried = self.socket(
+            lambda payload, number: [
+                {"type": "response.completed", "response": {"id": f"new-{number}", "output": []}}
+            ]
+        )
+        history = [{"role": "user", "content": text} for text in ("first", "second", "third")]
+        with patch(
+            "nexus.responses_socket.connect", AsyncMock(side_effect=[socket, replacement])
+        ) as connect:
+            for length in range(1, 4):
+                request = self.request(True)
+                request._body = json.dumps({"stream": True, "input": history[:length]}).encode()
+                response = await self.context.proxy(self.state["token"], "responses", request)
+                self.assertEqual(response.status_code, 200)
+                chunks = [chunk async for chunk in response.body_iterator]
+                self.assertIn(b'"response.completed"', chunks[-1])
+            self.assertEqual(connect.await_count, 2)
+        socket.close.assert_awaited_once()
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("previous_response_id", retried[0])
+        self.assertEqual(retried[0]["input"], history[:2])
+        self.assertEqual(retried[1]["previous_response_id"], "new-1")
+        self.assertEqual(retried[1]["input"], history[2:])
+        self.assertEqual(self.context.service.sessions.upstream_errors, {})
+        rows = self.database.connection.execute(
+            "SELECT status_code, error FROM upstream_requests ORDER BY id"
+        ).fetchall()
+        self.assertEqual(
+            [(r["status_code"], r["error"]) for r in rows],
+            [
+                (200, None),
+                (400, "websocket_connection_limit_reached"),
+                (200, None),
+                (200, None),
+            ],
+        )
+
     async def test_http_mid_response_error_drains_response_failed_and_resets_socket(self):
         first_socket, first_requests = self.socket(
             lambda payload, number: [
