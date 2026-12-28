@@ -728,6 +728,10 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.patch("/api/machines/{machine_id}/threads/{thread_id}/agents/settings")
+    async def subagent_settings(machine_id: str, thread_id: str, body: dict = Body(...)):
+        return await service.agent_limits.update_subagent_settings(machine_id, thread_id, body)
+
     @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/hook")
     async def agent_control_hook(machine_id: str, thread_id: str, body: dict = Body(...)):
         return await service.agent_limits.hook(

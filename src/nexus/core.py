@@ -16,7 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from .accounts import AccountLimits
-from .agent_limits import AgentLimits
+from .agent_limits import AgentLimits, model_service_tiers
 from .commands import CommandExecutor
 from .connections import MachineConnections
 from .context_records import ContextRecords
@@ -498,6 +498,13 @@ class SessionService:
                 for message, timing in self.sessions.message_timings.items()
                 if message[:2] != key
             }
+        if (
+            method == "thread/settings/updated"
+            and self.agent_limits.key(*key) != key
+            and self.tool_context.has_proxy(*key)
+        ):
+            overrides = self.agent_limits.resolve_subagent_settings(*key)
+            params = {**params, "threadSettings": {**params["threadSettings"], **overrides}}
         await self.sessions.apply_event(machine_id, method, params)
         if method == "thread/tokenUsage/updated" and not self.tool_context.has_thread(
             machine_id, thread_id
@@ -2195,13 +2202,8 @@ class SessionService:
             option["reasoningEffort"] == effort for option in preset["supportedReasoningEfforts"]
         ):
             settings["effort"] = effort
-        tiers = {"default", *(tier["id"] for tier in preset.get("serviceTiers", []))}
-        tiers.update(
-            "priority" if tier == "fast" else tier
-            for tier in preset.get("additionalSpeedTiers", [])
-        )
         tier = saved.get("serviceTier")
-        if tier in tiers:
+        if tier in model_service_tiers(preset):
             settings["serviceTier"] = tier
         return settings
 
@@ -2277,17 +2279,19 @@ class SessionService:
                     "whenIdle" if state["settings"].get("agentLimitPending") else "activeTurn"
                 )
                 return {**state, "appliesTo": applies_to}
-        if (
-            subagent
-            and "serviceTier" in settings
-            and (self.demo or self.tool_context.has_proxy(machine_id, thread_id))
-        ):
-            await self.agent_limits.set_subagent_service_tier(
-                machine_id, thread_id, settings.pop("serviceTier")
-            )
-            if not settings:
-                state = await self.thread_state(machine_id, thread_id)
-                return {**state, "appliesTo": "activeTurn"}
+        if "reasoningEffort" in settings:
+            settings["effort"] = settings.pop("reasoningEffort")
+        if subagent and (self.demo or self.tool_context.has_proxy(machine_id, thread_id)):
+            overrides = {k: settings.pop(k) for k in ("model", "serviceTier") if k in settings}
+            if "effort" in settings:
+                overrides["reasoningEffort"] = settings.pop("effort")
+            if overrides:
+                await self.agent_limits.update_subagent_settings(
+                    machine_id, thread_id, overrides, single=True
+                )
+                if not settings:
+                    state = await self.thread_state(machine_id, thread_id)
+                    return {**state, "appliesTo": "activeTurn"}
         if "toolCallId" in settings:
             raise NexusError("工具调用编号在会话创建时确定", status_code=409)
         settings.pop("toolCallCompact", None)
@@ -2302,8 +2306,6 @@ class SessionService:
         ):
             params = await self.model_switch_defaults(machine_id, model)
         params.update(settings)
-        if "reasoningEffort" in params:
-            params["effort"] = params.pop("reasoningEffort")
         if "sandbox" in params:
             params["sandboxPolicy"] = params.pop("sandbox")
         try:

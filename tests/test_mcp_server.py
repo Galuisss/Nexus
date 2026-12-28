@@ -144,6 +144,29 @@ class HistoryToolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentTreeToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_update_subagent_settings_defaults_to_caller_tree(self):
+        server = create_mcp_server("http://nexus.test")
+        context = Context(
+            request_context=SimpleNamespace(meta={"threadId": "child"}), mcp_server=server
+        )
+        with patch.object(
+            NexusAPI,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[{"machineId": "local", "threadId": "child"}, {"updated": 2}],
+        ) as request:
+            result = await server.call_tool(
+                "update_subagent_settings",
+                {"model": "new", "reasoning_effort": "high", "service_tier": "priority"},
+                context=context,
+            )
+            self.assertEqual(result.structured_content, {"updated": 2})
+            request.assert_awaited_with(
+                "PATCH",
+                "/api/machines/local/threads/child/agents/settings",
+                json={"model": "new", "reasoningEffort": "high", "serviceTier": "priority"},
+            )
+
     async def test_list_agents_resolves_caller_or_explicit_thread(self):
         server = create_mcp_server("http://nexus.test")
         tools = {tool.name: tool for tool in await server.list_tools()}

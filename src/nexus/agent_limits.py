@@ -21,6 +21,7 @@ NATIVE_LIMIT_CEILING = 64
 RESERVATION_TTL_SECONDS = 5.0
 SPAWN_TIER_TTL_SECONDS = 60.0
 DEFAULT_SUBAGENT_SERVICE_TIER = "default"
+SUBAGENT_FIELDS = {"model", "reasoningEffort", "serviceTier"}
 HOOK_EVENTS = ("PreToolUse", "UserPromptSubmit", "PostToolUse", "SubagentStart")
 DRAIN_BLOCKED_TOOLS = ("spawn_agent", "create_thread", "fork_thread", "spawn_agents_on_csv")
 SPAWN_TOOLS = ("spawn_agent", "spawn_agents_on_csv")
@@ -44,6 +45,12 @@ def normalize_service_tier(value: str | None) -> str:
     if cleaned == "fast":
         return "priority"
     return cleaned
+
+
+def model_service_tiers(preset: dict) -> set[str]:
+    tiers = {"default", *(tier["id"] for tier in preset.get("serviceTiers", []))}
+    tiers.update(normalize_service_tier(tier) for tier in preset.get("additionalSpeedTiers", []))
+    return tiers
 
 
 def _is_spawn_tool(tool_name: str) -> bool:
@@ -148,6 +155,8 @@ class AgentLimits:
                 for row in db.execute("SELECT * FROM agent_trees ORDER BY rowid")
             }
         for key, state in self.trees.items():
+            for tid, tier in state.pop("subagentServiceTiers", {}).items():
+                state.setdefault("subagentSettings", {})[tid] = {"serviceTier": tier}
             for child in state["members"]:
                 self.parents[(key[0], child)] = key[1]
             self._seed_hook_approvals(key[0], state.get("config") or {})
@@ -316,7 +325,7 @@ class AgentLimits:
         pending[expected_path.casefold()] = (tier, now + SPAWN_TIER_TTL_SECONDS)
         self._pending_spawn_tiers[key] = pending
 
-    def resolve_subagent_service_tier(
+    def resolve_subagent_settings(
         self,
         machine_id: str,
         thread_id: str,
@@ -324,21 +333,20 @@ class AgentLimits:
         root_thread_id: str | None = None,
         agent_name: str | None = None,
         persist: bool = False,
-    ) -> str | None:
+    ) -> dict:
         key = self.key(machine_id, thread_id)
         if key[1] == thread_id:
             if root_thread_id and root_thread_id != thread_id:
                 key = (machine_id, root_thread_id)
                 self.parents[(machine_id, thread_id)] = root_thread_id
             elif isinstance(agent_name, str) and agent_name and agent_name != "/root":
-                return DEFAULT_SUBAGENT_SERVICE_TIER
+                return {"serviceTier": DEFAULT_SUBAGENT_SERVICE_TIER}
             else:
-                return None
+                return {}
         state = self.trees.get(key)
-        if state:
-            tiers = state.get("subagentServiceTiers") or {}
-            if thread_id in tiers:
-                return tiers[thread_id]
+        overrides = (state or {}).get("subagentSettings", {}).get(thread_id, {})
+        if "serviceTier" in overrides:
+            return overrides.copy()
         path = agent_name
         if not path:
             detail = self.service.sessions.thread_details.get((machine_id, thread_id))
@@ -353,35 +361,87 @@ class AgentLimits:
                 matched = pending.pop(lookup)[0] if persist else pending[lookup][0]
                 if persist and not pending:
                     self._pending_spawn_tiers.pop(key, None)
-        if matched is not None:
-            if persist and state is not None:
-                state.setdefault("subagentServiceTiers", {})[thread_id] = matched
-                if thread_id not in state["members"]:
-                    state["members"].append(thread_id)
-                self._save(key, state)
-            return matched
-        return DEFAULT_SUBAGENT_SERVICE_TIER
+        if matched is not None and persist and state is not None:
+            state.setdefault("subagentSettings", {})[thread_id] = {
+                **overrides,
+                "serviceTier": matched,
+            }
+            if thread_id not in state["members"]:
+                state["members"].append(thread_id)
+            self._save(key, state)
+        return {**overrides, "serviceTier": matched or DEFAULT_SUBAGENT_SERVICE_TIER}
 
-    async def set_subagent_service_tier(
-        self, machine_id: str, thread_id: str, value: str | None
-    ) -> str:
-        tier = normalize_service_tier(value)
+    async def _validate_subagent_options(self, machine_id, agents, settings):
+        catalog = (await self.service.rpc(machine_id, "model/list", {}))["data"]
+        models = {entry["model"]: entry for entry in catalog}
+        if "model" in settings and settings["model"] not in models:
+            raise NexusError("找不到指定模型，请通过 list_models 查看可用模型")
+        for agent in agents:
+            target = {**agent, **settings} if "model" in settings else settings
+            model = target.get("model", agent.get("model"))
+            choices = [models[model]] if model in models else catalog
+            effort = target.get("reasoningEffort")
+            tier = target.get("serviceTier")
+            if effort and not any(
+                opt["reasoningEffort"] == effort
+                for entry in choices
+                for opt in entry["supportedReasoningEfforts"]
+            ):
+                raise NexusError("模型不支持该思考强度，请通过 list_models 查看可用选项")
+            if tier and not any(tier in model_service_tiers(entry) for entry in choices):
+                raise NexusError("模型不支持该服务档位，请通过 list_models 查看可用选项")
+
+    async def update_subagent_settings(
+        self, machine_id: str, thread_id: str, settings: dict, *, single: bool = False
+    ) -> dict:
+        if not settings or not settings.keys() <= SUBAGENT_FIELDS:
+            raise NexusError("请指定模型、思考强度或服务档位")
+        settings = dict(settings)
+        if "serviceTier" in settings:
+            tier = normalize_service_tier(settings["serviceTier"])
+            if tier not in {"default", "priority", "ultrafast"}:
+                raise NexusError("服务档位格式无效")
+            settings["serviceTier"] = tier
+        if not all(isinstance(value, str) and value.strip() for value in settings.values()):
+            raise NexusError("模型和思考强度须为非空字符串")
+
         key, state = await self.ensure(machine_id, thread_id)
-        if thread_id == key[1]:
-            raise NexusError("仅子代理支持独立代理服务档位设置", status_code=409)
-        state.setdefault("subagentServiceTiers", {})[thread_id] = tier
-        if thread_id not in state["members"]:
-            state["members"].append(thread_id)
-        await self.database.run(self._save, key, state)
-        self.service.sessions.thread_settings.setdefault((machine_id, thread_id), {})[
-            "serviceTier"
-        ] = tier
-        await self.service.events.publish(
-            machine_id,
-            "nexus/thread/settings/updated",
-            {"threadId": thread_id, "threadSettings": self.settings(machine_id, thread_id)},
-        )
-        return tier
+        if single:
+            if thread_id == key[1]:
+                raise NexusError("仅子代理支持此设置", status_code=409)
+            agents = [
+                {
+                    **self.service.sessions.thread_settings.get((machine_id, thread_id), {}),
+                    **self.resolve_subagent_settings(machine_id, thread_id),
+                    "id": thread_id,
+                }
+            ]
+        else:
+            tree = await self.list_agents(machine_id, thread_id)
+            agents = [agent for agent in tree["data"] if agent["running"] and not agent["isRoot"]]
+        ids = [agent["id"] for agent in agents]
+        if not self.service.demo and any(not self._has_proxy(machine_id, tid) for tid in ids):
+            raise NexusError("请先在主会话重载运行时，再批量修改子代理设置", status_code=409)
+        if ids and (not single or settings.keys() != {"serviceTier"}):
+            await self._validate_subagent_options(machine_id, agents, settings)
+        if state["phase"] == "switching":
+            raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
+        if ids:
+            overrides = state.setdefault("subagentSettings", {})
+            for tid in ids:
+                overrides[tid] = {**overrides.get(tid, {}), **settings}
+            if single and thread_id not in state["members"]:
+                state["members"].append(thread_id)
+            await self.database.run(self._save, key, state)
+            for tid in ids:
+                await self._emit_settings(machine_id, tid)
+        return {
+            "machineId": machine_id,
+            "rootThreadId": key[1],
+            "updated": len(ids),
+            "threadIds": ids,
+            "settings": settings,
+        }
 
     def register_subagent(self, machine_id: str, thread: dict) -> None:
         tid = thread.get("id")
@@ -423,21 +483,21 @@ class AgentLimits:
             },
         }
         if thread_id != key[1] and (
-            self._has_proxy(machine_id, thread_id)
-            or thread_id in (state.get("subagentServiceTiers") or {})
+            self._has_proxy(machine_id, thread_id) or thread_id in state.get("subagentSettings", {})
         ):
-            tier = self.resolve_subagent_service_tier(machine_id, thread_id, persist=False)
-            if tier is not None:
-                result["serviceTier"] = tier
+            result.update(self.resolve_subagent_settings(machine_id, thread_id))
         return result
+
+    async def _emit_settings(self, machine_id, thread_id):
+        await self.service.events.publish(
+            machine_id,
+            "nexus/thread/settings/updated",
+            {"threadId": thread_id, "threadSettings": self.settings(machine_id, thread_id)},
+        )
 
     async def _emit(self, key):
         for thread_id in [key[1], *self.trees[key]["members"]]:
-            await self.service.events.publish(
-                key[0],
-                "nexus/thread/settings/updated",
-                {"threadId": thread_id, "threadSettings": self.settings(key[0], thread_id)},
-            )
+            await self._emit_settings(key[0], thread_id)
 
     async def _rpc(self, machine_id, method, params, connection=None):
         if connection:
@@ -884,17 +944,12 @@ class AgentLimits:
             cached_settings = self.service.sessions.thread_settings.get((machine_id, tid)) or {}
             if not is_root and (
                 self._has_proxy(machine_id, tid)
-                or (state and tid in (state.get("subagentServiceTiers") or {}))
+                or (state and tid in state.get("subagentSettings", {}))
             ):
-                service_tier = self.resolve_subagent_service_tier(
-                    machine_id,
-                    tid,
-                    root_thread_id=root_id,
-                    agent_name=agent_path,
-                    persist=False,
-                )
-            else:
-                service_tier = cached_settings.get("serviceTier") or thread.get("serviceTier")
+                cached_settings = {
+                    **cached_settings,
+                    **self.resolve_subagent_settings(machine_id, tid, agent_name=agent_path),
+                }
             entries.append(
                 {
                     "id": tid,
@@ -908,7 +963,7 @@ class AgentLimits:
                     "model": cached_settings.get("model") or thread.get("model"),
                     "reasoningEffort": cached_settings.get("reasoningEffort")
                     or thread.get("reasoningEffort"),
-                    "serviceTier": service_tier,
+                    "serviceTier": cached_settings.get("serviceTier") or thread.get("serviceTier"),
                     "status": status,
                     "running": running,
                     "createdAt": thread.get("createdAt") or 0,
@@ -1027,7 +1082,9 @@ class AgentLimits:
                 f"Normal scheduling is enabled. Enforce the Nexus subagent limit of {state['current']} concurrent subagents "
                 "(excluding /root), which supersedes any higher native concurrency slot count. "
                 'Spawned subagents default to serviceTier="default" (non-fast) regardless of /root speed; '
-                'use Nexus MCP list_agents to inspect subagent IDs and tiers, and update_thread_settings(machine_id, subagent_thread_id, {"serviceTier": "priority"|"default"}) to change a subagent speed tier.'
+                "use Nexus MCP list_agents to inspect settings, update_thread_settings for one "
+                "subagent, or update_subagent_settings(model?, reasoning_effort?, service_tier?) "
+                "for all running subagents."
             )
         return text
 
@@ -1502,7 +1559,7 @@ class AgentLimits:
                 spawn = subagent_spawn(thread)
                 agent_name = spawn.get("agent_path") or thread.get("agentPath")
                 await self.database.run(
-                    self.resolve_subagent_service_tier,
+                    self.resolve_subagent_settings,
                     machine_id,
                     thread["id"],
                     root_thread_id=root,

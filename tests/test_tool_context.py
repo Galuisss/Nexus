@@ -722,11 +722,12 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.context.service.rpc.assert_awaited_once_with("local", "account/read", {})
 
-    async def test_passthrough_proxy_rewrites_subagent_service_tier_only(self):
+    async def test_passthrough_proxy_applies_subagent_settings(self):
         from nexus.agent_limits import AgentLimits
 
         agent_limits = AgentLimits(self.context.service)
         self.context.service.agent_limits = agent_limits
+        self.context.service.tool_context = self.context
         self.context.service.store.data["features"] = {"toolCallId": False}
         self.context.service.rpc.side_effect = [
             {"config": {}},
@@ -823,18 +824,34 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(sent[-1].get("service_tier"), "priority")
 
-        # 4. Manual override flips child-plain to priority immediately on next step.
-        await agent_limits.set_subagent_service_tier("local", "child-plain", "priority")
-        resp = await self.context.proxy(
-            token,
-            "backend-api/codex/responses",
-            make_req(
-                {"stream": False, "input": []},
-                {"x-codex-turn-metadata": plain_meta, "x-codex-parent-thread-id": "root"},
-            ),
+        # The next request uses the new settings and keeps the reasoning summary.
+        self.context.service.rpc.side_effect = None
+        self.context.service.rpc.return_value = {
+            "data": [
+                {
+                    "model": "new",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                    "additionalSpeedTiers": ["fast"],
+                }
+            ]
+        }
+        await agent_limits.update_subagent_settings(
+            "local",
+            "child-plain",
+            {"model": "new", "reasoningEffort": "high", "serviceTier": "priority"},
+            single=True,
         )
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(sent[-1].get("service_tier"), "priority")
+        payload = {"model": "old", "reasoning": {"effort": "low", "summary": "auto"}, "input": []}
+        await self.context.proxy(
+            token, "responses", make_req(payload, {"x-codex-turn-metadata": plain_meta})
+        )
+        self.assertEqual(sent[-1]["model"], "new")
+        self.assertEqual(sent[-1]["reasoning"], {"effort": "high", "summary": "auto"})
+        self.assertEqual(sent[-1]["service_tier"], "priority")
+        await self.context.proxy(
+            token, "responses", make_req(payload, {"x-codex-turn-metadata": root_meta})
+        )
+        self.assertEqual(sent[-1], payload)
 
         # 5. Passthrough mode writes zero tool_context_calls rows.
         with self.database.lock:

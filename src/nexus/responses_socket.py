@@ -476,7 +476,6 @@ async def proxy_http(context, request, state, payload, url, turn_id, route=None)
                     turn_id,
                     route=route,
                     headers=request.headers,
-                    rewrite_service_tier=True,
                 )
             )
         else:
@@ -505,7 +504,7 @@ async def proxy_http(context, request, state, payload, url, turn_id, route=None)
         async def observe(event):
             await context.observe_event(state, event, turn_id)
             if event["type"] == "response.created":
-                if model := payload.get("model"):
+                if model := prepared.get("model"):
                     await context.service.sessions.remember_model(
                         (state["machine"], state["thread"]), model
                     )
@@ -642,7 +641,6 @@ async def proxy_websocket(context, websocket, token, path):
                                 turn_id,
                                 route=route,
                                 headers=websocket.headers,
-                                rewrite_service_tier=True,
                             )
                         )
                     else:
@@ -664,7 +662,7 @@ async def proxy_websocket(context, websocket, token, path):
                         await context.observe_event(state, event, turn_id)
                         if event["type"] == "response.created":
                             response_started = True
-                            if model := payload.get("model"):
+                            if model := prepared.get("model"):
                                 await context.service.sessions.remember_model(
                                     (state["machine"], state["thread"]), model
                                 )

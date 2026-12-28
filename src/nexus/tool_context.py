@@ -508,10 +508,10 @@ class ToolContext:
             (boundary, token),
         )
 
-    def apply_service_tier(
-        self, state, payload, *, route=None, headers=None, rewrite_service_tier=True
+    def apply_subagent_settings(
+        self, state, payload, *, route=None, headers=None, rewrite_settings=True
     ):
-        if not rewrite_service_tier or not isinstance(payload, dict):
+        if not rewrite_settings or not isinstance(payload, dict):
             return payload
         agent_limits = getattr(self.service, "agent_limits", None)
         if agent_limits is None:
@@ -527,16 +527,24 @@ class ToolContext:
         )
         if not is_sub:
             return payload
-        tier = agent_limits.resolve_subagent_service_tier(
+        settings = agent_limits.resolve_subagent_settings(
             state["machine"],
             thread_id,
             root_thread_id=root_id,
             agent_name=agent_name,
             persist=True,
         )
-        if tier is None:
+        if not settings:
             return payload
         updated = dict(payload)
+        if "model" in settings:
+            updated["model"] = settings["model"]
+        if "reasoningEffort" in settings:
+            updated["reasoning"] = {
+                **(payload.get("reasoning") or {}),
+                "effort": settings["reasoningEffort"],
+            }
+        tier = settings["serviceTier"]
         if tier == "default":
             updated.pop("service_tier", None)
         else:
@@ -549,15 +557,15 @@ class ToolContext:
         return self._prepare_tool_context_input(state, payload, turn_id)
 
     def prepare_payload(
-        self, state, payload, turn_id, *, route=None, headers=None, rewrite_service_tier=True
+        self, state, payload, turn_id, *, route=None, headers=None, rewrite_settings=True
     ):
         prepared = self.prepare_input(state, payload, turn_id)
-        return self.apply_service_tier(
+        return self.apply_subagent_settings(
             state,
             prepared,
             route=route,
             headers=headers,
-            rewrite_service_tier=rewrite_service_tier,
+            rewrite_settings=rewrite_settings,
         )
 
     @transaction
@@ -1014,7 +1022,7 @@ class ToolContext:
                         turn_id,
                         route=route,
                         headers=request.headers,
-                        rewrite_service_tier=suffix == "responses",
+                        rewrite_settings=suffix == "responses",
                     )
                 )
                 records = self.service.context_records

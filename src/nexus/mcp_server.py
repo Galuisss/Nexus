@@ -414,6 +414,17 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         """Read native model, reasoning effort, permissions, mode, and context token usage."""
         return await api.request("GET", f"{_thread_path(machine_id, thread_id)}/state")
 
+    async def agent_tree_path(ctx: Context, machine_id: str | None, thread_id: str | None) -> str:
+        if not thread_id or not machine_id:
+            resolved = await api.request(
+                "GET",
+                "/api/threads/resolve",
+                params=_params(threadId=thread_id or _caller_thread(ctx), machineId=machine_id),
+            )
+            machine_id = resolved["machineId"]
+            thread_id = resolved["threadId"]
+        return f"{_thread_path(machine_id, thread_id)}/agents"
+
     @server.tool()
     async def list_agents(
         ctx: Context,
@@ -426,24 +437,28 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         effective serviceTier, and running status (running agents first).
         Omit machine_id and thread_id to list the caller's own agent tree.
         """
-        if not thread_id:
-            caller = _caller_thread(ctx)
-            resolved = await api.request(
-                "GET",
-                "/api/threads/resolve",
-                params=_params(threadId=caller, machineId=machine_id),
-            )
-            machine_id = resolved["machineId"]
-            thread_id = resolved["threadId"]
-        elif not machine_id:
-            resolved = await api.request(
-                "GET",
-                "/api/threads/resolve",
-                params={"threadId": thread_id},
-            )
-            machine_id = resolved["machineId"]
-            thread_id = resolved["threadId"]
-        return await api.request("GET", f"{_thread_path(machine_id, thread_id)}/agents")
+        return await api.request("GET", await agent_tree_path(ctx, machine_id, thread_id))
+
+    @server.tool()
+    async def update_subagent_settings(
+        ctx: Context,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        service_tier: Literal["default", "priority", "ultrafast"] | None = None,
+        machine_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Set one or more options for all running subagents in a Nexus Responses tree.
+
+        Includes nested agents. Skips the root, idle agents and future spawns. Omit IDs for
+        the caller's tree. Unspecified settings stay unchanged. Changes apply from each
+        agent's next model request, including during active turns. See list_models for choices.
+        """
+        settings = _params(model=model, reasoningEffort=reasoning_effort, serviceTier=service_tier)
+        if not settings:
+            raise ToolError("请指定模型、思考强度或服务档位")
+        path = await agent_tree_path(ctx, machine_id, thread_id)
+        return await api.request("PATCH", f"{path}/settings", json=settings)
 
     @server.tool()
     async def complete_agent_handoff(
@@ -486,7 +501,7 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
 
         Read model effort choices with list_models. Changes persist for subsequent turns;
         model, effort, and service tier also apply to subsequent steps of an active turn.
-        For proxied subagents, serviceTier ("default", "priority", or "ultrafast") can be updated directly at any time.
+        For all running subagents at once, use update_subagent_settings.
         """
         return await api.request(
             "PATCH",

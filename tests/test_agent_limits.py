@@ -473,7 +473,7 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         threads["root"]["status"] = {"type": "active", "activeFlags": []}
         self.service.tool_context = SimpleNamespace(has_proxy=lambda m, t: True)
         self.service.sessions.thread_settings = {("local", "root"): {"serviceTier": "priority"}}
-        self.state["subagentServiceTiers"] = {"grandchild": "priority"}
+        self.state["subagentSettings"] = {"grandchild": {"serviceTier": "priority"}}
         result_root_running = await self.control.list_agents("local", "root")
         self.assertEqual(
             [item["id"] for item in result_root_running["data"]],
@@ -490,6 +490,63 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
                 "child": "default",
             },
         )
+
+    async def test_update_subagent_settings_persists_only_running_descendants(self):
+        threads = {
+            "root": {"id": "root", "model": "original", "status": {"type": "active"}},
+        }
+        for tid, parent in [
+            ("child", "root"),
+            ("nested", "child"),
+            ("idle", "root"),
+            ("other", "outside"),
+        ]:
+            threads[tid] = {
+                "id": tid,
+                "status": {"type": "idle" if tid == "idle" else "active"},
+                "source": {"subAgent": {"thread_spawn": {"parent_thread_id": parent}}},
+            }
+
+        async def rpc(machine_id, method, params):
+            if method == "model/list":
+                return {
+                    "data": [
+                        {
+                            "model": "new",
+                            "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                            "serviceTiers": [{"id": "priority"}],
+                        }
+                    ]
+                }
+            if method == "thread/read":
+                return {"thread": threads[params["threadId"]]}
+            self.assertEqual(method, "thread/loaded/list")
+            return {"data": list(threads)}
+
+        self.service.rpc = rpc
+        patch_settings = {"model": "new", "reasoningEffort": "high", "serviceTier": "priority"}
+        result = await self.control.update_subagent_settings("local", "nested", patch_settings)
+        self.assertEqual(result["updated"], 2)
+        self.assertCountEqual(result["threadIds"], ["child", "nested"])
+        await self.control.update_subagent_settings(*self.key, {"serviceTier": "default"})
+        with self.assertRaises(NexusError):
+            await self.control.update_subagent_settings(*self.key, {"reasoningEffort": "bad"})
+        threads["idle"]["status"]["type"] = "active"
+        restored = AgentLimits(self.service)
+        tree = await restored.list_agents(*self.key)
+        agents = {agent["id"]: agent for agent in tree["data"]}
+        self.assertTrue(agents["idle"]["running"])
+        self.assertIsNone(agents["idle"]["model"])
+        self.assertNotIn("other", agents)
+        self.assertEqual(agents["root"]["model"], "original")
+        self.assertNotIn("serviceTier", restored.settings(*self.key))
+        for tid in ["child", "nested"]:
+            for field, value in {**patch_settings, "serviceTier": "default"}.items():
+                self.assertEqual(agents[tid][field], value)
+                self.assertEqual(restored.settings("local", tid)[field], value)
+        restored.parents["local", "later"] = "root"
+        self.assertNotIn("model", restored.settings("local", "later"))
+        await restored.close()
 
     async def test_native_event_registers_spawned_subagents_immediately(self):
         await self.control.native_event(
@@ -1066,9 +1123,13 @@ class AgentLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.control.settings("local", "child-fast")["serviceTier"], "priority")
 
         # Manual override in Nexus updates either subagent immediately and persists.
-        await self.control.set_subagent_service_tier("local", "child-plain", "priority")
+        await self.control.update_subagent_settings(
+            "local", "child-plain", {"serviceTier": "priority"}, single=True
+        )
         self.assertEqual(self.control.settings("local", "child-plain")["serviceTier"], "priority")
-        await self.control.set_subagent_service_tier("local", "child-fast", "default")
+        await self.control.update_subagent_settings(
+            "local", "child-fast", {"serviceTier": "default"}, single=True
+        )
         self.assertEqual(self.control.settings("local", "child-fast")["serviceTier"], "default")
         # Root thread itself does not get forced into subagent default.
         self.assertNotIn("serviceTier", self.control.settings("local", "root"))
