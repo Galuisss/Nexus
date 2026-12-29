@@ -1,6 +1,7 @@
 """Session state derived from native Codex responses and notifications."""
 
 from copy import deepcopy
+from io import StringIO
 from time import monotonic
 
 from .database import Database
@@ -16,6 +17,31 @@ def thread_time(thread: dict, sort_key: str = "recency_at") -> int:
     ]
     value = thread.get(field) or thread.get("updatedAt") or thread.get("createdAt") or 0
     return max(value, thread.get("lastCompletedAt") or 0) if sort_key == "recency_at" else value
+
+
+class StreamingMessage:
+    def __init__(self, params: dict, measure: bool):
+        self.turn_id = params["turnId"]
+        self.item = params["item"]
+        self.text = StringIO()
+        self.text.write(self.item.get("text", ""))
+        self.measure = measure and self.text.tell() == 0
+        self.timing: tuple[float, float] | None = None
+
+    def append(self, delta: str, received_at: float) -> None:
+        self.text.write(delta)
+        if self.measure:
+            self.timing = (self.timing[0] if self.timing else received_at, received_at)
+
+    @property
+    def duration_ms(self) -> int:
+        # Completion can arrive after the model resumes hidden reasoning.
+        if not self.measure or not self.timing:
+            return 0
+        return round((self.timing[1] - self.timing[0]) * 1000)
+
+    def entry(self) -> dict:
+        return {"turnId": self.turn_id, "item": {**self.item, "text": self.text.getvalue()}}
 
 
 class SessionState:
@@ -45,12 +71,22 @@ class SessionState:
         self.goal_support: dict[tuple[str, str], bool] = {}
         self.compaction_ids: dict[tuple[str, str], set[str]] = {}
         self.compactions_loaded: set[tuple[str, str]] = set()
-        self.message_timings: dict[tuple[str, str, str], tuple[float, float] | None] = {}
+        self.streaming_messages: dict[tuple[str, str], dict[str, StreamingMessage]] = {}
         self.active_step_tools: dict[tuple[str, str], set[str]] = {}
         self.step_started_at: dict[tuple[str, str], float | None] = {}
         self.response_created_at: dict[tuple[str, str], float] = {}
         self.proxy_response_timing: dict[tuple[str, str], tuple[int, int, float]] = {}
         self.usage_bootstrapped: set[tuple[str, str]] = set()
+
+    def start_message(self, key: tuple[str, str], params: dict) -> None:
+        streams = self.streaming_messages.setdefault(key, {})
+        item = params["item"]
+        current = streams.get(item["id"])
+        # A warm resume replays item/started with the text generated so far.
+        if current and current.text.tell() >= len(item.get("text", "")):
+            return
+        measure = self.thread_settings.get(key, {}).get("summary") == "none"
+        streams[item["id"]] = StreamingMessage(params, measure)
 
     def record_response_created(
         self, machine_id: str, thread_id: str, at: float | None = None
@@ -343,8 +379,8 @@ class SessionState:
             key: value for key, value in self.compaction_ids.items() if key[0] != machine_id
         }
         self.compactions_loaded = {key for key in self.compactions_loaded if key[0] != machine_id}
-        self.message_timings = {
-            key: value for key, value in self.message_timings.items() if key[0] != machine_id
+        self.streaming_messages = {
+            key: value for key, value in self.streaming_messages.items() if key[0] != machine_id
         }
         self.active_step_tools = {
             key: value for key, value in self.active_step_tools.items() if key[0] != machine_id
@@ -439,6 +475,7 @@ class SessionState:
             self.remember_turns(machine_id, params["threadId"], result.get("data", []))
         if method in {"thread/archive", "thread/unsubscribe"}:
             self.observed_threads.discard(key)
+            self.streaming_messages.pop(key, None)
             fresh = self.fresh_threads.get(key)
             if method == "thread/archive" and fresh and not fresh["turns"]:
                 fresh["archived"] = True

@@ -390,31 +390,17 @@ class SessionService:
         }:
             await self.sessions.apply_event(machine_id, method, params)
             return
-        if (
-            method == "item/agentMessage/delta"
-            and params.get("delta")
-            and self.sessions.thread_settings.get(key, {}).get("summary") == "none"
-        ):
-            message_key = (machine_id, thread_id, params["itemId"])
-            if message_key in self.sessions.message_timings:
-                timing = self.sessions.message_timings[message_key]
-                self.sessions.message_timings[message_key] = (
-                    timing[0] if timing else received_at,
-                    received_at,
-                )
-        if (
-            method in {"item/started", "item/completed"}
-            and params["item"]["type"] == "agentMessage"
-            and self.sessions.thread_settings.get(key, {}).get("summary") == "none"
-        ):
+        if method == "item/started" and params["item"]["type"] == "agentMessage":
+            self.sessions.start_message(key, params)
+        elif method == "item/agentMessage/delta" and params.get("delta"):
+            message = self.sessions.streaming_messages.get(key, {}).get(params.get("itemId"))
+            if message:
+                message.append(params["delta"], received_at)
+        elif method == "item/completed" and params["item"]["type"] == "agentMessage":
             item_id = params["item"]["id"]
-            message_key = (machine_id, thread_id, item_id)
-            if method == "item/started":
-                self.sessions.message_timings[message_key] = None
-            elif method == "item/completed":
-                timing = self.sessions.message_timings.pop(message_key, None)
-                # Completion can arrive after the model resumes hidden reasoning.
-                duration_ms = round((timing[1] - timing[0]) * 1000) if timing else 0
+            message = self.sessions.streaming_messages.get(key, {}).pop(item_id, None)
+            if self.sessions.thread_settings.get(key, {}).get("summary") == "none":
+                duration_ms = message.duration_ms if message else 0
                 tokens = params.get("contentTokenCount")
                 if duration_ms >= 500 and tokens is not None:
                     metric = await self.database.run(
@@ -493,11 +479,7 @@ class SessionService:
             "thread/reverted",
         }:
             self.sessions.clear_step_timing(key)
-            self.sessions.message_timings = {
-                message: timing
-                for message, timing in self.sessions.message_timings.items()
-                if message[:2] != key
-            }
+            self.sessions.streaming_messages.pop(key, None)
         if (
             method == "thread/settings/updated"
             and self.agent_limits.key(*key) != key
@@ -516,11 +498,8 @@ class SessionService:
             method == "thread/settings/updated"
             and params["threadSettings"].get("summary") != "none"
         ):
-            self.sessions.message_timings = {
-                message: timing
-                for message, timing in self.sessions.message_timings.items()
-                if message[:2] != key
-            }
+            for message in self.sessions.streaming_messages.get(key, {}).values():
+                message.measure = False
         if (
             (
                 method == "thread/started"
@@ -2018,6 +1997,16 @@ class SessionService:
             "nextCursor": page.get("nextCursor"),
             "eventCursor": self.events.cursor(),
         }
+        # thread/items/list only includes persisted items. Freeze live text here,
+        # while the dispatcher is still at the snapshot's event cursor.
+        if items_mode and (streams := self.sessions.streaming_messages.get(key)):
+            entries = snapshot["data"]
+            saved = {entry["item"]["id"] for entry in entries}
+            snapshot["data"] = [
+                stream.entry()
+                for item_id, stream in reversed(streams.items())
+                if item_id not in saved
+            ] + entries
         if self.sides.has_side(machine_id, thread_id):
             snapshot["thread"]["sideConversation"] = (
                 await self.database.run_read(
