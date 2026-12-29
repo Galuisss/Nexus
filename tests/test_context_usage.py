@@ -129,3 +129,76 @@ class ContextUsageTests(unittest.TestCase):
             self.assertEqual(result["attribution"], "estimated")
             self.assertEqual(ContextRecords(db).read("other", {"thread"})["responses"], {})
             db.close()
+
+    def test_context_records_strips_inline_media_bodies_while_preserving_token_accounting(self):
+        import base64
+        import struct
+
+        # Valid 24-byte PNG signature + IHDR for 128x64 followed by a large payload.
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + struct.pack(">II", 128, 64)
+            + b"\x08\x02\x00\x00\x00"
+            + (b"\x00" * 16384)
+        )
+        png_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+        jpeg_url = "data:image/jpeg;base64," + ("A" * 16384)
+        tool_out = {
+            "id": "ctco-1",
+            "type": "custom_tool_call_output",
+            "call_id": "call-1",
+            "output": [
+                {"type": "input_text", "text": "screenshot"},
+                {"type": "input_image", "image_url": png_url, "detail": "original"},
+            ],
+        }
+        user_msg = {
+            "id": "msg-1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": jpeg_url}],
+        }
+        gen_call = {
+            "id": "ig-1",
+            "type": "image_generation_call",
+            "revised_prompt": "a cat",
+            "result": "B" * 16384,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory))
+            records = ContextRecords(db)
+            records.record_items("local", [tool_out, user_msg, gen_call])
+            records.record_response(
+                "local",
+                "model",
+                {
+                    "threadId": "thread",
+                    "responseId": "resp",
+                    "usageMetadata": {
+                        "metadata": {
+                            "attribution": {
+                                "items": {
+                                    "ctco-1": {"input_tokens": 10},
+                                    "msg-1": {"input_tokens": 10},
+                                    "ig-1": {"input_tokens": 10},
+                                }
+                            }
+                        }
+                    },
+                },
+            )
+            total_stored = db.connection.execute(
+                "SELECT SUM(LENGTH(item)) FROM context_items"
+            ).fetchone()[0]
+            self.assertLess(total_stored, 1024)
+            # Caller dicts must remain untouched.
+            self.assertEqual(tool_out["output"][1]["image_url"], png_url)
+            self.assertEqual(user_msg["content"][0]["image_url"], jpeg_url)
+            self.assertEqual(len(gen_call["result"]), 16384)
+            native = records.read("local", {"thread"})
+            for original in (tool_out, user_msg, gen_call):
+                stored = native["items"][original["id"]]
+                self.assertEqual(item_costs(stored, {}, "model"), item_costs(original, {}, "model"))
+            db.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -34,10 +35,73 @@ from .upstream import UpstreamHTTPClient, upstream_error
 logger = logging.getLogger(__name__)
 CALLS = {"function_call", "custom_tool_call"}
 OUTPUTS = {"function_call_output", "custom_tool_call_output"}
+BLOB_PREFIX = "__nexus_blob__:"
+BLOB_MIN_BYTES = 4096
 
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def externalize_tool_media(item: dict) -> tuple[dict, list[tuple[str, str]]]:
+    """Replace large inline media URLs in a tool output with content-addressed blob refs."""
+    output = item.get("output")
+    if not isinstance(output, list):
+        return item, []
+    blobs: list[tuple[str, str]] = []
+    changed = False
+    new_output = []
+    for block in output:
+        if not isinstance(block, dict):
+            new_output.append(block)
+            continue
+        updated = None
+        for key in ("image_url", "audio_url"):
+            value = block.get(key)
+            if (
+                isinstance(value, str)
+                and len(value) >= BLOB_MIN_BYTES
+                and not value.startswith(BLOB_PREFIX)
+            ):
+                digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+                blobs.append((digest, value))
+                updated = {**(updated or block), key: f"{BLOB_PREFIX}{digest}"}
+        if updated is not None:
+            changed = True
+            new_output.append(updated)
+        else:
+            new_output.append(block)
+    if not changed:
+        return item, []
+    return {**item, "output": new_output}, blobs
+
+
+def _materialize_tool_media(item: dict, lookup) -> dict:
+    output = item.get("output")
+    if not isinstance(output, list):
+        return item
+    changed = False
+    new_output = []
+    for block in output:
+        if not isinstance(block, dict):
+            new_output.append(block)
+            continue
+        updated = None
+        for key in ("image_url", "audio_url"):
+            value = block.get(key)
+            if isinstance(value, str) and value.startswith(BLOB_PREFIX):
+                digest = value.removeprefix(BLOB_PREFIX)
+                body = lookup(digest)
+                if body is not None:
+                    updated = {**(updated or block), key: body}
+        if updated is not None:
+            changed = True
+            new_output.append(updated)
+        else:
+            new_output.append(block)
+    if not changed:
+        return item
+    return {**item, "output": new_output}
 
 
 def is_tool_output(item):
@@ -130,6 +194,9 @@ class ToolContext:
                     item TEXT NOT NULL, original TEXT, projected TEXT, turn_id TEXT,
                     refetch INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token,call_id)
                 );
+                CREATE TABLE IF NOT EXISTS tool_context_blobs (
+                    hash TEXT PRIMARY KEY, body TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS tool_context_ordinal ON tool_context_calls(token,ordinal);
                 CREATE INDEX IF NOT EXISTS tool_context_pending
                     ON tool_context_calls(token,call_id) WHERE original IS NULL;
@@ -167,6 +234,39 @@ class ToolContext:
                     "SELECT machine, thread FROM tool_context_threads WHERE thread IS NOT NULL"
                 )
             }
+            self._known_blobs = {
+                row[0] for row in self.db.execute("SELECT hash FROM tool_context_blobs")
+            }
+
+    def _encode_original(self, item: dict) -> tuple[str, list[tuple[str, str]]]:
+        compact, blobs = externalize_tool_media(item)
+        return encode(compact), blobs
+
+    def _decode_original(self, raw: str, conn=None) -> dict:
+        item = json.loads(raw)
+        if BLOB_PREFIX not in raw:
+            return item
+        db = conn or self.db
+        cache: dict[str, str | None] = {}
+
+        def lookup(digest: str) -> str | None:
+            if digest not in cache:
+                row = db.execute(
+                    "SELECT body FROM tool_context_blobs WHERE hash=?", (digest,)
+                ).fetchone()
+                cache[digest] = row["body"] if row else None
+            return cache[digest]
+
+        return _materialize_tool_media(item, lookup)
+
+    def _projected_item(self, row, conn=None) -> dict | None:
+        if row["projected"]:
+            return self._decode_original(row["projected"], conn)
+        if row["original"]:
+            return format_tool_output(
+                self._decode_original(row["original"], conn), f"r{row['ordinal']}"
+            )
+        return None
 
     async def close(self):
         await asyncio.gather(*(socket.close() for socket in self.response_sockets.values()))
@@ -655,6 +755,7 @@ class ToolContext:
                 [(token, call_id) for call_id in refetch_ids],
             )
         output_updates = []
+        blob_updates: dict[str, str] = {}
         for index, item in enumerate(items):
             if not is_tool_output(item):
                 continue
@@ -664,14 +765,22 @@ class ToolContext:
             sid = f"r{row['ordinal']}"
             if row["original"] is None:
                 marked = format_tool_output(item, sid)
-                orig_enc = encode(item)
-                proj_enc = encode(marked)
+                orig_enc, blobs = self._encode_original(item)
+                for digest, body in blobs:
+                    if digest not in self._known_blobs:
+                        blob_updates[digest] = body
                 row["original"] = orig_enc
-                row["projected"] = proj_enc
-                output_updates.append((orig_enc, proj_enc, token, item["call_id"]))
+                row["projected"] = None
+                output_updates.append((orig_enc, None, token, item["call_id"]))
                 items[index] = marked
             else:
-                items[index] = json.loads(row["projected"])
+                items[index] = self._projected_item(row, self.db)
+        if blob_updates:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO tool_context_blobs(hash, body) VALUES (?, ?)",
+                list(blob_updates.items()),
+            )
+            self._known_blobs.update(blob_updates)
         if output_updates:
             self.db.executemany(
                 "UPDATE tool_context_calls SET original=?,projected=? WHERE token=? AND call_id=?",
@@ -718,7 +827,7 @@ class ToolContext:
             ).fetchone()
         if not row:
             raise NexusError("找不到这条工具返回的原文")
-        original = json.loads(row["original"])
+        original = self._decode_original(row["original"], self.db)
         raw = text_body(original)
         whole = all(arguments.get(key) is None for key in ("start", "end")) and not arguments.get(
             "anchors"
@@ -791,8 +900,11 @@ class ToolContext:
 
     def context_item(self, machine, thread, item):
         if is_tool_output(item) and (state := self.thread(machine, thread)):
-            if (row := self.find_call(state["token"], item["call_id"])) and row["projected"]:
-                return json.loads(row["projected"])
+            if (row := self.find_call(state["token"], item["call_id"])) and (
+                row["projected"] or row["original"]
+            ):
+                with self.database.reader() as conn:
+                    return self._projected_item(row, conn)
         return item
 
     def start_request(self, state, turn_id, kind, model, body_bytes, encoded_bytes, encoding):

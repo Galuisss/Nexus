@@ -978,3 +978,61 @@ class ToolContextStreamingTests(unittest.IsolatedAsyncioTestCase):
         await self.context.upstream_changed(self.state, "old-turn", {"statusCode": 502})
         self.assertEqual(sessions.retrying_turns, {})
         self.assertFalse(self.context.service.events.history)
+
+    async def test_tool_context_deduplicates_media_blobs_and_omits_duplicate_projected(self):
+        image_url = "data:image/png;base64," + ("A" * 8192)
+        call = {"type": "custom_tool_call", "call_id": "call-img", "name": "render", "input": "{}"}
+        output = {
+            "type": "custom_tool_call_output",
+            "call_id": "call-img",
+            "output": [
+                {"type": "input_text", "text": "rendered"},
+                {"type": "input_image", "image_url": image_url},
+            ],
+        }
+        items = [call, output]
+        first = self.context.prepare_input(
+            self.context.by_token(self.state["token"]), {"input": items}, "turn-1"
+        )
+        second = self.context.prepare_input(
+            self.context.by_token(self.state["token"]), {"input": items}, "turn-2"
+        )
+        self.assertEqual(first["input"][1], second["input"][1])
+        self.assertEqual(first["input"][1]["output"][0]["text"], "Tool output (source: r1):\n")
+        self.assertEqual(first["input"][1]["output"][2]["image_url"], image_url)
+
+        # Forked child inherits the call without duplicating the image blob.
+        child = self.context.create(
+            "local",
+            {"upstream": "https://upstream.example"},
+            parent=self.state["token"],
+            thread="child",
+        )
+        child_prepared = self.context.prepare_input(child, {"input": items}, "turn-c")
+        self.assertEqual(child_prepared["input"][1], first["input"][1])
+
+        with self.database.lock:
+            blob_count = self.database.connection.execute(
+                "SELECT COUNT(*) FROM tool_context_blobs"
+            ).fetchone()[0]
+            rows = self.database.connection.execute(
+                "SELECT original, projected FROM tool_context_calls"
+            ).fetchall()
+        self.assertEqual(blob_count, 1)
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIsNone(row["projected"])
+            self.assertLess(len(row["original"]), 512)
+
+        projected = self.context.context_item("local", "t", output)
+        self.assertEqual(projected, first["input"][1])
+        read_back = await self.context.read_original(
+            "local",
+            {
+                "threadId": "t",
+                "turnId": "turn-2",
+                "callId": "read-1",
+                "arguments": {"source_id": "r1"},
+            },
+        )
+        self.assertEqual(read_back["contentItems"][1]["imageUrl"], image_url)

@@ -1,9 +1,13 @@
 """Responses WebSocket continuation across tool-output projections."""
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
+import tempfile
 from contextlib import AsyncExitStack, aclosing
+from pathlib import Path
 from time import monotonic
 
 import anyio
@@ -14,7 +18,7 @@ from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.protocol import State
 
 from .errors import NexusError
-from .tool_context import UpstreamStreamingResponse, encode
+from .tool_context import UpstreamStreamingResponse, encode, is_passthrough_meta
 
 logger = logging.getLogger(__name__)
 RESPONSE_TERMINAL_EVENTS = {"response.completed", "response.failed", "response.incomplete"}
@@ -23,6 +27,7 @@ TRANSPORT_ERRORS = (OSError, TimeoutError, WebSocketException)
 INTERRUPT_TIMEOUT = 10
 POST_ERROR_TIMEOUT = 5
 MAX_CONNECTION_AGE = 45 * 60
+REPLAY_SPOOL_BYTES = 2 * 1024 * 1024
 HOP_HEADERS = {
     "host",
     "connection",
@@ -57,6 +62,86 @@ def continuation_item(item):
         if not item.get("content"):
             item.pop("content", None)
     return item
+
+
+def _value_digest(value) -> bytes:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.blake2b(encoded, digest_size=16).digest()
+
+
+def _continuation_digest(item: dict) -> tuple[str | None, bytes]:
+    normalized = continuation_item(item)
+    return normalized.get("type"), _value_digest(normalized)
+
+
+class _ReplayHistory:
+    """Store raw websocket replay input, spooling large histories to disk."""
+
+    def __init__(self, directory: Path | None = None):
+        self._directory = directory
+        self._items: list[dict] | None = []
+        self._size = 0
+        self._file = None
+
+    def _spool(self) -> None:
+        if self._file is not None:
+            return
+        if self._directory is not None:
+            self._directory.mkdir(parents=True, exist_ok=True)
+        self._file = tempfile.TemporaryFile(
+            mode="w+b",
+            dir=str(self._directory) if self._directory is not None else None,
+            prefix="nexus-replay-",
+            suffix=".jsonl",
+        )
+        for item in self._items or ():
+            self._file.write((encode(item) + "\n").encode("utf-8"))
+        self._items = None
+
+    def replace(self, items: list[dict]) -> None:
+        self.close()
+        self._items = []
+        self._size = 0
+        self.extend(items)
+
+    def extend(self, items: list[dict]) -> None:
+        if not items:
+            return
+        if self._file is not None:
+            for item in items:
+                line = (encode(item) + "\n").encode("utf-8")
+                self._file.write(line)
+                self._size += len(line)
+            return
+        assert self._items is not None
+        encoded_lines = [(encode(item) + "\n").encode("utf-8") for item in items]
+        added = sum(len(line) for line in encoded_lines)
+        if self._size + added > REPLAY_SPOOL_BYTES:
+            self._spool()
+            for line in encoded_lines:
+                self._file.write(line)
+            self._size += added
+            return
+        self._items.extend(items)
+        self._size += added
+
+    def load(self) -> list[dict]:
+        if self._file is None:
+            return list(self._items or ())
+        self._file.flush()
+        self._file.seek(0)
+        loaded = [json.loads(line) for line in self._file if line.strip()]
+        self._file.seek(0, os.SEEK_END)
+        return loaded
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        self._items = []
+        self._size = 0
 
 
 class ResponsesSocket:
@@ -182,7 +267,17 @@ class ResponsesSocket:
                 )
                 await self.close()
 
-    async def stream(self, state, payload, turn_id, kind="responses"):
+    async def stream(
+        self,
+        state,
+        payload,
+        turn_id,
+        kind="responses",
+        *,
+        incremental_from=None,
+        full_input_loader=None,
+    ):
+        rotated = False
         if self.socket is None or self.socket.state != State.OPEN or self.expired():
             if self.expired():
                 logger.info(
@@ -193,8 +288,9 @@ class ResponsesSocket:
                 )
             await self.close()
             await self.open()
-        properties = {
-            k: v
+            rotated = True
+        property_digests = {
+            k: _value_digest(v)
             for k, v in payload.items()
             if k
             not in {
@@ -206,44 +302,74 @@ class ResponsesSocket:
                 "stream",
             }
         }
-        full_request = {**payload, "type": "response.create"}
-        full_request.pop("stream", None)
-        full_request.pop("previous_response_id", None)
-        request = full_request
+        model = payload.get("model")
+        full_template = {**payload, "type": "response.create"}
+        full_template.pop("stream", None)
+        full_template.pop("previous_response_id", None)
         previous = self.previous
-        baseline = [continuation_item(item) for item in payload["input"]]
-        if (
-            previous
-            and previous["token"] == state["token"]
-            and previous["properties"] == properties
-            and baseline[: len(previous["input"])] == previous["input"]
-        ):
-            request = {
-                **full_request,
-                "previous_response_id": previous["id"],
-                "input": payload["input"][len(previous["input"]) :],
-            }
-        elif previous:
-            changed = properties.keys() | previous["properties"].keys()
-            changed = [k for k in changed if properties.get(k) != previous["properties"].get(k)]
-            if changed:
-                logger.info("Responses baseline %s: settings %s", state["thread"], changed)
+        if incremental_from is not None:
+            if (
+                not rotated
+                and previous
+                and previous["id"] == incremental_from
+                and previous["token"] == state["token"]
+                and previous["properties"] == property_digests
+            ):
+                delta_items = payload["input"]
+                baseline_digests = previous["input"] + [
+                    _continuation_digest(item) for item in delta_items
+                ]
+                request = {
+                    **full_template,
+                    "previous_response_id": previous["id"],
+                    "input": delta_items,
+                }
+                full_request = None
             else:
-                for index, (old, new) in enumerate(zip(previous["input"], baseline)):
-                    if old != new:
-                        keys = [k for k in old.keys() | new.keys() if old.get(k) != new.get(k)]
-                        logger.info(
-                            "Responses baseline %s: item %d %s fields %s",
-                            state["thread"],
-                            index,
-                            old.get("type"),
-                            keys,
-                        )
-                        break
+                full_input = full_input_loader()
+                baseline_digests = [_continuation_digest(item) for item in full_input]
+                full_request = {**full_template, "input": full_input}
+                request = full_request
+        else:
+            full_request = full_template
+            request = full_request
+            baseline_digests = [_continuation_digest(item) for item in payload["input"]]
+            if (
+                previous
+                and previous["token"] == state["token"]
+                and previous["properties"] == property_digests
+                and len(baseline_digests) >= len(previous["input"])
+                and baseline_digests[: len(previous["input"])] == previous["input"]
+            ):
+                request = {
+                    **full_request,
+                    "previous_response_id": previous["id"],
+                    "input": payload["input"][len(previous["input"]) :],
+                }
+            elif previous:
+                changed = property_digests.keys() | previous["properties"].keys()
+                changed = [
+                    k for k in changed if property_digests.get(k) != previous["properties"].get(k)
+                ]
+                if changed:
+                    logger.info("Responses baseline %s: settings %s", state["thread"], changed)
+                else:
+                    for index, (old, new) in enumerate(zip(previous["input"], baseline_digests)):
+                        if old != new:
+                            logger.info(
+                                "Responses baseline %s: item %d %s changed",
+                                state["thread"],
+                                index,
+                                old[0],
+                            )
+                            break
+        payload = None
         self.previous = None
         # Retry a rejected continuation on a fresh connection with the full input.
         for attempt in range(2):
             body = encode(request)
+            body_size = len(body.encode("utf-8"))
+            has_previous_response_id = bool(request.get("previous_response_id"))
             completed = False
             reset_socket = False
             seen_error = False
@@ -255,9 +381,9 @@ class ResponsesSocket:
                 state,
                 turn_id,
                 kind + ".websocket",
-                payload.get("model"),
-                len(body.encode()),
-                len(body.encode()),
+                model,
+                body_size,
+                body_size,
             ) as record:
 
                 def observe(event):
@@ -279,8 +405,9 @@ class ResponsesSocket:
                             self.previous = {
                                 "id": response["id"],
                                 "token": state["token"],
-                                "properties": properties,
-                                "input": baseline + [continuation_item(item) for item in output],
+                                "properties": property_digests,
+                                "input": baseline_digests
+                                + [_continuation_digest(item) for item in output],
                             }
                     if event_type in TERMINAL_EVENTS:
                         if response_boundary(event):
@@ -305,6 +432,7 @@ class ResponsesSocket:
 
                 try:
                     await self.socket.send(body)
+                    body = None
                     while True:
                         timeout = POST_ERROR_TIMEOUT if seen_error else 600
                         try:
@@ -333,7 +461,7 @@ class ResponsesSocket:
                             and (
                                 (
                                     error_code == "previous_response_not_found"
-                                    and request.get("previous_response_id")
+                                    and has_previous_response_id
                                 )
                                 or error_code == "websocket_connection_limit_reached"
                             )
@@ -346,6 +474,12 @@ class ResponsesSocket:
                                 turn_id,
                                 error_code,
                             )
+                            if full_request is None and full_input_loader is not None:
+                                full_input = full_input_loader()
+                                baseline_digests = [
+                                    _continuation_digest(item) for item in full_input
+                                ]
+                                full_request = {**full_template, "input": full_input}
                             request = full_request
                             completed = True
                             break
@@ -360,7 +494,11 @@ class ResponsesSocket:
                                 completed = True
                             else:
                                 seen_error = True
-                        emitted_event = True
+                        if not emitted_event:
+                            emitted_event = True
+                            request = None
+                            full_request = None
+                            full_template = None
                         yield event
                         if completed:
                             return
@@ -485,9 +623,13 @@ async def proxy_http(context, request, state, payload, url, turn_id, route=None)
             records.enqueue_items(state["machine"], prepared["input"])
         else:
             await context.database.run(records.record_items, state["machine"], prepared["input"])
+        prepared_model = prepared.get("model")
         events = await cleanup.enter_async_context(
             aclosing(connection.stream(state, prepared, turn_id))
         )
+        payload = None
+        enriched = None
+        prepared = None
         try:
             first = await context.while_connected(request, anext(events))
         except TRANSPORT_ERRORS as error:
@@ -504,9 +646,9 @@ async def proxy_http(context, request, state, payload, url, turn_id, route=None)
         async def observe(event):
             await context.observe_event(state, event, turn_id)
             if event["type"] == "response.created":
-                if model := prepared.get("model"):
+                if prepared_model:
                     await context.service.sessions.remember_model(
-                        (state["machine"], state["thread"]), model
+                        (state["machine"], state["thread"]), prepared_model
                     )
                 await context.upstream_changed(state, turn_id)
 
@@ -592,8 +734,12 @@ async def proxy_websocket(context, websocket, token, path):
             else:
                 await queue.put(payload)
 
+    db_path = getattr(getattr(context, "database", None), "path", None)
+    spool_dir = Path(db_path).parent / "tmp" if db_path is not None else None
+    raw_history = _ReplayHistory(spool_dir)
+
     async def serve():
-        raw_input, response_id = [], None
+        response_id = None
         while True:
             payload = await queue.get()
             if payload.get("type") != "response.create":
@@ -608,6 +754,7 @@ async def proxy_websocket(context, websocket, token, path):
                     }
                 )
                 continue
+            incoming_delta = None
             if payload.get("previous_response_id"):
                 if payload["previous_response_id"] != response_id:
                     await websocket.send_json(
@@ -621,7 +768,7 @@ async def proxy_websocket(context, websocket, token, path):
                         }
                     )
                     continue
-                payload = {**payload, "input": raw_input + payload.get("input", [])}
+                incoming_delta = payload.get("input", [])
             if hasattr(context, "prepare_payload"):
                 state, turn_id = await context.database.run(
                     context.request_state, route, meta, payload, websocket.headers
@@ -630,7 +777,12 @@ async def proxy_websocket(context, websocket, token, path):
                 state, turn_id = await context.database.run(
                     context.request_state, route, meta, payload
                 )
-            raw = payload.get("input", [])
+            passthrough_delta = incoming_delta is not None and is_passthrough_meta(
+                state.get("meta")
+            )
+            if incoming_delta is not None and not passthrough_delta:
+                payload = {**payload, "input": raw_history.load() + incoming_delta}
+            raw = None if incoming_delta is not None else payload.get("input", [])
             try:
                 async with context.serving_locks[state["token"]]:
                     if hasattr(context, "prepare_payload"):
@@ -654,17 +806,29 @@ async def proxy_websocket(context, websocket, token, path):
                         await context.database.run(
                             records.record_items, state["machine"], prepared["input"]
                         )
+                prepared_model = prepared.get("model")
+                stream_kwargs = {}
+                if passthrough_delta:
+                    delta_ref = incoming_delta
+                    stream_kwargs = {
+                        "incremental_from": response_id,
+                        "full_input_loader": lambda: raw_history.load() + delta_ref,
+                    }
+                payload = None
                 outputs = {}
                 response_started = False
                 response_ended = False
-                async with aclosing(connection.stream(state, prepared, turn_id)) as events:
+                async with aclosing(
+                    connection.stream(state, prepared, turn_id, **stream_kwargs)
+                ) as events:
+                    prepared = None
                     async for event in events:
                         await context.observe_event(state, event, turn_id)
                         if event["type"] == "response.created":
                             response_started = True
-                            if model := prepared.get("model"):
+                            if prepared_model:
                                 await context.service.sessions.remember_model(
-                                    (state["machine"], state["thread"]), model
+                                    (state["machine"], state["thread"]), prepared_model
                                 )
                             await context.upstream_changed(state, turn_id)
                         if event["type"] in RESPONSE_TERMINAL_EVENTS:
@@ -676,8 +840,14 @@ async def proxy_websocket(context, websocket, token, path):
                             output = [outputs[i] for i in sorted(outputs)] or event["response"].get(
                                 "output", []
                             )
-                            raw_input = raw + output
+                            if incoming_delta is not None:
+                                raw_history.extend(incoming_delta + output)
+                            else:
+                                raw_history.replace((raw or []) + output)
                         await websocket.send_json(event)
+                outputs = None
+                raw = None
+                incoming_delta = None
                 if response_started and not response_ended:
                     break
             except TRANSPORT_ERRORS as error:
@@ -712,4 +882,5 @@ async def proxy_websocket(context, websocket, token, path):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        raw_history.close()
         await connection.close()

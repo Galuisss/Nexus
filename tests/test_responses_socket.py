@@ -840,3 +840,193 @@ class ResponsesInterruptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second_requests[0]["input"], first_turn)
         observed_types = [call.args[1]["type"] for call in context.observe_event.await_args_list]
         self.assertNotIn("error", observed_types)
+
+    async def test_passthrough_websocket_spools_large_history_and_rotates_cleanly(self):
+        import tempfile
+        from pathlib import Path
+
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        first_upstream, second_upstream = asyncio.Queue(), asyncio.Queue()
+        first_requests, second_requests = [], []
+        now = 100.0
+
+        async def send_first(body):
+            payload = json.loads(body)
+            first_requests.append(payload)
+            rid = f"resp-{len(first_requests)}"
+            await first_upstream.put(
+                json.dumps({"type": "response.created", "response": {"id": rid}})
+            )
+            await first_upstream.put(
+                json.dumps(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": rid,
+                            "output": [
+                                {"role": "assistant", "content": f"out-{len(first_requests)}"}
+                            ],
+                        },
+                    }
+                )
+            )
+
+        async def send_second(body):
+            payload = json.loads(body)
+            second_requests.append(payload)
+            rid = f"rot-{len(second_requests)}"
+            await second_upstream.put(
+                json.dumps({"type": "response.created", "response": {"id": rid}})
+            )
+            await second_upstream.put(
+                json.dumps({"type": "response.completed", "response": {"id": rid, "output": []}})
+            )
+
+        first_socket = SimpleNamespace(
+            send=AsyncMock(side_effect=send_first),
+            recv=first_upstream.get,
+            close=AsyncMock(),
+            state=State.OPEN,
+            response=SimpleNamespace(headers=Headers()),
+        )
+        second_socket = SimpleNamespace(
+            send=AsyncMock(side_effect=send_second),
+            recv=second_upstream.get,
+            close=AsyncMock(),
+            state=State.OPEN,
+            response=SimpleNamespace(headers=Headers()),
+        )
+
+        @asynccontextmanager
+        async def track_request(*args):
+            yield {"status_code": None, "error": None}
+
+        async def run(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = {
+                "token": "token",
+                "machine": "local",
+                "thread": "thread",
+                "meta": json.dumps({"mode": "passthrough"}),
+            }
+            prepare_inputs = []
+
+            def prepare_input(s, payload, turn):
+                prepare_inputs.append(payload["input"])
+                return payload
+
+            context = SimpleNamespace(
+                database=SimpleNamespace(run=run, path=Path(tmpdir) / "search.sqlite"),
+                proxy_route=AsyncMock(
+                    return_value=(
+                        state,
+                        {"mode": "passthrough"},
+                        "responses",
+                        "https://example/responses",
+                    )
+                ),
+                request_state=Mock(return_value=(state, "turn")),
+                serving_locks=defaultdict(asyncio.Lock),
+                prepare_input=prepare_input,
+                observe_event=AsyncMock(),
+                upstream_changed=AsyncMock(),
+                track_request=track_request,
+                service=SimpleNamespace(
+                    context_records=SimpleNamespace(record_items=Mock()),
+                    sessions=SimpleNamespace(remember_model=AsyncMock()),
+                ),
+            )
+            websocket = WebSocket(
+                {"type": "websocket", "path": "/responses", "headers": [], "query_string": b""},
+                receive=incoming.get,
+                send=outgoing.put,
+            )
+
+            async def receive_event():
+                message = await asyncio.wait_for(outgoing.get(), 1)
+                self.assertEqual(message["type"], "websocket.send")
+                return json.loads(message["text"])
+
+            with (
+                patch("nexus.responses_socket.REPLAY_SPOOL_BYTES", 128),
+                patch("nexus.responses_socket.MAX_CONNECTION_AGE", 60),
+                patch("nexus.responses_socket.monotonic", side_effect=lambda: now),
+                patch(
+                    "nexus.responses_socket.connect",
+                    AsyncMock(side_effect=[first_socket, second_socket]),
+                ),
+            ):
+                task = asyncio.create_task(
+                    proxy_websocket(context, websocket, "token", "responses")
+                )
+                await incoming.put({"type": "websocket.connect"})
+                try:
+                    self.assertEqual(
+                        (await asyncio.wait_for(outgoing.get(), 1))["type"], "websocket.accept"
+                    )
+                    turn1 = [{"role": "user", "content": "X" * 512}]
+                    await incoming.put(
+                        {
+                            "type": "websocket.receive",
+                            "text": json.dumps(
+                                {"type": "response.create", "model": "test", "input": turn1}
+                            ),
+                        }
+                    )
+                    self.assertEqual((await receive_event())["type"], "response.created")
+                    self.assertEqual((await receive_event())["type"], "response.completed")
+
+                    # Turn 2: passthrough delta path passes only the delta, not the full history.
+                    turn2 = [{"role": "user", "content": "delta-2"}]
+                    await incoming.put(
+                        {
+                            "type": "websocket.receive",
+                            "text": json.dumps(
+                                {
+                                    "type": "response.create",
+                                    "model": "test",
+                                    "previous_response_id": "resp-1",
+                                    "input": turn2,
+                                }
+                            ),
+                        }
+                    )
+                    self.assertEqual((await receive_event())["type"], "response.created")
+                    self.assertEqual((await receive_event())["type"], "response.completed")
+
+                    # Turn 3: trigger rotation; full spooled history must be reloaded and replayed.
+                    now = 161.0
+                    turn3 = [{"role": "user", "content": "delta-3"}]
+                    await incoming.put(
+                        {
+                            "type": "websocket.receive",
+                            "text": json.dumps(
+                                {
+                                    "type": "response.create",
+                                    "model": "test",
+                                    "previous_response_id": "resp-2",
+                                    "input": turn3,
+                                }
+                            ),
+                        }
+                    )
+                    self.assertEqual((await receive_event())["type"], "response.created")
+                    self.assertEqual((await receive_event())["type"], "response.completed")
+                finally:
+                    await incoming.put({"type": "websocket.disconnect", "code": 1000})
+                    await asyncio.wait_for(task, 1)
+
+            self.assertEqual(prepare_inputs, [turn1, turn2, turn3])
+            self.assertEqual(first_requests[1]["previous_response_id"], "resp-1")
+            self.assertEqual(first_requests[1]["input"], turn2)
+            self.assertNotIn("previous_response_id", second_requests[0])
+            self.assertEqual(
+                second_requests[0]["input"],
+                turn1
+                + [{"role": "assistant", "content": "out-1"}]
+                + turn2
+                + [{"role": "assistant", "content": "out-2"}]
+                + turn3,
+            )

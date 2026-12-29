@@ -11,9 +11,65 @@ from collections import OrderedDict
 logger = logging.getLogger(__name__)
 BLOB_ITEM_TYPES = {"additional_tools", "tool_search_output"}
 BLOB_MARKER = "__nexus_tools_blob__"
+MEDIA_HEADER_BASE64_CHARS = 48
 SEEN_LIMIT = 65536
 BATCH_DELAY = 0.05
 BATCH_SIZE = 256
+
+
+def _compact_data_url(url: str) -> str:
+    if not url.startswith(("data:image/", "data:audio/")):
+        return url
+    header, sep, data = url.partition(",")
+    if not sep or ";base64" not in header or len(data) <= MEDIA_HEADER_BASE64_CHARS:
+        return url
+    return f"{header},{data[:MEDIA_HEADER_BASE64_CHARS]}"
+
+
+def _compact_media_part(part):
+    if not isinstance(part, dict):
+        return part
+    updated = None
+    image_url = part.get("image_url")
+    if isinstance(image_url, str):
+        compacted = _compact_data_url(image_url)
+        if compacted is not image_url:
+            updated = {**part, "image_url": compacted}
+    elif isinstance(image_url, dict) and isinstance(image_url.get("url"), str):
+        compacted = _compact_data_url(image_url["url"])
+        if compacted is not image_url["url"]:
+            updated = {**part, "image_url": {**image_url, "url": compacted}}
+    audio_url = part.get("audio_url")
+    if isinstance(audio_url, str):
+        compacted = _compact_data_url(audio_url)
+        if compacted is not audio_url:
+            updated = {**(updated or part), "audio_url": compacted}
+    return updated if updated is not None else part
+
+
+def strip_media_payloads(item: dict) -> dict:
+    """Drop inline base64 media bodies while keeping headers needed for token accounting."""
+    if not isinstance(item, dict):
+        return item
+    updated = None
+    if item.get("type") == "image_generation_call":
+        result = item.get("result")
+        if isinstance(result, str) and len(result) > 64:
+            updated = {**item, "result": result[:32]}
+    for field in ("content", "output"):
+        parts = item.get(field)
+        if not isinstance(parts, list):
+            continue
+        changed = False
+        compacted_parts = []
+        for part in parts:
+            compacted = _compact_media_part(part)
+            if compacted is not part:
+                changed = True
+            compacted_parts.append(compacted)
+        if changed:
+            updated = {**(updated or item), field: compacted_parts}
+    return updated if updated is not None else item
 
 
 def tool_key(item):
@@ -23,6 +79,7 @@ def tool_key(item):
 
 
 def _encode_item(item: dict) -> tuple[str, tuple[str, str] | None]:
+    item = strip_media_payloads(item)
     if item.get("type") in BLOB_ITEM_TYPES and "tools" in item:
         tools_json = json.dumps(item["tools"], ensure_ascii=False, separators=(",", ":"))
         digest = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()[:32]
@@ -228,14 +285,14 @@ class ContextRecords:
 
     def enqueue_item(self, machine: str, item: dict) -> None:
         if item and item.get("id"):
-            self._pending_items.append((machine, item))
+            self._pending_items.append((machine, strip_media_payloads(item)))
             self._schedule_flush()
 
     def enqueue_items(self, machine: str, items: list[dict]) -> None:
         added = False
         for item in items:
             if item and item.get("id"):
-                self._pending_items.append((machine, item))
+                self._pending_items.append((machine, strip_media_payloads(item)))
                 added = True
         if added:
             self._schedule_flush()
