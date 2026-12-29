@@ -79,7 +79,7 @@ ExecStart=:{exec_start}
 Environment={_unit_quote("PATH=" + os.environ.get("PATH", os.defpath))}
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile={str(environment_file).replace("%", "%%")}
-Restart=on-failure
+Restart=always
 RestartSec=5
 TimeoutStopSec=45
 KillMode=process
