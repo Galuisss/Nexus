@@ -97,7 +97,7 @@ def create_mcp_server(url: str | None = None, *, agy_callers=None) -> MCPServer:
             "interrupt_turn and background task termination are separate operations. "
             "fork_thread accepts turn boundaries or turn_id with last_item_id for an assistant-message boundary. "
             "Forking a side conversation creates another side conversation under the same main thread. "
-            "regenerate_message replaces an assistant message and later history, retaining its earlier context. "
+            "regenerate_message restarts the containing turn on Antigravity and the selected response on Codex. "
             "regenerate_turn restarts an entire turn with its original user inputs and attachments. "
             "edit_message replaces a user message and subsequent history in the same thread. "
             "Pending native approval and question requests are answered with respond_request."
@@ -641,7 +641,7 @@ def create_mcp_server(url: str | None = None, *, agy_callers=None) -> MCPServer:
     ) -> dict[str, Any]:
         """Replace a historical user message and continue from that message.
 
-        Stops the active turn and removes the selected message and subsequent history. Earlier
+        Stops the active turn and replaces the selected message and subsequent history. Earlier
         same-turn context and the message's attachments are retained. Optional attachments add native
         image or other non-text inputs. Files keep their current state.
         """
@@ -666,8 +666,8 @@ def create_mcp_server(url: str | None = None, *, agy_callers=None) -> MCPServer:
     ) -> dict[str, Any]:
         """Regenerate an assistant message in the same conversation.
 
-        Retains all earlier messages, reasoning and tool records, including those in the same
-        turn. Removes the selected message and later history, then continues with empty input.
+        Codex retains earlier reasoning and tool records in the same turn.
+        Antigravity restarts the turn with its original user input and attachments.
         """
         return await api.request(
             "POST",

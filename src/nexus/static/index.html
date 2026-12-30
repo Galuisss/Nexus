@@ -72,6 +72,7 @@
                   <button data-thread-action="groups"><span data-icon="messages"></span><span data-i18n="所在群聊">所在群聊</span></button>
                   <hr>
                 </div>
+                <button data-thread-action="fork"><span data-icon="git-fork"></span><span data-i18n="从最新位置分叉">从最新位置分叉</span></button>
                 <button data-thread-action="rename"><span data-icon="pencil"></span><span data-i18n="重命名">重命名</span></button>
                 <button data-thread-action="copy-id"><span data-icon="copy"></span><span data-i18n="复制会话 ID">复制会话 ID</span></button>
                 <button data-thread-action="developer-inputs" aria-controls="developer-pane" aria-expanded="false"><span data-icon="file-code"></span><span data-i18n="Developer 输入">Developer 输入</span></button>
@@ -151,6 +152,7 @@
               <div class="composer-model"><select id="side-model" aria-label="侧聊模型" data-i18n-aria-label="侧聊模型"><option value="" data-i18n="模型">模型</option></select></div>
               <div class="composer-effort"><select id="side-effort" aria-label="侧聊推理强度" data-i18n-aria-label="侧聊推理强度"><option value="" data-i18n="推理强度">推理强度</option></select></div>
             </div>
+            <div class="composer-mode" hidden><select id="side-agy-mode" aria-label="执行模式" data-i18n-aria-label="执行模式"></select></div>
             <button type="button" id="side-goal" class="composer-toggle" aria-label="设置目标"><span data-icon="target"></span><span data-i18n="目标">目标</span></button>
             <button type="button" id="side-options" class="icon-button composer-options" popovertarget="side-options-menu" aria-haspopup="menu" aria-label="更多会话设置" data-tooltip="更多会话设置" data-icon="ellipsis" data-i18n-aria-label="更多会话设置" data-i18n-data-tooltip="更多会话设置"></button>
                 <button type="button" id="side-fast" class="composer-fast" aria-pressed="false" hidden><span data-icon="zap"></span><span class="speed-label">Fast</span></button>

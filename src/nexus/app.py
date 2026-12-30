@@ -26,6 +26,7 @@ from starlette.background import BackgroundTask
 from . import __version__
 from .access import EntryAccessMiddleware, entry_security
 from .acp import is_agy
+from .agy_agents import update_running
 from .assets import FrontendAssets
 from .commands import CommandRequest, ScreenshotRequest
 from .context_usage import context_usage
@@ -726,12 +727,16 @@ def create_app(
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/agents")
     async def thread_agents(machine_id: str, thread_id: str):
         return JSONResponse(
-            await service.agent_limits.list_agents(machine_id, thread_id),
+            await service.agy.host(machine_id).agents(thread_id)
+            if is_agy(thread_id)
+            else await service.agent_limits.list_agents(machine_id, thread_id),
             headers={"Cache-Control": "no-store"},
         )
 
     @app.patch("/api/machines/{machine_id}/threads/{thread_id}/agents/settings")
     async def subagent_settings(machine_id: str, thread_id: str, body: dict = Body(...)):
+        if is_agy(thread_id):
+            return await update_running(service.agy.host(machine_id), thread_id, body)
         return await service.agent_limits.update_subagent_settings(machine_id, thread_id, body)
 
     @app.post("/api/machines/{machine_id}/threads/{thread_id}/agent-control/hook")
@@ -827,6 +832,19 @@ def create_app(
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/mcp")
     async def mcp_servers(machine_id: str, thread_id: str):
+        if is_agy(thread_id):
+            await service.agy.host(machine_id).get(thread_id)
+            tools = await mcp.list_tools()
+            return {
+                "data": [
+                    {
+                        "name": "nexus",
+                        "tools": [
+                            {"name": tool.name, "description": tool.description} for tool in tools
+                        ],
+                    }
+                ]
+            }
         return await service.rpc(machine_id, "mcpServerStatus/list", {"threadId": thread_id})
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/diff")

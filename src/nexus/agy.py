@@ -12,10 +12,13 @@ from time import monotonic, time
 from uuid import uuid4
 
 from .acp import ACP, catalog, cli, is_agy, model_parts
+from .agy_agents import agent_row, children
+from .agy_history import fork_point, replacement, retained_metadata, turn_index
 from .agy_transcript import Transcript
 from .errors import NexusError
 from .messaging import bot_id
 from .network import REVERSE_PORT
+from .sides import SIDE_POLICY
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,9 @@ class AgyHost:
         self.models = []
         self.expires = 0
         self.threads = {}
+        # A Nexus thread keeps its public address across edits. ACP events use the
+        # native session id of the currently selected revision.
+        self.routes = {}
         self.locks = defaultdict(asyncio.Lock)
         self.permissions = {}
         self.closing = False
@@ -169,7 +175,12 @@ class AgyHost:
             params["cursor"] = page["nextCursor"]
         saved = await self.service.database.run_read(self.metadata)
         summaries = []
-        retained = {"agy:" + entry["sessionId"] for entry in entries}
+        current = {meta["sessionId"]: tid for tid, meta in saved.items() if "sessionId" in meta}
+        hidden = {sid for meta in saved.values() for sid in meta.get("previousSessions", [])}
+        entries = [entry for entry in entries if entry["sessionId"] not in hidden]
+        retained = {
+            current.get(entry["sessionId"], "agy:" + entry["sessionId"]) for entry in entries
+        }
         retained.update(t.tid for t in self.threads.values() if t.client or t.task)
         removed = await self.service.database.run(
             self.service.search_index.prune, self.mid, retained, agy=True
@@ -182,7 +193,9 @@ class AgyHost:
         for entry in entries:
             if entry.get("cwd") not in self.machine.get("projects", []):
                 continue
-            tid = "agy:" + entry["sessionId"]
+            tid = current.get(entry["sessionId"], "agy:" + entry["sessionId"])
+            if saved.get(tid, {}).get("deleted"):
+                continue
             if tid not in self.threads:
                 self.threads[tid] = AgySession(self, tid, entry["cwd"], saved.get(tid, {}))
             thread = self.threads[tid]
@@ -207,8 +220,42 @@ class AgyHost:
                 recencyAt=updated,
             )
             thread.details.setdefault("createdAt", updated)
-            summaries.append(thread.summary())
+            if thread.listed:
+                summaries.append(thread.summary())
+        for tid, meta in saved.items():
+            parent = self.threads.get(meta.get("parentThreadId"))
+            if parent and tid not in self.threads:
+                self.threads[tid] = AgySession(self, tid, parent.details["cwd"], meta)
         await self.publish(summaries)
+
+    async def agents(self, tid):
+        current = await self.get(tid, load=False)
+        root = await self.get(current.parent, load=False) if current.parent else current
+        for sid, title, running in await children(self.machine, root.sid):
+            child_id = "agy:" + sid
+            if child_id not in self.threads:
+                metadata = {
+                    "parentThreadId": root.tid,
+                    "name": None if title == "(untitled)" else title,
+                }
+                child = AgySession(self, child_id, root.details["cwd"], metadata)
+                self.threads[child_id] = child
+                await child.persist()
+            child = self.threads[child_id]
+            if not child.task:
+                if child.details.get("externalRunning") and not running:
+                    child.client = None
+                    await self.service.events.publish(
+                        self.mid, "nexus/history/changed", {"threadId": child_id}
+                    )
+                child.details["externalRunning"] = running
+        members = [root, *(child for child in self.threads.values() if child.parent == root.tid)]
+        return {
+            "machineId": self.mid,
+            "rootThreadId": root.tid,
+            "currentThreadId": tid,
+            "data": [agent_row(member) for member in members],
+        }
 
     async def publish(self, summaries):
         if not summaries or self.closing:
@@ -232,13 +279,13 @@ class AgyHost:
                 await thread.load()
         return thread
 
-    def options(self, cwd, token):
+    def options(self, cwd, token, *, side=False):
         url = (
             f"http://127.0.0.1:{REVERSE_PORT}"
             if self.machine.get("transport") == "ssh"
             else self.service.nexus_url
         )
-        return {
+        options = {
             "cwd": cwd,
             "mcpServers": [
                 {
@@ -250,28 +297,65 @@ class AgyHost:
             ],
         }
 
-    async def create(self, params, source=None):
+        if side:
+            options["_meta"] = {"antigravity": {"systemPrompt": {"append": SIDE_POLICY}}}
+        return options
+
+    async def prepare(self, params, source=None, *, replace=False, side=False):
         connection = await self.connection()
         token = str(uuid4())
         cwd = params.get("cwd") or (source and source.details["cwd"])
         if not cwd:
             raise NexusError("请输入项目目录")
-        options = self.options(cwd, token)
-        if source:
+        options = self.options(cwd, token, side=side)
+        count, point = fork_point(source.transcript.turns, params) if source else (0, None)
+        if point:
+            # Antigravity accepts JetBrains' nested ACP message-fork extension.
+            options.setdefault("_meta", {})["jetbrains"] = {
+                "air": {"fork": {"version": 1, "messageId": point}}
+            }
+        if source and count:
             result = await connection.request("session/fork", sessionId=source.sid, **options)
         else:
             result = await connection.request("session/new", **options)
-        tid = "agy:" + result["sessionId"]
-        session = AgySession(self, tid, cwd, {})
-        self.threads[tid] = session
-        session.details["createdAt"] = int(time())
-        session.transcript = Transcript()
+        sid = result["sessionId"]
+        tid = source.tid if replace else "agy:" + sid
+        metadata = {}
         if source:
-            session.transcript.turns = deepcopy(source.transcript.turns)
-            session.metadata["turns"] = deepcopy(source.metadata.get("turns", {}))
-            session.details["forkedFromId"] = source.tid
-        session.bind(connection, token, result)
+            metadata["turns"] = retained_metadata(source.metadata.get("turns", {}), count)
+            if replace:
+                for field in ("name", "forkedFromId", "parentThreadId"):
+                    if field in source.metadata:
+                        metadata[field] = source.metadata[field]
+                metadata["previousSessions"] = [
+                    *source.metadata.get("previousSessions", []),
+                    source.sid,
+                ]
+                metadata["sessionId"] = sid
+            else:
+                metadata["forkedFromId"] = source.tid
+        session = AgySession(self, tid, cwd, metadata)
+        session.details["createdAt"] = source.details["createdAt"] if replace else int(time())
+        if replace:
+            session.details["name"] = source.details["name"]
+        if side:
+            session.details["threadSource"] = "nexus-side"
+        self.routes[sid] = session
+        session.transcript = Transcript()
         try:
+            if point:
+                # session/fork does not replay history. Read the native prefix before
+                # publishing it, including on older CLIs that ignore fork points.
+                session.replaying = True
+                result = await connection.request("session/load", sessionId=sid, **options)
+                session.replaying = False
+                session.transcript.finish_message()
+                prefix = session.transcript.turns
+                if len(prefix) != count or prefix[-1]["items"][-1]["id"] != point:
+                    raise NexusError("Antigravity 返回的分叉位置与所选消息不符", status_code=409)
+            elif source and count:
+                session.transcript.turns = deepcopy(source.transcript.turns)
+            session.bind(connection, token, result)
             settings = source.settings if source else params
             effort = (
                 settings.get("effort")
@@ -280,17 +364,99 @@ class AgyHost:
             )
             await session.configure({**settings, "effort": effort})
         except BaseException:
-            await session.discard()
+            session.clear_caller()
+            self.routes.pop(sid, None)
+            if not connection.reader.done():
+                await connection.request("session/close", sessionId=sid)
             raise
+        return session
+
+    async def create(self, params, source=None, *, side=False):
+        session = await self.prepare(params, source, side=side)
+        self.threads[session.tid] = session
+        session.observe()
         await session.emit("thread/started", thread=session.summary())
         await session.persist()
         if source:
             await session.index_content()
         return {"thread": session.summary(), **session.settings}
 
+    async def branch(self, tid, params, *, side=False):
+        service = self.service
+        async with service.fork_locks[self.mid], service.turn_locks[(self.mid, tid)]:
+            source = await self.get(tid)
+            saved = service.sides.saved.get(source.key)
+            if side and saved:
+                raise NexusError("请从主会话创建侧聊", status_code=409)
+            if source.task and not (
+                params.get("lastItemId") or params.get("lastTurnId") or params.get("beforeTurnId")
+            ):
+                params = {**params, "beforeTurnId": source.turn_id}
+            if not side and not saved:
+                name = await service._fork_name(self.mid, source.summary())
+                result = await self.create(params, source)
+                child = self.threads[result["thread"]["id"]]
+                await child.rename(name)
+                result["thread"]["name"] = name
+                return result
+            parent = saved["parent_thread_id"] if saved else tid
+            number = service.sides.next_number(self.mid, parent)
+            if saved:
+                boundary = saved["inherited_turn_id"]
+                context = await service.database.run_read(
+                    service.sides._read_shared_context, self.mid, tid
+                )
+            else:
+                turns = source.transcript.turns
+                context = turns[:-1] if source.task else turns
+                boundary = context[-1]["id"] if context else None
+            result = await self.create(params, source, side=True)
+            child = self.threads[result["thread"]["id"]]
+            await child.rename(f"侧聊 {number}")
+            result["thread"] = child.summary()
+            return await service.sides.record(
+                self.mid, result, parent, boundary, context or [], number
+            )
+
+    async def rewrite(self, tid, turn_id, item_id, body, *, edit=False):
+        source = await self.get(tid)
+        source.require_control()
+        if source.parent:
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
+        active = source.task
+        turns = source.transcript.turns
+        turn = turns[turn_index(turns, turn_id)]
+        updated = replacement(turn, item_id, body, edit=edit)
+        prompt = await source.prompt(updated["input"])
+        # A finishing turn needs the same lock to record its final status.
+        if active and source.task is active:
+            await source.interrupt(source.turn_id)
+            await asyncio.shield(active)
+        async with self.service.turn_locks[source.key]:
+            if source is not self.threads.get(tid) or source.task:
+                raise NexusError("会话已开始执行其他消息，请停止后重新发送", status_code=409)
+            session = await self.prepare(
+                {"beforeTurnId": turn_id},
+                source,
+                replace=True,
+                side=self.service.sides.has_side(*source.key),
+            )
+            source.clear_caller()
+            self.routes.pop(source.sid, None)
+            self.threads[tid] = session
+            session.observe()
+            await session.emit("thread/reverted")
+            await session.persist()
+            await session.index_content()
+            try:
+                await source.client.request("session/close", sessionId=source.sid)
+            except NexusError as exc:
+                logger.warning("Closing previous Antigravity revision %s: %s", source.sid, exc)
+            return await session.send(updated, prompt=prompt)
+
     async def on_message(self, client, message):
         params = message.get("params", {})
-        thread = self.threads.get("agy:" + params.get("sessionId", ""))
+        thread = self.routes.get(params.get("sessionId"))
         if thread and message["method"] == "session/update":
             await thread.update(params["update"])
         elif thread and message["method"] == "session/request_permission":
@@ -321,6 +487,8 @@ class AgyHost:
             return await thread.archive(method == "thread/archive")
         if method == "turn/interrupt":
             return await thread.interrupt(params.get("turnId"))
+        if method == "thread/compact/start":
+            return await self.service.send_message(self.mid, tid, {"text": "/compact"})
         if method == "thread/backgroundTerminals/list":
             return {"data": [], "nextCursor": None}
         if method == "thread/turns/list":
@@ -337,7 +505,7 @@ class AgySession:
         self.service = host.service
         self.mid = host.mid
         self.tid = tid
-        self.sid = tid.removeprefix("agy:")
+        self.sid = metadata.get("sessionId", tid.removeprefix("agy:"))
         self.key = (self.mid, tid)
         self.metadata = metadata
         self.details = {
@@ -353,6 +521,17 @@ class AgySession:
             "updatedAt": int(time()),
             "status": {"type": "idle"},
         }
+        if "forkedFromId" in metadata:
+            self.details["forkedFromId"] = metadata["forkedFromId"]
+        if self.service.sides.has_side(*self.key):
+            self.details["threadSource"] = "nexus-side"
+        self.parent = metadata.get("parentThreadId")
+        if self.parent:
+            self.details.update(
+                agentPath="/root/" + (self.details["name"] or tid[-6:]),
+                source={"subAgent": {"thread_spawn": {"parent_thread_id": self.parent}}},
+            )
+        self.commands = []
         self.native_time = None
         self.client = None
         self.token = None
@@ -363,8 +542,17 @@ class AgySession:
         self.task = None
         self.turn_id = None
 
+    @property
+    def listed(self):
+        return not self.parent and self.details.get("threadSource") != "nexus-side"
+
     def summary(self):
-        return {**self.details, "machineId": self.mid, "machineName": self.host.machine["name"]}
+        thread = {**self.details, "machineId": self.mid, "machineName": self.host.machine["name"]}
+        if self.service.sides.has_side(*self.key):
+            thread["sideConversation"] = self.service.sides.metadata(
+                *self.key, include_context=False
+            )
+        return thread
 
     def clear_caller(self):
         self.service.agy.callers.pop(self.token, None)
@@ -384,20 +572,25 @@ class AgySession:
             "serviceTier": None,
             "agyMode": result.get("modes", {}).get("currentModeId", "default"),
         }
+
+    def observe(self):
         self.service.sessions.thread_settings[self.key] = self.settings.copy()
         self.service.sessions.observed_threads.add(self.key)
+        self.service.sessions.remember_thread(self.mid, self.summary())
 
     async def load(self):
         client = await self.host.connection()
         if client is self.client:
             return
+        self.host.routes[self.sid] = self
         self.transcript = Transcript()
         self.replaying = True
         token = str(uuid4())
         try:
-            result = await client.request(
-                "session/load", sessionId=self.sid, **self.host.options(self.details["cwd"], token)
+            options = self.host.options(
+                self.details["cwd"], token, side=self.service.sides.has_side(*self.key)
             )
+            result = await client.request("session/load", sessionId=self.sid, **options)
             self.transcript.finish_message()
         finally:
             self.replaying = False
@@ -407,6 +600,7 @@ class AgySession:
                 await self.configure(settings)
             except NexusError as exc:
                 logger.warning("Antigravity settings %s: %s", self.tid, exc)
+        self.observe()
         await self.index_content()
 
     async def configure(self, options):
@@ -437,14 +631,21 @@ class AgySession:
         if mode and mode != self.settings["agyMode"]:
             await self.client.request("session/set_mode", sessionId=self.sid, modeId=mode)
             self.settings["agyMode"] = mode
-        self.service.sessions.thread_settings[self.key] = self.settings.copy()
+
+    def require_control(self):
+        if self.details.get("externalRunning"):
+            raise NexusError("此任务由外部 agy 进程运行", status_code=409)
 
     async def change(self, settings, save_defaults):
+        self.require_control()
         if settings.keys() - {"model", "effort", "reasoningEffort", "agyMode"}:
             raise NexusError("Antigravity 不支持此操作", status_code=409)
         async with self.service.turn_locks[self.key]:
+            if self.host.threads.get(self.tid) is not self:
+                raise NexusError("找不到这个会话", status_code=404)
             await self.configure(settings)
-            self.service.remember_session_defaults(self.settings, save_defaults or [])
+            if not self.parent:
+                self.service.remember_session_defaults(self.settings, save_defaults or [])
             await self.persist()
             await self.emit("thread/settings/updated", threadSettings=self.settings.copy())
             return {**self.state(), "appliesTo": "nextTurn"}
@@ -457,9 +658,13 @@ class AgySession:
         if self.settings:
             self.metadata["settings"] = self.settings.copy()
         await self.service.database.run(self.save, json.dumps(self.metadata))
-        await self.host.publish([self.summary()])
+        self.service.sessions.remember_thread(self.mid, self.summary())
+        if self.listed:
+            await self.host.publish([self.summary()])
 
     async def index_content(self):
+        if not self.listed:
+            return
         turns = self.transcript.turns
         entries = [
             {"turnId": turn["id"], "item": item}
@@ -484,11 +689,15 @@ class AgySession:
 
     async def rename(self, name):
         self.metadata["name"] = self.details["name"] = name
+        if self.parent:
+            self.details["agentPath"] = "/root/" + (name or self.tid[-6:])
         await self.persist()
         await self.emit("thread/name/updated", threadName=name)
         return {}
 
     async def archive(self, archived):
+        if self.parent:
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
         if self.task:
             raise NexusError("请先停止当前任务", status_code=409)
         self.metadata["archived"] = self.details["archived"] = archived
@@ -499,6 +708,7 @@ class AgySession:
     async def discard(self):
         self.clear_caller()
         self.host.threads.pop(self.tid, None)
+        self.host.routes.pop(self.sid, None)
         if self.client and not self.client.reader.done():
             await self.client.request("session/close", sessionId=self.sid)
 
@@ -506,14 +716,18 @@ class AgySession:
             with self.service.database.connection as db:
                 db.execute("DELETE FROM agy_sessions WHERE machine_id=? AND thread_id=?", self.key)
 
-        await self.service.database.run(forget)
+        if self.service.sides.has_side(*self.key):
+            self.metadata["deleted"] = True
+            await self.service.database.run(self.save, json.dumps(self.metadata))
+        else:
+            await self.service.database.run(forget)
         await self.emit("thread/deleted")
         return {"deleted": True}
 
     def state(self):
         return {
             "thread": self.summary(),
-            "settings": self.settings.copy(),
+            "settings": {**self.settings, "agyCommands": self.commands},
             "tokenUsage": self.service.sessions.token_usage.get(self.key)
             or self.metadata.get("usage"),
             "goal": None,
@@ -553,6 +767,7 @@ class AgySession:
             ),
             "eventCursor": self.service.events.cursor(),
         }
+        result = self.service.sides.visible(*self.key, result)
         await self.service.database.run_read(
             self.service.records.annotate, *self.key, result["data"]
         )
@@ -587,6 +802,13 @@ class AgySession:
         )
 
     async def update(self, update):
+        if update["sessionUpdate"] == "available_commands_update":
+            self.commands = update["availableCommands"]
+            if self.host.threads.get(self.tid) is self:
+                await self.emit(
+                    "nexus/thread/settings/updated", threadSettings={"agyCommands": self.commands}
+                )
+            return
         if self.replaying:
             self.transcript.replay(update, self.metadata.get("turns", {}))
             return
@@ -625,11 +847,13 @@ class AgySession:
                 raise NexusError("Antigravity 仅支持文本和图片")
         return prompt
 
-    async def send(self, body):
+    async def send(self, body, *, prompt=None):
+        self.require_control()
         if self.details["archived"]:
             await self.archive(False)
         items = body.get("input") or [{"type": "text", "text": body.get("text", "")}]
-        prompt = await self.prompt(items)
+        if prompt is None:
+            prompt = await self.prompt(items)
         client_id = body.get("clientUserMessageId") or str(uuid4())
         await self.service.database.run(
             self.service.records.record_origin,
@@ -651,6 +875,9 @@ class AgySession:
         turn = self.transcript.begin(
             items, {"status": "inProgress", "startedAt": time(), "clientId": client_id}
         )
+        if self.metadata.get("previousSessions"):
+            # Replacing an old turn must not complete waits for its old ID.
+            turn["id"] = str(uuid4())
         self.turn_id = turn["id"]
         self.details.update(
             status={"type": "active", "activeFlags": []},
@@ -712,6 +939,7 @@ class AgySession:
                 await self.start(*self.queue.popleft())
 
     async def interrupt(self, turn_id):
+        self.require_control()
         if self.turn_id and (not turn_id or self.turn_id == turn_id):
             self.queue.clear()
             await self.client.write(method="session/cancel", params={"sessionId": self.sid})

@@ -640,7 +640,7 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .slash-option .icon { width: 15px; height: 15px; color: var(--muted); }
 .slash-option.selected,.slash-option:hover { background: var(--selected); }
 .slash-command { font-size: .8125rem; min-width: 91px; font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-.slash-label { color: var(--muted); font-size: .8125rem; }
+.slash-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .8125rem; }
 .slash-option kbd { margin-left: auto; font-size: .8125rem; }
 .slash-option kbd .icon { width: 12px; height: 12px; }
 .workspace-diff { margin: 0; font: .8125rem/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; overflow-x: auto; padding-bottom: 10px; }
@@ -665,6 +665,7 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .plan-step.pending::before { content: ''; width: 5px; height: 5px; margin: 8px 4px 0; border-radius: 50%; background: var(--faint); flex: 0 0 auto; }
 .subagent-event { margin: 13px 0; font-size: .8125rem; line-height: 1.7; color: var(--muted); }
 .subagent-activity { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.subagent-activity [data-agy-agents] { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 .subagent-activity > .icon { width: 13px; height: 13px; margin-right: 2px; }
 .subagent-event button { color: var(--text); padding: 1px 4px; border-radius: 4px; font: .75rem/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; overflow-wrap: anywhere; text-align: left; }
 .subagent-event button:hover { background: var(--hover); }

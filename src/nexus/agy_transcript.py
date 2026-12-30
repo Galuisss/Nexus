@@ -83,6 +83,7 @@ class Transcript:
             if (
                 self.turns
                 and len(self.turns[-1]["items"]) == 1
+                and self.turns[-1]["items"][0]["type"] == "userMessage"
                 and (
                     content["type"] == "image"
                     or self.turns[-1]["items"][0]["content"][-1]["type"] == "image"
@@ -92,7 +93,12 @@ class Transcript:
             else:
                 self.finish_message()
                 self.begin([content], metadata.get(str(len(self.turns) + 1), {}))
-        elif self.turns:
+        elif update["sessionUpdate"] in ("tool_call", "tool_call_update", "agent_message_chunk"):
+            # Native subagents can start directly with work, without a user message.
+            if not self.turns:
+                self.turns.append(
+                    {"id": "inherited", "status": "completed", "itemsView": "full", "items": []}
+                )
             self.apply(update)
 
     def finish_message(self, phase="final_answer"):

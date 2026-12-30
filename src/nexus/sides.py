@@ -8,6 +8,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from time import time
 
+from .acp import is_agy
 from .errors import NexusError
 from .shared_context import frozen_context
 
@@ -255,7 +256,14 @@ class SideConversations:
         if row is None or row["parent_thread_id"] != parent_id:
             raise NexusError("找不到这个侧聊", status_code=404)
         try:
-            await self.service.rpc(machine_id, "thread/delete", {"threadId": thread_id})
+            if is_agy(thread_id):
+                async with self.service.turn_locks[(machine_id, thread_id)]:
+                    thread = await self.service.agy.host(machine_id).get(thread_id, load=False)
+                    if thread.task:
+                        raise NexusError("请先停止当前任务", status_code=409)
+                    await thread.discard()
+            else:
+                await self.service.rpc(machine_id, "thread/delete", {"threadId": thread_id})
         except NexusError as exc:
             if exc.code != -32600 or exc.message != f"thread not found: {thread_id}":
                 raise
@@ -266,6 +274,8 @@ class SideConversations:
         return {"deleted": True}
 
     async def create(self, machine_id: str, parent_id: str) -> dict:
+        if is_agy(parent_id):
+            return await self.service.agy.host(machine_id).branch(parent_id, {}, side=True)
         async with self.service.fork_locks[machine_id]:
             return await self._create(machine_id, parent_id)
 

@@ -292,10 +292,11 @@ function userContent(item, machineId, imageVersion) {
   }).join('');
 }
 
-function agentMessageActions(item, { busy, editing, readOnly, turnRunning, editableHistory }) {
+function agentMessageActions(item, { busy, editing, readOnly, turnRunning, editableHistory, settings }) {
   const complete = !turnRunning || item._active === false || item.completedAtMs != null;
   if (readOnly || !complete) return '';
-  const actions = editableHistory ? `<button class="icon-button" data-fork-message="${h(item.id)}" data-tooltip="${t("从消息末尾分叉")}" aria-label="${t("从消息末尾分叉")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-data-tooltip="从消息末尾分叉" data-i18n-aria-label="从消息末尾分叉">${icon('git-fork')}</button><button class="icon-button" data-regenerate-message="${h(item.id)}" data-tooltip="${t("重新生成这条消息")}" aria-label="${t("重新生成这条消息")}" ${busy || editing ? 'disabled' : ''} data-i18n-data-tooltip="重新生成这条消息" data-i18n-aria-label="重新生成这条消息">${icon('refresh')}</button>` : '';
+  const regenerateLabel = isAgy(settings?.model) ? "从本轮开头重新生成" : "重新生成这条消息";
+  const actions = editableHistory ? `<button class="icon-button" data-fork-message="${h(item.id)}" data-tooltip="${t("从消息末尾分叉")}" aria-label="${t("从消息末尾分叉")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-data-tooltip="从消息末尾分叉" data-i18n-aria-label="从消息末尾分叉">${icon('git-fork')}</button><button class="icon-button" data-regenerate-message="${h(item.id)}" data-tooltip="${t(regenerateLabel)}" aria-label="${t(regenerateLabel)}" ${busy || editing ? 'disabled' : ''} data-i18n-data-tooltip="${regenerateLabel}" data-i18n-aria-label="${regenerateLabel}">${icon('refresh')}</button>` : '';
   return `<div class="agent-message-actions" role="group" aria-label="${t("这条消息的操作")}" data-i18n-aria-label="这条消息的操作"><button class="icon-button" data-copy-message="${h(item.id)}" data-tooltip="${t("复制这条消息")}" aria-label="${t("复制这条消息")}" data-i18n-data-tooltip="复制这条消息" data-i18n-aria-label="复制这条消息">${icon('copy')}</button>${actions}</div>`;
 }
 
@@ -334,7 +335,7 @@ function toolImageContent({ path = '', resolvedPath = '', url = '', alt = '', pr
   return heading + preview + revised + error;
 }
 
-export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, cwd, imageVersion, readOnly = false, editableHistory = true } = {}) {
+export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, cwd, imageVersion, readOnly = false, editableHistory = true, settings } = {}) {
   switch (item.type) {
     case 'userMessage': {
       const delivery = messageDelivery(item);
@@ -352,7 +353,7 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
     case 'agentMessage': {
       const streaming = turnRunning && item._active !== false && item.completedAtMs == null;
       const content = questionPending ? questionForm(item.questions, `message:${item.id}`, `data-question-item="${h(item.id)}"`, busy) : `<div class="markdown">${markdown(itemText(item), { streaming })}</div>`;
-      const actions = agentMessageActions(item, { busy, editing, readOnly, turnRunning, editableHistory });
+      const actions = agentMessageActions(item, { busy, editing, readOnly, turnRunning, editableHistory, settings });
       return `<div class="message agent-message" data-message-id="${h(item.id)}"${actions ? ' tabindex="0"' : ''}>${content}${actions}</div>`;
     }
     case 'reasoning': {
@@ -378,6 +379,11 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
     case 'mcpToolCall':
     case 'dynamicToolCall':
     case 'functionCall': {
+      if (!readOnly && item.tool === 'invoke_subagent' && isAgy(settings?.model) && !settings?.agySide) {
+        const label = item.arguments?.Role || item.arguments?.TypeName || t("代理列表");
+        const prompt = h(item.arguments?.Prompt || '');
+        return agentActivity(item, `<button data-agy-agents>${h(label)}</button>`, { running: item.status === 'inProgress', details: prompt ? `<div class="subagent-prompt">${prompt}</div>` : '' });
+      }
       const title = [item.server || item.namespace, item.tool || item.name].filter(Boolean).join(' · ') || t("工具调用");
       const result = item.error != null ? { error: item.error } : item.result ?? item.contentItems ?? item.output;
       return toolCards(item, title, item.arguments ?? item.input, result ?? (item.type !== 'functionCall' && toolFinished(item) ? '' : undefined));
@@ -442,7 +448,7 @@ export function turnFooter(turn, { busy = false, editing, settings, editableHist
   const completedAt = turn.completedAt == null ? '' : `<time class="turn-completed" datetime="${new Date(turn.completedAt * 1000).toISOString()}" data-tooltip="${t("结束时间")}" data-i18n-data-tooltip="结束时间">${formatDateTime(turn.completedAt)}</time>`;
   const hasReply = turn.items.some(item => item.type === 'agentMessage');
   const regeneratable = hasReply || turn.items.some(item => item.type === 'userMessage');
-  const actions = editableHistory ? `<button data-regenerate-turn="${h(turn.id)}" ${busy || editing || !regeneratable ? 'disabled' : ''}>${icon('refresh')}<span data-i18n="从本轮开头重新生成">${t("从本轮开头重新生成")}</span></button>${hasReply ? '' : `<button data-fork-turn="${h(turn.id)}" ${busy || editing?.saving ? 'disabled' : ''}>${icon('git-fork')}<span data-i18n="从本轮末尾分叉">${t("从本轮末尾分叉")}</span></button>`}` : '';
+  const actions = editableHistory ? `<button data-regenerate-turn="${h(turn.id)}" ${busy || editing || !regeneratable ? 'disabled' : ''}>${icon('refresh')}<span data-i18n="从本轮开头重新生成">${t("从本轮开头重新生成")}</span></button>${hasReply || isAgy(settings?.model) ? '' : `<button data-fork-turn="${h(turn.id)}" ${busy || editing?.saving ? 'disabled' : ''}>${icon('git-fork')}<span data-i18n="从本轮末尾分叉">${t("从本轮末尾分叉")}</span></button>`}` : '';
   const menu = !editableHistory && !hasReply ? '' : `<details class="action-menu turn-menu"><summary class="icon-button" aria-label="${t("本轮操作")}" data-tooltip="${t("本轮操作")}" data-i18n-aria-label="本轮操作" data-i18n-data-tooltip="本轮操作">${icon('ellipsis')}</summary><div class="menu-popup"><button data-copy-turn="${h(turn.id)}" ${hasReply ? '' : 'disabled'}>${icon('copy')}<span data-i18n="复制本轮全部回复">${t("复制本轮全部回复")}</span></button>${actions}</div></details>`;
   const outcome = ['interrupted', 'failed'].includes(turn.status) ? outcomeLabel(turn.status) : '';
   return `${turn.error ? `<div class="turn-error" title="${h(errorDetail(turn.error))}">${h(errorText(turn.error))}</div>` : ''}${complete ? `<footer class="turn-footer" aria-label="${t("本轮统计和操作")}" data-i18n-aria-label="本轮统计和操作"><div class="turn-meta">${duration == null ? '' : `<span class="turn-duration" data-tooltip="${t("本轮用时")}" data-i18n-data-tooltip="本轮用时">${t("用时 {0}", formatDuration(duration))}</span>`}${metric ? `<span class="turn-tps" data-tooltip="${t("本轮已测回复平均速度{0}", metric.estimated ? t("（估算）") : '')}">${throughput.format(metric)}</span>` : ''}${completedAt}</div>${outcome ? `<span class="turn-outcome">${h(outcome)}</span>` : ''}${menu}</footer>` : ''}`;

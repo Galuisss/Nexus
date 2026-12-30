@@ -447,8 +447,9 @@ function refreshComposer() {
   const skills = state.skillInputs.get(selectedKey()) || [];
   $('new-thread-action').hidden = conversation.loading || !state.detail?.cwd
     || (!conversation.turns.length && !hasThreadDraft(selectedKey()));
-  $('send-button').disabled = state.sending || state.uploadingFiles > 0 || state.editing?.saving || (!$('message-input').value.trim() && !attachments.length && !skills.length);
-  $('attach-file').disabled = state.sending || state.uploadingFiles > 0;
+  const external = Boolean(state.detail?.externalRunning);
+  $('send-button').disabled = external || state.sending || state.uploadingFiles > 0 || state.editing?.saving || (!$('message-input').value.trim() && !attachments.length && !skills.length);
+  $('attach-file').disabled = external || state.sending || state.uploadingFiles > 0;
   if (Boolean($('attach-file').querySelector('.spinner')) !== Boolean(state.uploadingFiles)) {
     $('attach-file').innerHTML = state.uploadingFiles ? '<span class="spinner"></span>' : icon('plus');
   }
@@ -506,13 +507,13 @@ function renderSessionControls() {
   $('composer-effort').closest('.composer-effort').hidden = agy && !hasEfforts;
   if (agy) {
     updateSelectOptions($('composer-agy-mode'), composer.agyModeOptions(state.settings.agyMode));
-    setSettingsDisabled($('composer-agy-mode'), conversation.loading, state.settingsSaving);
+    setSettingsDisabled($('composer-agy-mode'), conversation.loading || Boolean(state.detail?.externalRunning), state.settingsSaving);
   }
   updateSelectOptions($('composer-model'), composer.modelOptions(state.currentModels, model));
   updateSelectOptions($('composer-effort'), composer.effortOptions(state.currentModels, model, effort));
-  setSettingsDisabled($('composer-model'), conversation.loading, state.settingsSaving);
+  setSettingsDisabled($('composer-model'), conversation.loading || Boolean(state.detail?.externalRunning), state.settingsSaving);
   const ultra = effort === 'ultra';
-  setSettingsDisabled($('composer-effort'), conversation.loading || ultra || !hasEfforts, state.settingsSaving);
+  setSettingsDisabled($('composer-effort'), conversation.loading || Boolean(state.detail?.externalRunning) || ultra || !hasEfforts, state.settingsSaving);
   $('composer-ultra').hidden = !ultra && !composer.supportsUltra(state.currentModels, model);
   $('composer-ultra').classList.toggle('enabled', ultra);
   $('composer-ultra').setAttribute('aria-pressed', String(ultra));
@@ -586,6 +587,8 @@ function renderHeader() {
   $('thread-status').textContent = feedback.label;
   $('thread-status').title = errorDetail(conversation.retrying);
   $('thread-status').className = `status-label ${feedback.phase}`;
+  $('archive-action').hidden = agySession() && Boolean(state.detail?.source?.subAgent);
+  document.querySelectorAll('[data-thread-action="groups"]').forEach(button => { button.hidden = Boolean(state.detail?.source?.subAgent); });
   $('archive-action').innerHTML = `${icon('archive')}<span>${state.selected.archived ? t("取消归档") : t("归档会话")}</span>`;
 }
 
@@ -598,7 +601,7 @@ function renderConversation(forceBottom = false, restoredScrollTop, { preserveBo
   const scrollTop = restoredScrollTop ?? oldTop;
   const running = view.isRunning(state.detail) || conversation.turns.some(view.isTurnRunning);
   conversationRenderer.render(conversation.loading ? [] : conversation.visibleTurns, state.threads, {
-    settings: state.settings, editableHistory: !agySession(),
+    settings: state.settings, editableHistory: !agySession() || !state.detail?.source?.subAgent,
     editing: state.editing, busy: state.sending, running, machineId: state.selected?.machineId, cwd: state.detail?.cwd,
   });
   $('history-loading').hidden = !conversation.loading;
@@ -951,19 +954,18 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   state.selected = { machineId, threadId, archived };
   const agy = agySession();
   const codexSelection = agy ? null : { machineId, threadId };
-  sidePanel.setParent(codexSelection).catch(error => sidePanel.error(error));
+  sidePanel.setParent({ machineId, threadId }).catch(error => sidePanel.error(error));
   developerPanel.select(codexSelection);
   contextPanel.select(codexSelection);
-  $('toggle-side').hidden = agy;
   $('composer-options').hidden = agy;
   $('composer-options-menu').hidePopover();
   $('composer-agy-mode').closest('.composer-mode').hidden = !agy;
-  for (const action of ['agents', 'tasks', 'developer-inputs', 'context-usage']) {
+  for (const action of ['tasks', 'developer-inputs', 'context-usage']) {
     document.querySelectorAll(`[data-thread-action="${action}"]`).forEach(button => { button.hidden = agy; });
   }
   if (agy) {
     clearTimeout(agentsRefreshTimer);
-    state.agentsOpen = state.tasksOpen = false;
+    state.tasksOpen = false;
     renderTasks();
   }
   state.editing = null;
@@ -1108,8 +1110,8 @@ async function sendMessage(event) {
   if (state.editing?.saving) return;
   const text = $('message-input').value.trim();
   if (text === '/' && state.slashCommands.length) return executeSlash(state.slashCommands[state.slashIndex].name);
-  if (/^\/[a-z-]+(?:\s|$)/i.test(text)) {
-    const [, name, args = ''] = text.match(/^\/([a-z-]+)(?:\s+([\s\S]*))?$/i);
+  if (/^\/[a-z0-9_-]+(?:\s|$)/i.test(text)) {
+    const [, name, args = ''] = text.match(/^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i);
     const command = availableCommands().find(command => command.name === name.toLowerCase());
     if (command) return executeSlash(command.name, args);
     toast({ messageTemplate: "未知命令 /{0}", messageValues: [name] }, true);
@@ -1178,6 +1180,10 @@ async function refreshAgents({ silent = false } = {}) {
     if (requestId !== agentsRequestId) return;
     if (state.selected?.machineId === machineId && (state.selected.threadId === threadId || result.data?.some(agent => agent.id === state.selected.threadId))) {
       state.agents = result.data || [];
+      if (agySession() && state.detail?.source?.subAgent) {
+        state.detail.externalRunning = state.agents.find(agent => agent.id === state.selected.threadId)?.externalRunning;
+        refreshComposer();
+      }
       state.agentsRoot = result.rootThreadId || null;
       state.agentsMachine = machineId;
       state.agentsError = '';
@@ -1741,20 +1747,30 @@ function closeSlashMenu() {
   $('message-input').setAttribute('aria-expanded', 'false');
 }
 
-const agyCommands = new Set(['model', 'effort', 'status', 'new', 'fork', 'rename', 'archive', 'plan', 'diff']);
+const agyCommands = new Set(['model', 'effort', 'status', 'new', 'fork', 'rename', 'archive', 'plan', 'diff', 'side', 'btw', 'mcp']);
 
 function availableCommands() {
-  return composer.slashCommands().filter(({ name }) => {
+  const commands = composer.slashCommands().filter(({ name }) => {
+    if (agySession() && state.detail?.source?.subAgent && name === 'archive') return false;
     if (agySession() && !agyCommands.has(name)) return false;
     if (name === 'effort' && agySession()) return composer.reasoningEfforts(state.currentModels, state.settings.model).length;
     if (name === 'fast') return composer.speedTiers(state.currentModels, state.settings.model).length > 1;
     return true;
   });
+  if (!agySession()) return commands;
+  commands.push({ name: 'agents', label: t("代理列表"), icon: 'git-fork' });
+  const labels = { goal: t("管理目标"), compact: t("整理上下文"), usage: t("账号限额") };
+  for (const command of state.settings.agyCommands || []) {
+    if (!/^[a-z][a-z0-9_-]*$/i.test(command.name) || commands.some(item => item.name === command.name)) continue;
+    commands.push({ name: command.name, label: labels[command.name] || command.description || 'Antigravity',
+      icon: 'sparkles', native: command.name !== 'usage' });
+  }
+  return commands;
 }
 
 function updateSlashMenu() {
   const input = $('message-input');
-  const match = input.value.match(/^\/([a-z-]*)$/i);
+  const match = input.value.match(/^\/([a-z0-9_-]*)$/i);
   if (!match || state.slashDismissed || input.selectionStart !== input.value.length) { closeSlashMenu(); return; }
   state.slashCommands = availableCommands().filter(command => command.name.startsWith(match[1].toLowerCase()));
   if (!state.slashCommands.length) { closeSlashMenu(); return; }
@@ -1772,6 +1788,16 @@ function renderSlashMenu() {
 
 async function executeSlash(name, args = '') {
   closeSlashMenu();
+  if (agySession() && availableCommands().some(item => item.name === name && item.native)) {
+    const input = $('message-input');
+    const original = input.value.trim();
+    input.value = '/' + name + ' ' + args;
+    saveDraft();
+    resizeComposer();
+    input.focus();
+    if (args || name === 'compact' || original === '/' + name) await actions.send();
+    return;
+  }
   if (name === 'model' && args) {
     const model = state.currentModels.find(item => item.displayName === args.trim() || composer.modelId(item) === `agy:${args.trim()}`);
     if (model) args = composer.modelId(model);
@@ -1809,6 +1835,8 @@ async function executeSlash(name, args = '') {
   if (name === 'goal') return goalPanel.command(args);
   if (name === 'new') return newThreadModal();
   if (name === 'fork') return forkThread();
+  if (name === 'agents') return threadAction('agents');
+  if (name === 'usage') return accountLimits.open();
   if (name === 'rename') {
     if (!args) return renameModal();
     await api(`${endpoint()}/rename`, { method: 'POST', body: { name: args.trim() } });
@@ -1993,6 +2021,7 @@ function handleThreadEvent(event, turnChanged) {
     applySessionState({ thread: p.thread });
   } else if (method === 'thread/settings/updated' || method === 'nexus/thread/settings/updated') {
     applySessionState({ settings: p.threadSettings || p.settings || p });
+    if (p.threadSettings?.agyCommands && !$('slash-menu').hidden) updateSlashMenu();
     renderAgents();
     scheduleAgentsRefresh();
     scheduleConversation();
@@ -2018,7 +2047,8 @@ function handleThreadEvent(event, turnChanged) {
       if (state.tasksOpen) refreshTasks().catch(() => {});
     }
     if (state.tasksOpen && method === 'item/completed' && p.item.type === 'commandExecution') refreshTasks().catch(() => {});
-    if (state.agentsOpen && (method === 'item/started' || method === 'item/completed') && ['subAgentActivity', 'collabAgentToolCall'].includes(p.item?.type)) scheduleAgentsRefresh();
+    if (state.agentsOpen && (method === 'item/started' || method === 'item/completed') &&
+        (['subAgentActivity', 'collabAgentToolCall'].includes(p.item?.type) || p.item?.tool === 'invoke_subagent')) scheduleAgentsRefresh();
     scheduleConversation();
   } else if (method === 'error' || method === 'nexus/upstream/changed') {
     if (method === 'error' && !p.willRetry) showThreadError(p.error || p);
@@ -2099,6 +2129,7 @@ async function setThreadArchived(machineId, threadId, archived) {
 
 async function threadAction(action, button) {
   $('thread-menu').open = false;
+  if (action === 'fork') return forkThread();
   if (action === 'agents') {
     state.agentsOpen = !state.agentsOpen;
     if (state.agentsOpen && state.tasksOpen) {
@@ -2300,6 +2331,7 @@ $('conversation').addEventListener('click', run(async event => {
   if (event.target.closest('[data-cancel-edit]')) return cancelEdit();
   const agent = event.target.closest('[data-open-agent]');
   if (agent) return selectThread(state.selected.machineId, agent.dataset.openAgent);
+  if (event.target.closest('[data-agy-agents]')) return state.agentsOpen ? refreshAgents() : threadAction('agents');
   const forkMessage = event.target.closest('[data-fork-message]');
   if (forkMessage) return forkThread(forkMessage.closest('[data-turn-id]').dataset.turnId, forkMessage.dataset.forkMessage);
   const regenerateMessageButton = event.target.closest('[data-regenerate-message]');

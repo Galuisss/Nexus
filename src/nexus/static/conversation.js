@@ -75,7 +75,7 @@ function itemSegments(turn, isEmpty) {
   };
   for (const item of turn.items || []) {
     const empty = isEmpty(item);
-    if (toolTypes.has(item.type) || item.type === 'reasoning' || empty) items.push(item);
+    if ((toolTypes.has(item.type) && item.tool !== 'invoke_subagent') || item.type === 'reasoning' || empty) items.push(item);
     else {
       flush(true);
       segments.push({ items: [item] });

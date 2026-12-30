@@ -14,7 +14,7 @@ English terminology follows the [Codex App Server](https://learn.chatgpt.com/doc
 
 ## Layout and composer
 
-On machines with a signed-in Antigravity CLI, the project + button opens **New session** with the directory selected. The model menu groups Codex and Antigravity models. A session can switch models within its backend. Antigravity sessions show the agy mode selector and the selected model’s supported efforts. Google account cards show per-group quota windows and omit Codex credit controls.
+On machines with a signed-in Antigravity CLI, the project + button opens **New session** with the directory selected. The model menu groups Codex and Antigravity models. A session can switch models within its backend. Antigravity sessions show the agy mode selector and the selected model’s supported efforts. The session menu forks the latest history. Each Antigravity assistant response offers a fork at that message and a retry from the beginning of its turn. The Agents drawer links the parent and saved children. Google account cards show per-group quota windows and omit Codex credit controls.
 
 Model and effort menus load the execution machine's current runtime catalog before opening. New-session creation, session selection and reconnection also refresh it. Concurrent requests share the same fetch. Persistent uses native `effort:persistent` and follows the model's supported reasoning efforts.
 

@@ -1401,6 +1401,7 @@ class SessionService:
                         t.summary()
                         for t in agy.threads.values()
                         if t.client
+                        and t.listed
                         and t.details["cwd"] in directories
                         and params.get("archived") in (None, t.details["archived"])
                     )
@@ -1559,18 +1560,7 @@ class SessionService:
 
     async def fork_thread(self, machine_id: str, thread_id: str, params: dict) -> dict:
         if is_agy(thread_id):
-            if any(params.get(k) for k in ("turnId", "lastTurnId", "beforeTurnId", "lastItemId")):
-                raise NexusError("Antigravity 仅支持完整会话分叉")
-            host = self.agy.host(machine_id)
-            async with self.fork_locks[machine_id]:
-                source = await host.get(thread_id)
-                if source.task:
-                    raise NexusError("请先停止当前任务", status_code=409)
-                name = await self._fork_name(machine_id, source.summary())
-                result = await host.create(params, source)
-                await host.threads[result["thread"]["id"]].rename(name)
-                result["thread"]["name"] = name
-                return result
+            return await self.agy.host(machine_id).branch(thread_id, params)
         item_id = params.get("lastItemId")
         if not item_id:
             return await self._fork_thread(machine_id, thread_id, params)
@@ -2502,8 +2492,8 @@ class SessionService:
 
     async def send_message(self, machine_id: str, thread_id: str, body: dict) -> dict:
         if is_agy(thread_id):
-            thread = await self.agy.host(machine_id).get(thread_id)
             async with self.turn_locks[(machine_id, thread_id)]:
+                thread = await self.agy.host(machine_id).get(thread_id)
                 return await thread.send(body)
         if await self.agent_limits.gate_message(machine_id, thread_id, body):
             return {"mode": "queued", "queued": True}
@@ -2615,7 +2605,9 @@ class SessionService:
 
     async def edit_message(self, machine_id: str, thread_id: str, item_id: str, body: dict) -> dict:
         if is_agy(thread_id):
-            raise NexusError("Antigravity 不支持此操作", status_code=409)
+            return await self.agy.host(machine_id).rewrite(
+                thread_id, body.get("turnId"), item_id, body, edit=True
+            )
         turn_id, text = body.get("turnId"), body.get("text")
         if not turn_id or not isinstance(text, str):
             raise NexusError("编辑消息需要 turnId 和 text")
@@ -2695,7 +2687,7 @@ class SessionService:
         self, machine_id: str, thread_id: str, turn_id: str, body: dict
     ) -> dict:
         if is_agy(thread_id):
-            raise NexusError("Antigravity 不支持此操作", status_code=409)
+            return await self.agy.host(machine_id).rewrite(thread_id, turn_id, None, body)
         async with self.turn_locks[(machine_id, thread_id)]:
             state = await self.thread_state(machine_id, thread_id)
             cursor = None
@@ -2773,7 +2765,9 @@ class SessionService:
         self, machine_id: str, thread_id: str, item_id: str, body: dict
     ) -> dict:
         if is_agy(thread_id):
-            raise NexusError("Antigravity 不支持此操作", status_code=409)
+            return await self.agy.host(machine_id).rewrite(
+                thread_id, body.get("turnId"), item_id, body
+            )
         turn_id = body.get("turnId")
         if not turn_id:
             raise NexusError("重新生成消息需要 turnId")

@@ -503,7 +503,7 @@ export class SidePanel {
     $('boundary').hidden = !showShared;
     this.renderSharedContext();
     if (!this.editing?.composing && !$('conversation').querySelector('[data-composing]')) {
-      this.renderer.render(turns, this.threads(), { settings: this.settings, machineId: this.parent?.machineId, cwd: this.thread?.cwd, running: this.running, busy: this.sending || this.creating || Boolean(this.deleting), editing: this.editing });
+      this.renderer.render(turns, this.threads(), { settings: { ...this.settings, agySide: true }, machineId: this.parent?.machineId, cwd: this.thread?.cwd, running: this.running, busy: this.sending || this.creating || Boolean(this.deleting), editing: this.editing });
     }
     $('loading').hidden = Boolean(turns.length) || (!this.conversation.loading && !this.creating);
     this.goalPanel.render({ running: this.running, disabled: !this.id || this.conversation.loading || this.sending || Boolean(this.deleting) });
@@ -521,7 +521,7 @@ export class SidePanel {
     $('interrupt').hidden = !this.running;
     $('interrupt').disabled = Boolean(this.deleting);
     const goalControls = this.conversation.goal && this.conversation.goal.status !== 'complete';
-    const resumable = this.settings?.agentControl?.execution === 'paused' || (!goalControls && !this.running && this.conversation.turns.at(-1)?.status === 'interrupted');
+    const resumable = this.settings?.agentControl?.execution === 'paused' || (!view.isAgy(this.id) && !goalControls && !this.running && this.conversation.turns.at(-1)?.status === 'interrupted');
     $('working-interrupt').hidden = !this.running;
     $('working-interrupt').disabled = Boolean(this.deleting);
     for (const id of ['resume', 'working-resume']) {
@@ -562,6 +562,16 @@ export class SidePanel {
   renderControls() {
     const settings = this.settings || {};
     const models = this.models();
+    const agy = view.isAgy(this.parent?.threadId);
+    $('options').hidden = agy;
+    if (agy) $('goal').hidden = true;
+    $('context-usage').hidden = agy && !this.tokenUsage;
+    $('effort').closest('.composer-effort').hidden = agy && !composer.reasoningEfforts(models, settings.model).length;
+    $('agy-mode').closest('.composer-mode').hidden = !agy;
+    if (agy) {
+      updateSelectOptions($('agy-mode'), composer.agyModeOptions(settings.agyMode));
+      setSettingsDisabled($('agy-mode'), !this.id || this.conversation.loading || Boolean(this.deleting), this.settingsSaving);
+    }
     updateSelectOptions($('model'), composer.modelOptions(models, settings.model));
     const ultra = settings.reasoningEffort === 'ultra';
     updateSelectOptions($('effort'), (composer.supportsUltra(models, settings.model) ? `<option value="ultra" ${ultra ? 'selected' : ''}>Ultra</option>` : '')
@@ -670,6 +680,7 @@ export class SidePanel {
     });
     $('form').addEventListener('submit', this.run(event => { event.preventDefault(); return this.send(); }));
     $('input').addEventListener('input', () => { this.saveDraft(); this.resize(); });
+    $('agy-mode').addEventListener('change', this.run(() => this.patch({ agyMode: $('agy-mode').value })));
     $('model').addEventListener('change', this.run(() => this.patch({ model: $('model').value })));
     $('effort').addEventListener('change', this.run(() => this.patch({ effort: $('effort').value })));
     $('fast').addEventListener('click', this.run(() => this.patch({ serviceTier: composer.nextSpeedTier(this.models(), this.settings.model, this.settings.serviceTier) })));
