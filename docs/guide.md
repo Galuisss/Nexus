@@ -67,11 +67,21 @@ uv run python scripts/request-traffic.py --data-dir .nexus --minutes 20
 uv run python scripts/request-traffic.py --data-dir .nexus --thread THREAD_ID --by-turn --json
 ```
 
+## Antigravity CLI
+
+Install [Antigravity CLI](https://antigravity.google/docs/cli/) on a connected machine and run `agy login` as its execution user. Verify `agy login --status`, `agy models`, `agy usage --json` and `agy acp --help` in the same login shell. Nexus detects signed-in CLIs on connection and every five minutes. Reconnect the machine to discover a new installation immediately.
+
+Choose **New session → Model → Antigravity (agy)**. Select a reasoning effort where available and choose Default, Accept edits or Plan. Existing sessions keep their backend. In **Account limits**, Google cards group machines by email and show each model group's remaining quota and reset times.
+
+Nexus opens saved CLI conversations in tracked projects through [ACP](https://antigravity.google/docs/ide/extensions/acp/). Titles are searchable on discovery, message text after opening. Let an external CLI turn finish before continuing that conversation in Nexus. While Nexus runs a turn, additional messages queue in order. Stop cancels the active turn and clears the queue. Disconnecting the machine or restarting Nexus closes the ACP process. Saved history remains in agy. Names and archive flags set in Nexus apply inside Nexus.
+
+Use full-session forks, attachments, group chats and Nexus MCP with either backend. Codex also supports side chats, editing history, resuming interrupted turns and managing subagents.
+
 ## Everyday use
 
 - Language: choose **English** or **简体中文** in **Settings → General → Language**. The choice is saved in this browser and takes effect immediately.
 - Account limits: open **Account limits** at the bottom of the sidebar to view each OAuth account's five-hour and weekly quotas, reset times, and reset-credit count and expiration dates. Cards list associated machines; other authentication methods appear separately.
-- Sessions: search, archive, edit history, fork, and regenerate. Each session and its new side chats default to its latest prefill model, retained across restarts. Messages sent during a run steer the active turn. Stop the current turn and background tasks separately.
+- Codex sessions: search, archive, edit history, fork, and regenerate. Each session and its new side chats default to its latest prefill model, retained across restarts. Messages sent during a run steer the active turn. Stop the current turn and background tasks separately.
 - Agent trees: **More conversation settings** contains the subagent limit, **Reload runtime**, and execution permissions. Set the limit when creating a session or edit it later. Increases take effect immediately during active turns within the runtime ceiling (and reductions without existing subagents apply immediately too). Reductions with existing subagents retain the old capacity while they prepare handoff; the root confirms completion through `complete_agent_handoff`, or the owner selects **Complete handoff**. Use **Reload runtime** to explicitly refresh a session’s runtime (immediately when idle, or automatically once the tree becomes idle) so older sessions adopt the latest hooks, concurrency ceiling, and subagent settings proxy. Spawned subagents default to standard speed (`default`, non-fast) regardless of the root’s Fast setting. Use MCP `update_subagent_settings(reasoning_effort="high", service_tier="priority")` to change all currently running subagents in the tree, including nested agents. Supply any combination of `model`, `reasoning_effort` and `service_tier`. Each agent picks up its settings on the next model request. Use `list_agents` to inspect settings and `update_thread_settings` to change one agent. Interrupt stops the entire tree; Resume starts only the root. Side chats have independent controls.
 - Side chats: use `/side question` or `/btw question` to start from the current context while the main session keeps running.
 - Files and terminals: browse, edit, and download files; open interactive terminals from projects or sessions. Terminal output is recorded in full in `<data-dir>/terminals/`. Use the terminal header's history action to browse older output by page, then return to the live terminal. Recordings survive service restarts; deleting a terminal removes its recording.

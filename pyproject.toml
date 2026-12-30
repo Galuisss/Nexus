@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "nexus-codex"
 version = "0.1.0"
-description = "A self-hosted control plane for Codex sessions across machines"
+description = "A self-hosted control plane for Codex and Antigravity sessions across machines"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

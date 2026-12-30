@@ -1,8 +1,9 @@
-"""Account identities and shared Codex quota snapshots."""
+"""Account identities and shared Codex and Google quota snapshots."""
 
 import asyncio
 import time
 
+from .acp import cli, quota
 from .errors import NexusError
 from .events import now
 
@@ -85,6 +86,55 @@ class AccountLimits:
                 account["error"] = str(error)
                 account["errorDetail"] = error.detail()
 
+    async def _google(self, machines, refresh):
+        hosts = self.service.agy.hosts.copy()
+
+        async def identify(machine):
+            host = hosts.get(machine["id"])
+            if not host or machine["status"] != "connected":
+                return None
+            if refresh:
+                return await host.identity()
+            await host.identified.wait()
+            return host.email
+
+        identities = await asyncio.gather(*(identify(machine) for machine in machines))
+        accounts = {}
+        for machine, email in zip(machines, identities):
+            if not email:
+                continue
+            key = f"google:{email}"
+            account = accounts.setdefault(
+                key,
+                {
+                    "id": key,
+                    "email": email,
+                    "provider": "google",
+                    "providerName": "Google",
+                    "authType": "google",
+                    "planType": hosts[machine["id"]].plan,
+                    "machines": [],
+                    **self.usage.get(key, {}),
+                },
+            )
+            account["machines"].append(
+                {field: machine[field] for field in ("id", "name", "status")}
+            )
+
+        async def limits(account):
+            for member in account["machines"]:
+                try:
+                    output = await cli(self.service.machine(member["id"]), "usage", "--json")
+                    snapshot = {"usage": quota(output), "updatedAt": now()}
+                    self.usage[account["id"]] = snapshot
+                    account.update(snapshot, error=None, errorDetail=None)
+                    return
+                except NexusError as exc:
+                    account.update(error=str(exc), errorDetail=exc.detail())
+
+        await asyncio.gather(*(limits(account) for account in accounts.values()))
+        return list(accounts.values())
+
     async def read(self, *, refresh=False):
         async with self.lock:
             if not refresh and self.cached is not None and time.monotonic() < self.expires:
@@ -107,7 +157,10 @@ class AccountLimits:
                 if key not in accounts:
                     accounts[key] = {**identity, "id": key, "machines": []}
                 accounts[key]["machines"].append(member)
-            await asyncio.gather(*(self._limits(account) for account in accounts.values()))
-            self.cached = {"accounts": list(accounts.values()), "otherMachines": others}
+            _, google = await asyncio.gather(
+                asyncio.gather(*(self._limits(account) for account in accounts.values())),
+                self._google(machines, refresh),
+            )
+            self.cached = {"accounts": [*accounts.values(), *google], "otherMachines": others}
             self.expires = time.monotonic() + 30 if revision == self.revision else 0
             return self.cached

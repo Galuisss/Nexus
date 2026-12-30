@@ -1,5 +1,5 @@
 import { t, locale } from './i18n.js';
-import { h } from './views.js';
+import { h, isAgy } from './views.js';
 
 export function submitOnEnter(event) {
   if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -81,10 +81,30 @@ export function renderSpeedControl(button, models, model, current) {
 
 export const effortLabel = value => ({ none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' }[value] || value);
 
+export function sessionModels(models, threadId) {
+  const agy = isAgy(threadId);
+  return models.filter(model => isAgy(modelId(model)) === agy);
+}
+
 export function modelOptions(models, currentModel, placeholder = t("模型")) {
   const options = models.map(model => ({ value: modelId(model), label: model.displayName || modelId(model) }));
   if (currentModel && !options.some(option => option.value === currentModel)) options.unshift({ value: currentModel, label: currentModel });
-  return `${currentModel ? '' : `<option value="">${h(placeholder)}</option>`}${options.map(option => `<option value="${h(option.value)}" ${option.value === currentModel ? 'selected' : ''}>${h(option.label)}</option>`).join('')}`;
+  const render = items => items.map(option => `<option value="${h(option.value)}" ${option.value === currentModel ? 'selected' : ''}>${h(option.label)}</option>`).join('');
+  const codex = options.filter(option => !isAgy(option.value));
+  const agy = options.filter(option => isAgy(option.value));
+  const groups = agy.length && codex.length
+    ? `<optgroup label="Codex">${render(codex)}</optgroup><optgroup label="Antigravity (agy)">${render(agy)}</optgroup>`
+    : render(options);
+  return `${currentModel ? '' : `<option value="">${h(placeholder)}</option>`}${groups}`;
+}
+
+const agyModes = { default: '默认', 'accept-edits': '自动接受编辑', plan: '计划' };
+
+export const agyModeLabel = mode => t(agyModes[mode] || agyModes.default);
+
+export function agyModeOptions(current = 'default') {
+  return Object.entries(agyModes).map(([value, label]) =>
+    `<option value="${value}" ${current === value ? 'selected' : ''} data-i18n="${label}">${t(label)}</option>`).join('');
 }
 
 export function effortOptions(models, currentModel, currentEffort, { includeDefault = false, defaultEffort } = {}) {

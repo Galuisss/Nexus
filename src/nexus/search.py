@@ -330,12 +330,16 @@ class SearchIndex:
                 cached["recency_at"] = recency
             return metadata
 
-    def prune(self, machine_id: str, retained: set[str]) -> list[str]:
+    def prune(self, machine_id: str, retained: set[str], *, agy: bool = False) -> list[str]:
         with self.lock, self.db:
             rows = self.db.execute(
                 "SELECT id, thread_id FROM threads WHERE machine_id=?", (machine_id,)
             ).fetchall()
-            removed = [row for row in rows if row["thread_id"] not in retained]
+            removed = [
+                row
+                for row in rows
+                if row["thread_id"] not in retained and row["thread_id"].startswith("agy:") == agy
+            ]
             self.db.executemany("DELETE FROM threads WHERE id=?", [(row["id"],) for row in removed])
             for row in removed:
                 self._threads_cache.pop(row["id"], None)

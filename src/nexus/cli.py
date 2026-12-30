@@ -56,7 +56,9 @@ def _print(value: Any) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="nexus", description="跨机器 Codex 会话控制台")
+    parser = argparse.ArgumentParser(
+        prog="nexus", description="跨机器 Codex 和 Antigravity 会话控制台"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     serve = sub.add_parser("serve", help="启动 Web 界面和 HTTP API")

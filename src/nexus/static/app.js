@@ -51,6 +51,7 @@ const state = {
 };
 const endpoint = () => threadPath(state.selected.machineId, state.selected.threadId);
 const selectedKey = () => state.selected && `${state.selected.machineId}/${state.selected.threadId}`;
+const agySession = () => view.isAgy(state.selected?.threadId);
 const machine = id => state.machines.find(machine => machine.id === id);
 const trackedThread = thread => Boolean(machine(thread.machineId)?.projects?.includes(thread.cwd));
 const listedThread = thread => thread.threadSource !== 'nexus-side' && !thread.source?.subAgent;
@@ -439,8 +440,9 @@ function refreshComposer() {
   const stopping = control?.execution === 'stopping';
   const running = !paused && (stopping || state.settings.activeSubagents > 0 || view.isRunning(state.detail) || conversation.turns.some(turn => ['inProgress', 'active'].includes(turn.status)));
   goalPanel.render({ running, disabled: conversation.loading || state.sending || Boolean(state.editing?.saving) || stopping || control?.phase === 'switching' });
+  if (agySession()) $('composer-goal').hidden = true;
   const goalControls = conversation.goal && conversation.goal.status !== 'complete';
-  const resumable = paused || (!goalControls && !running && conversation.turns.at(-1)?.status === 'interrupted');
+  const resumable = paused || (!agySession() && !goalControls && !running && conversation.turns.at(-1)?.status === 'interrupted');
   const attachments = state.attachments.get(selectedKey()) || [];
   const skills = state.skillInputs.get(selectedKey()) || [];
   $('new-thread-action').hidden = conversation.loading || !state.detail?.cwd
@@ -499,11 +501,18 @@ function refreshTurnTimer() {
 function renderSessionControls() {
   const model = state.settings.model;
   const effort = state.settings.reasoningEffort;
+  const agy = agySession();
+  const hasEfforts = composer.reasoningEfforts(state.currentModels, model).length > 0;
+  $('composer-effort').closest('.composer-effort').hidden = agy && !hasEfforts;
+  if (agy) {
+    updateSelectOptions($('composer-agy-mode'), composer.agyModeOptions(state.settings.agyMode));
+    setSettingsDisabled($('composer-agy-mode'), conversation.loading, state.settingsSaving);
+  }
   updateSelectOptions($('composer-model'), composer.modelOptions(state.currentModels, model));
   updateSelectOptions($('composer-effort'), composer.effortOptions(state.currentModels, model, effort));
   setSettingsDisabled($('composer-model'), conversation.loading, state.settingsSaving);
   const ultra = effort === 'ultra';
-  setSettingsDisabled($('composer-effort'), conversation.loading || ultra || !composer.reasoningEfforts(state.currentModels, model).length, state.settingsSaving);
+  setSettingsDisabled($('composer-effort'), conversation.loading || ultra || !hasEfforts, state.settingsSaving);
   $('composer-ultra').hidden = !ultra && !composer.supportsUltra(state.currentModels, model);
   $('composer-ultra').classList.toggle('enabled', ultra);
   $('composer-ultra').setAttribute('aria-pressed', String(ultra));
@@ -520,7 +529,8 @@ function renderSessionControls() {
   const permissions = { never: t("直接执行"), 'on-request': t("按需审批"), untrusted: t("不信任") };
   const permissionLabel = permissions[state.settings.approvalPolicy] || t("权限");
   if ($('permission-label').textContent !== permissionLabel) $('permission-label').textContent = permissionLabel;
-  const compactions = conversation.compactions?.size ?? null;
+  $('context-usage').hidden = agy && !state.tokenUsage;
+  const compactions = agy ? null : conversation.compactions?.size ?? null;
   const contextSignature = JSON.stringify([locale(), state.tokenUsage, compactions]);
   if (contextSignature !== state.contextSignature) {
     state.contextSignature = contextSignature;
@@ -570,7 +580,7 @@ function renderHeader() {
   $('thread-title').textContent = view.titleOf(thread);
   $('thread-id').textContent = thread.id.slice(-6).toLowerCase();
   if (state.section === 'sessions') document.title = `${view.titleOf(thread)} · Nexus`;
-  $('thread-compactions').hidden = conversation.compactions === null;
+  $('thread-compactions').hidden = agySession() || conversation.compactions === null;
   $('thread-compactions').textContent = conversation.compactions === null ? '' : t("已压缩 {0} 次", conversation.compactions.size);
   const feedback = conversationFeedback(conversationContext());
   $('thread-status').textContent = feedback.label;
@@ -588,7 +598,7 @@ function renderConversation(forceBottom = false, restoredScrollTop, { preserveBo
   const scrollTop = restoredScrollTop ?? oldTop;
   const running = view.isRunning(state.detail) || conversation.turns.some(view.isTurnRunning);
   conversationRenderer.render(conversation.loading ? [] : conversation.visibleTurns, state.threads, {
-    settings: state.settings,
+    settings: state.settings, editableHistory: !agySession(),
     editing: state.editing, busy: state.sending, running, machineId: state.selected?.machineId, cwd: state.detail?.cwd,
   });
   $('history-loading').hidden = !conversation.loading;
@@ -939,9 +949,23 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   conversationRenderer = cached?.renderer || new ConversationRenderer($('conversation'));
   $('conversation').replaceChildren();
   state.selected = { machineId, threadId, archived };
-  sidePanel.setParent({ machineId, threadId }).catch(error => sidePanel.error(error));
-  developerPanel.select({ machineId, threadId });
-  contextPanel.select({ machineId, threadId });
+  const agy = agySession();
+  const codexSelection = agy ? null : { machineId, threadId };
+  sidePanel.setParent(codexSelection).catch(error => sidePanel.error(error));
+  developerPanel.select(codexSelection);
+  contextPanel.select(codexSelection);
+  $('toggle-side').hidden = agy;
+  $('composer-options').hidden = agy;
+  $('composer-options-menu').hidePopover();
+  $('composer-agy-mode').closest('.composer-mode').hidden = !agy;
+  for (const action of ['agents', 'tasks', 'developer-inputs', 'context-usage']) {
+    document.querySelectorAll(`[data-thread-action="${action}"]`).forEach(button => { button.hidden = agy; });
+  }
+  if (agy) {
+    clearTimeout(agentsRefreshTimer);
+    state.agentsOpen = state.tasksOpen = false;
+    renderTasks();
+  }
   state.editing = null;
   const knownAgent = state.agentsMachine === machineId ? state.agents.find(agent => agent.id === threadId) : null;
   state.detail = {
@@ -958,7 +982,7 @@ async function selectThread(machineId, threadId, { archived = Boolean(state.thre
   };
   state.settings = cached?.settings || {};
   state.tokenUsage = cached?.tokenUsage ?? null;
-  state.currentModels = state.models.get(machineId) || [];
+  state.currentModels = composer.sessionModels(state.models.get(machineId) || [], threadId);
   state.tasks = [];
   if (!knownAgent) {
     state.agents = [];
@@ -1007,7 +1031,7 @@ function loadModels(machineId) {
     modelRequests.set(machineId, api(`/machines/${encodeURIComponent(machineId)}/models`).then(({ data }) => {
       state.models.set(machineId, data);
       if (state.selected?.machineId === machineId) {
-        state.currentModels = data;
+        state.currentModels = composer.sessionModels(data, state.selected.threadId);
         renderSessionControls();
         sidePanel.renderControls();
       }
@@ -1058,12 +1082,16 @@ async function toggleUltra() {
 function refreshEffortField(models, model, effortId, ultraId, { effort, includeDefault = false, defaultEffort } = {}) {
   const select = $(effortId);
   const toggle = $(ultraId);
+  const agy = view.isAgy(model);
+  const hidden = agy && !composer.reasoningEfforts(models, model).length;
+  select.closest('.field').hidden = hidden;
+  toggle.closest('.switch-field').hidden = agy;
   toggle.disabled = !composer.supportsUltra(models, model);
   if (toggle.disabled) toggle.checked = false;
   if (effort !== undefined) select.dataset.standardEffort = effort;
   const standard = includeDefault && !select.dataset.standardEffort ? '' : composer.standardEffort(models, model, select.dataset.standardEffort);
   select.innerHTML = composer.effortOptions(models, model, toggle.checked ? 'ultra' : standard, { includeDefault, defaultEffort });
-  select.disabled = toggle.checked;
+  select.disabled = hidden || toggle.checked;
   select.onchange = () => { select.dataset.standardEffort = select.value; };
 }
 
@@ -1082,7 +1110,7 @@ async function sendMessage(event) {
   if (text === '/' && state.slashCommands.length) return executeSlash(state.slashCommands[state.slashIndex].name);
   if (/^\/[a-z-]+(?:\s|$)/i.test(text)) {
     const [, name, args = ''] = text.match(/^\/([a-z-]+)(?:\s+([\s\S]*))?$/i);
-    const command = composer.slashCommands().find(command => command.name === name.toLowerCase());
+    const command = availableCommands().find(command => command.name === name.toLowerCase());
     if (command) return executeSlash(command.name, args);
     toast({ messageTemplate: "未知命令 /{0}", messageValues: [name] }, true);
     return;
@@ -1437,6 +1465,7 @@ async function removeProject(button) {
 }
 
 async function createProjectThread({ machineId, cwd }, button) {
+  if (machine(machineId)?.agyAvailable) return newThreadModal({ machineId, cwd });
   button.disabled = true;
   try {
     const result = await api(`/machines/${encodeURIComponent(machineId)}/threads`, { method: 'POST', body: { cwd } });
@@ -1458,51 +1487,58 @@ async function newThreadModal({ machineId, cwd } = {}) {
   const project = currentProject();
   const initialMachine = machine(machineId || project?.machineId) || machine(state.selected?.machineId) || state.machines.find(machine => machine.status === 'connected') || state.machines[0];
   const initialCwd = cwd ?? (project?.machineId === initialMachine.id ? project.cwd : initialMachine.projects?.[0] || '');
+  const defaultsRequest = api('/session-defaults');
+  const catalog = async id => {
+    try {
+      const [defaults, models] = await Promise.all([defaultsRequest, loadModels(id)]);
+      return { defaults, models };
+    } catch (error) {
+      return { defaults: { models: {} }, models: [], error };
+    }
+  };
+  const initial = await catalog(initialMachine.id);
+  if ($('modal').open) return;
   openModal({
     title: t("新会话"), submitLabel: t("创建会话"),
-    body: `<label class="field"><span data-i18n="执行机器">${t("执行机器")}</span><select name="machineId" id="new-machine">${state.machines.map(machine => `<option value="${view.h(machine.id)}" ${machine.id === initialMachine.id ? 'selected' : ''}>${view.h(machine.name)}${machine.status === 'connected' ? '' : t(" · 未连接")}</option>`).join('')}</select></label><label class="field"><span data-i18n="工作目录">${t("工作目录")}</span><input name="cwd" id="new-cwd" value="${view.h(initialCwd)}" list="project-paths" placeholder="${t("执行机器上的项目目录")}" data-i18n-placeholder="执行机器上的项目目录"><datalist id="project-paths">${(initialMachine.projects || []).map(path => `<option value="${view.h(path)}">`).join('')}</datalist></label><label class="field"><span data-i18n="模型">${t("模型")}</span><select name="model" id="new-model"><option value="" data-i18n="默认">${t("默认")}</option></select></label><label class="field"><span data-i18n="推理强度">${t("推理强度")}</span><select name="effort" id="new-effort"><option value="" data-i18n="默认">${t("默认")}</option></select></label>${composer.ultraField('new-ultra')}${composer.agentLimitField(null, 'new-max-subagents')}<details class="advanced-fields"><summary data-i18n="权限设置">${t("权限设置")}</summary><label class="field"><span data-i18n="文件访问">${t("文件访问")}</span><select name="sandbox"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="read-only" data-i18n="只读">${t("只读")}</option><option value="workspace-write" data-i18n="工作目录可写">${t("工作目录可写")}</option><option value="danger-full-access" data-i18n="完整访问">${t("完整访问")}</option></select></label><label class="field"><span data-i18n="执行审批">${t("执行审批")}</span><select name="approvalPolicy"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="on-request" data-i18n="按需请求">${t("按需请求")}</option><option value="never" data-i18n="直接执行">${t("直接执行")}</option></select></label></details>`,
+    body: `<label class="field"><span data-i18n="执行机器">${t("执行机器")}</span><select name="machineId" id="new-machine">${state.machines.map(machine => `<option value="${view.h(machine.id)}" ${machine.id === initialMachine.id ? 'selected' : ''}>${view.h(machine.name)}${machine.status === 'connected' ? '' : t(" · 未连接")}</option>`).join('')}</select></label><label class="field"><span data-i18n="工作目录">${t("工作目录")}</span><input name="cwd" id="new-cwd" value="${view.h(initialCwd)}" list="project-paths" placeholder="${t("执行机器上的项目目录")}" data-i18n-placeholder="执行机器上的项目目录"><datalist id="project-paths">${(initialMachine.projects || []).map(path => `<option value="${view.h(path)}">`).join('')}</datalist></label><label class="field"><span data-i18n="模型">${t("模型")}</span><select name="model" id="new-model"><option value="" data-i18n="默认">${t("默认")}</option></select></label><label class="field"><span data-i18n="推理强度">${t("推理强度")}</span><select name="effort" id="new-effort"><option value="" data-i18n="默认">${t("默认")}</option></select></label>${composer.ultraField('new-ultra')}<label class="field" hidden><span data-i18n="执行模式">${t("执行模式")}</span><select name="agyMode" id="new-agy-mode" disabled>${composer.agyModeOptions()}</select></label><fieldset id="new-codex-settings">${composer.agentLimitField(null, 'new-max-subagents')}<details class="advanced-fields"><summary data-i18n="权限设置">${t("权限设置")}</summary><label class="field"><span data-i18n="文件访问">${t("文件访问")}</span><select name="sandbox"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="read-only" data-i18n="只读">${t("只读")}</option><option value="workspace-write" data-i18n="工作目录可写">${t("工作目录可写")}</option><option value="danger-full-access" data-i18n="完整访问">${t("完整访问")}</option></select></label><label class="field"><span data-i18n="执行审批">${t("执行审批")}</span><select name="approvalPolicy"><option value="" data-i18n="沿用远端设置">${t("沿用远端设置")}</option><option value="on-request" data-i18n="按需请求">${t("按需请求")}</option><option value="never" data-i18n="直接执行">${t("直接执行")}</option></select></label></details></fieldset>`,
     afterRender: () => {
       const machineSelect = $('new-machine');
-      const defaultsRequest = api('/session-defaults');
-      let defaults = { models: {} };
+      let { defaults, models } = initial;
       const fillEfforts = () => {
-        const models = state.models.get(machineSelect.value) || [];
         const selected = $('new-model').value;
         const sharedModel = models.find(model => composer.modelId(model) === defaults.model);
         const model = selected || (sharedModel ? defaults.model : composer.modelId(models.find(model => model.isDefault) || {}));
+        const agy = view.isAgy(model);
+        $('new-codex-settings').hidden = $('new-codex-settings').disabled = agy;
+        $('new-agy-mode').closest('.field').hidden = $('new-agy-mode').disabled = !agy;
         const preferred = selected || sharedModel ? defaults.models[model]?.effort : undefined;
         refreshEffortField(models, model, 'new-effort', 'new-ultra', {
           includeDefault: true, defaultEffort: composer.supportedEffort(models, model, preferred),
         });
       };
-      const fillModels = async id => {
-        try {
-          const [saved, models] = await Promise.all([
-            defaultsRequest,
-            loadModels(id),
-          ]);
-          if (!machineSelect.isConnected || !$('modal').open || machineSelect.value !== id) return;
-          defaults = saved;
-          const preset = models.find(model => composer.modelId(model) === defaults.model);
-          const label = preset ? t("{0} · 默认", preset.displayName || defaults.model) : t("默认");
-          $('new-model').innerHTML = composer.modelOptions(models, '', label);
-          $('new-effort').dataset.standardEffort = '';
-          fillEfforts();
-        } catch (error) {
-          if (!machineSelect.isConnected || !$('modal').open || machineSelect.value !== id) return;
-          setFeedback($('modal-error'), error);
-          $('modal-error').hidden = false;
-        }
+      const fillModels = result => {
+        ({ defaults, models } = result);
+        const preset = models.find(model => composer.modelId(model) === defaults.model);
+        const label = preset ? t("{0} · 默认", preset.displayName || defaults.model) : t("默认");
+        $('new-model').innerHTML = composer.modelOptions(models, '', label);
+        $('new-effort').dataset.standardEffort = '';
+        fillEfforts();
+        if (result.error) setFeedback($('modal-error'), result.error);
+        $('modal-error').hidden = !result.error;
       };
       $('new-model').onchange = () => { $('new-effort').dataset.standardEffort = ''; fillEfforts(); };
       $('new-ultra').onchange = fillEfforts;
-      machineSelect.onchange = event => {
+      machineSelect.onchange = async event => {
         const current = machine(event.target.value);
         $('new-cwd').value = current.projects?.[0] || '';
         $('project-paths').innerHTML = (current.projects || []).map(path => `<option value="${view.h(path)}">`).join('');
-        fillModels(current.id);
+        $('modal-submit').disabled = $('new-model').disabled = true;
+        const result = await catalog(current.id);
+        if (!machineSelect.isConnected || !$('modal').open || machineSelect.value !== current.id) return;
+        fillModels(result);
+        $('modal-submit').disabled = $('new-model').disabled = false;
       };
-      fillModels(initialMachine.id);
+      fillModels(initial);
     },
     onSubmit: async form => {
       const values = Object.fromEntries(form);
@@ -1539,10 +1575,26 @@ function renameModal() {
 
 function infoModal() {
   const thread = state.detail;
-  const parent = thread.forkedFromId;
+  const { model, reasoningEffort, agyMode, collaborationMode, serviceTier } = state.settings;
+  const agy = agySession();
+  const mode = agy ? composer.agyModeLabel(agyMode) : collaborationMode?.mode === 'plan' ? t("计划") : t("默认");
+  const rows = [
+    [t("执行机器"), machine(state.selected.machineId)?.name],
+    [t("工作目录"), thread.cwd],
+    [t("会话 ID"), thread.id, true],
+    [t("状态"), view.statusLabel(thread)],
+    [t("会话后端"), agy ? 'Antigravity (agy)' : 'Codex'],
+    [t("模型"), model],
+    (!agy || reasoningEffort) && [t("推理强度"), reasoningEffort === 'ultra' ? 'Auto' : composer.effortLabel(reasoningEffort)],
+    !agy && ['Ultra', reasoningEffort === 'ultra' ? t("开启") : t("已关闭")],
+    !agy && [t("服务档位"), serviceTier],
+    [t("模式"), mode],
+    thread.forkedFromId && [t("来源会话"), thread.forkedFromId, true],
+  ].filter(Boolean);
+  const context = agy && !state.tokenUsage ? '' : `<div class="status-context">${composer.contextContents(state.tokenUsage)}</div>`;
   openModal({
     title: t("会话信息"), footer: false,
-    body: `<dl class="info-grid"><dt data-i18n="执行机器">${t("执行机器")}</dt><dd>${view.h(machine(state.selected.machineId)?.name)}</dd><dt data-i18n="工作目录">${t("工作目录")}</dt><dd>${view.h(thread.cwd)}</dd><dt data-i18n="会话 ID">${t("会话 ID")}</dt><dd><code>${view.h(thread.id)}</code></dd><dt data-i18n="状态">${t("状态")}</dt><dd>${view.h(view.statusLabel(thread))}</dd><dt data-i18n="模型">${t("模型")}</dt><dd>${view.h(state.settings.model || '—')}</dd><dt data-i18n="推理强度">${t("推理强度")}</dt><dd>${view.h(state.settings.reasoningEffort === 'ultra' ? 'Auto' : composer.effortLabel(state.settings.reasoningEffort) || '—')}</dd><dt>Ultra</dt><dd>${state.settings.reasoningEffort === 'ultra' ? t("开启") : t("已关闭")}</dd><dt data-i18n="服务档位">${t("服务档位")}</dt><dd>${view.h(state.settings.serviceTier || '—')}</dd><dt data-i18n="模式">${t("模式")}</dt><dd>${state.settings.collaborationMode?.mode === 'plan' ? t("计划") : t("默认")}</dd>${parent ? `<dt data-i18n="来源会话">${t("来源会话")}</dt><dd><code>${view.h(parent)}</code></dd>` : ''}</dl><div class="status-context">${composer.contextContents(state.tokenUsage)}</div>`,
+    body: `<dl class="info-grid">${rows.map(([label, value, code]) => `<dt>${label}</dt><dd>${code ? `<code>${view.h(value)}</code>` : view.h(value || '—')}</dd>`).join('')}</dl>${context}`,
   });
 }
 
@@ -1611,6 +1663,7 @@ function permissionsModal() {
 }
 
 async function setPlanMode(mode) {
+  if (agySession()) return patchSettings({ agyMode: mode });
   await patchSettings({ collaborationMode: {
     mode,
     settings: { model: state.settings.model, reasoning_effort: state.settings.reasoningEffort || null, developer_instructions: null },
@@ -1688,11 +1741,22 @@ function closeSlashMenu() {
   $('message-input').setAttribute('aria-expanded', 'false');
 }
 
+const agyCommands = new Set(['model', 'effort', 'status', 'new', 'fork', 'rename', 'archive', 'plan', 'diff']);
+
+function availableCommands() {
+  return composer.slashCommands().filter(({ name }) => {
+    if (agySession() && !agyCommands.has(name)) return false;
+    if (name === 'effort' && agySession()) return composer.reasoningEfforts(state.currentModels, state.settings.model).length;
+    if (name === 'fast') return composer.speedTiers(state.currentModels, state.settings.model).length > 1;
+    return true;
+  });
+}
+
 function updateSlashMenu() {
   const input = $('message-input');
   const match = input.value.match(/^\/([a-z-]*)$/i);
   if (!match || state.slashDismissed || input.selectionStart !== input.value.length) { closeSlashMenu(); return; }
-  state.slashCommands = composer.slashCommands().filter(command => command.name.startsWith(match[1].toLowerCase()) && (command.name !== 'fast' || composer.speedTiers(state.currentModels, state.settings.model).length > 1));
+  state.slashCommands = availableCommands().filter(command => command.name.startsWith(match[1].toLowerCase()));
   if (!state.slashCommands.length) { closeSlashMenu(); return; }
   state.slashIndex = Math.min(state.slashIndex, state.slashCommands.length - 1);
   renderSlashMenu();
@@ -1708,6 +1772,14 @@ function renderSlashMenu() {
 
 async function executeSlash(name, args = '') {
   closeSlashMenu();
+  if (name === 'model' && args) {
+    const model = state.currentModels.find(item => item.displayName === args.trim() || composer.modelId(item) === `agy:${args.trim()}`);
+    if (model) args = composer.modelId(model);
+    if (view.isAgy(args.trim()) !== agySession()) {
+      toast("所选模型不可用", true);
+      return;
+    }
+  }
   if (name === 'side' || name === 'btw') {
     if (!state.selected || state.sending || state.uploadingFiles) return;
     const key = selectedKey();
@@ -1751,7 +1823,8 @@ async function executeSlash(name, args = '') {
   }
   if (name === 'review') return reviewModal();
   if (name === 'plan') {
-    await setPlanMode(state.settings.collaborationMode?.mode === 'plan' ? 'default' : 'plan');
+    const mode = agySession() ? state.settings.agyMode : state.settings.collaborationMode?.mode;
+    await setPlanMode(mode === 'plan' ? 'default' : 'plan');
     if (args) { $('message-input').value = args; saveDraft(); await sendMessage(); }
     return;
   }
@@ -2191,6 +2264,7 @@ $('slash-menu').addEventListener('click', run(async event => {
   if (option) await executeSlash(state.slashCommands[Number(option.dataset.slashIndex)].name);
 }));
 $('composer-model').addEventListener('change', run(setModel));
+$('composer-agy-mode').addEventListener('change', run(() => patchSettings({ agyMode: $('composer-agy-mode').value })));
 $('composer-effort').addEventListener('change', run(setEffort));
 $('composer-ultra').addEventListener('click', run(toggleUltra));
 $('composer-fast').addEventListener('click', run(toggleFast));

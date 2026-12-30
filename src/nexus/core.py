@@ -16,7 +16,9 @@ from typing import Any
 from uuid import uuid4
 
 from .accounts import AccountLimits
+from .acp import is_agy
 from .agent_limits import AgentLimits, model_service_tiers
+from .agy import Antigravity
 from .commands import CommandExecutor
 from .connections import MachineConnections
 from .context_records import ContextRecords
@@ -92,6 +94,7 @@ class SessionService:
         self.tool_context = ToolContext(self)
         self.accounts = AccountLimits(self)
         self.runtime = MachineConnections(self)
+        self.agy = Antigravity(self)
         self.history_watch = HistoryWatch(self)
         self.files = FileTransfers(self.machine, self.rpc, self.store.directory / "tmp")
         self.commands = CommandExecutor(self.machine)
@@ -150,6 +153,7 @@ class SessionService:
 
     async def close(self) -> None:
         self.closing = True
+        await self.agy.close()
         await self.agent_limits.close()
         await self.terminals.close()
         await self.history_watch.close()
@@ -347,8 +351,9 @@ class SessionService:
         self, machine_id: str, method: str, params: dict, received_at: float | None = None
     ) -> None:
         received_at = monotonic() if received_at is None else received_at
-        await self.agent_limits.native_event(machine_id, method, params)
         control_thread = params.get("threadId") or params.get("thread", {}).get("id")
+        if not is_agy(control_thread):
+            await self.agent_limits.native_event(machine_id, method, params)
         if self.agent_limits.suppressed(machine_id, control_thread) and method in {
             "thread/started",
             "thread/closed",
@@ -488,8 +493,10 @@ class SessionService:
             overrides = self.agent_limits.resolve_subagent_settings(*key)
             params = {**params, "threadSettings": {**params["threadSettings"], **overrides}}
         await self.sessions.apply_event(machine_id, method, params)
-        if method == "thread/tokenUsage/updated" and not self.tool_context.has_thread(
-            machine_id, thread_id
+        if (
+            method == "thread/tokenUsage/updated"
+            and not is_agy(thread_id)
+            and not self.tool_context.has_thread(machine_id, thread_id)
         ):
             task = asyncio.create_task(self._remember_prefill_model(machine_id, thread_id))
             self.observer_tasks.add(task)
@@ -567,7 +574,11 @@ class SessionService:
                 task.add_done_callback(self.observer_tasks.discard)
             else:
                 history_changed = True
-        if history_changed and not is_side(self.sessions.thread_details.get(key, {})):
+        if (
+            history_changed
+            and not is_agy(thread_id)
+            and not is_side(self.sessions.thread_details.get(key, {}))
+        ):
             self.search_sync.wake(
                 machine_id,
                 thread_id,
@@ -660,7 +671,12 @@ class SessionService:
 
     def _machine_view(self, machine: dict) -> dict:
         default = "connected" if self.demo else "disconnected"
-        return {**machine, **self.runtime.status.get(machine["id"], {"status": default})}
+        agy = self.agy.hosts.get(machine["id"])
+        return {
+            **machine,
+            **self.runtime.status.get(machine["id"], {"status": default}),
+            "agyAvailable": bool(agy and agy.email),
+        }
 
     async def _machine_event(self, machine_id: str) -> None:
         self.accounts.invalidate()
@@ -713,6 +729,8 @@ class SessionService:
             await self.database.run(self.store.save)
         await self._machine_event(machine_id)
         if projects_changed:
+            if machine_id in self.agy.hosts:
+                self.agy.discover(machine_id)
             self.search_sync.wake(machine_id)
         return self._machine_view(machine)
 
@@ -743,6 +761,8 @@ class SessionService:
             if not self.demo:
                 await self.database.run(self.store.save)
             await self._machine_event(machine_id)
+            if machine_id in self.agy.hosts:
+                self.agy.discover(machine_id)
             self.search_sync.wake(machine_id)
         return self._machine_view(machine)
 
@@ -873,6 +893,8 @@ class SessionService:
         *,
         active_only: bool = False,
     ) -> None:
+        if is_agy(thread_id):
+            return
         key = (machine_id, thread_id)
         await self.message_history.ready(machine_id, thread_id)
         if (
@@ -1041,6 +1063,12 @@ class SessionService:
     async def rpc(self, machine_id: str, method: str, params: dict | None = None) -> dict:
         self.machine(machine_id)
         params = params or {}
+        if is_agy(params.get("threadId")) or (
+            method == "thread/start" and is_agy(params.get("model"))
+        ):
+            return await self.agy.host(machine_id).rpc(method, params)
+        if is_agy(params.get("model")):
+            raise NexusError("请选择 Codex 模型")
         key = (machine_id, params.get("threadId"))
         title_thread = None
         if method == "turn/start" and (fresh := self.sessions.fresh_threads.get(key)):
@@ -1236,6 +1264,8 @@ class SessionService:
     async def read_thread(
         self, machine_id: str, thread_id: str, *, include_shared_context: bool = True
     ) -> dict:
+        if is_agy(thread_id):
+            return await self.rpc(machine_id, "thread/read", {"threadId": thread_id})
         try:
             switching = self.agent_limits.suppressed(machine_id, thread_id)
             cached = self.sessions.thread_details.get((machine_id, thread_id))
@@ -1366,6 +1396,14 @@ class SessionService:
                         )
                     ):
                         threads.append(thread)
+                if agy := self.agy.hosts.get(machine["id"]):
+                    threads.extend(
+                        t.summary()
+                        for t in agy.threads.values()
+                        if t.client
+                        and t.details["cwd"] in directories
+                        and params.get("archived") in (None, t.details["archived"])
+                    )
                 if term := params.get("searchTerm"):
                     term = term.lower()
                     threads = [
@@ -1520,6 +1558,19 @@ class SessionService:
         return {"data": threads, "nextCursor": next_cursor}
 
     async def fork_thread(self, machine_id: str, thread_id: str, params: dict) -> dict:
+        if is_agy(thread_id):
+            if any(params.get(k) for k in ("turnId", "lastTurnId", "beforeTurnId", "lastItemId")):
+                raise NexusError("Antigravity 仅支持完整会话分叉")
+            host = self.agy.host(machine_id)
+            async with self.fork_locks[machine_id]:
+                source = await host.get(thread_id)
+                if source.task:
+                    raise NexusError("请先停止当前任务", status_code=409)
+                name = await self._fork_name(machine_id, source.summary())
+                result = await host.create(params, source)
+                await host.threads[result["thread"]["id"]].rename(name)
+                result["thread"]["name"] = name
+                return result
         item_id = params.get("lastItemId")
         if not item_id:
             return await self._fork_thread(machine_id, thread_id, params)
@@ -1576,7 +1627,13 @@ class SessionService:
                 if not cursor:
                     return result
 
-        for group in await asyncio.gather(names(False), names(True)):
+        if is_agy(source["id"]):
+            groups = [
+                [t.details.get("name") or "" for t in self.agy.host(machine_id).threads.values()]
+            ]
+        else:
+            groups = await asyncio.gather(names(False), names(True))
+        for group in groups:
             for name in group:
                 if existing := pattern.fullmatch(name):
                     number = max(number, int(existing[1]) + 1)
@@ -1778,6 +1835,9 @@ class SessionService:
         limit: int = 30,
         item_limit: int | None = None,
     ) -> dict:
+        if is_agy(thread_id):
+            thread = await self.agy.host(machine_id).get(thread_id)
+            return await thread.snapshot(cursor, limit, item_limit)
         await self.message_history.ready(machine_id, thread_id)
         key = (machine_id, thread_id)
         use_items = bool(
@@ -1880,6 +1940,8 @@ class SessionService:
         include_shared_context: bool = True,
         bootstrap_full: bool = True,
     ) -> dict:
+        if is_agy(thread_id):
+            return (await self.agy.host(machine_id).get(thread_id)).state()
         await self.message_history.ready(machine_id, thread_id)
         key = (machine_id, thread_id)
         result = await self.read_thread(machine_id, thread_id, include_shared_context=False)
@@ -2032,6 +2094,9 @@ class SessionService:
         item_limit: int | None = None,
         include_shared_context: bool = True,
     ) -> dict:
+        if is_agy(thread_id):
+            thread = await self.agy.host(machine_id).get(thread_id)
+            return await thread.snapshot(None, limit, item_limit)
         await self.message_history.ready(machine_id, thread_id)
         key = (machine_id, thread_id)
         if item_limit is not None and not self.demo:
@@ -2209,10 +2274,25 @@ class SessionService:
 
     async def apply_session_defaults(self, machine_id: str, params: dict) -> None:
         defaults = self.store.session_defaults
-        if not defaults.get("model") and not defaults["models"]:
-            return
         config = params.get("config") or {}
         model = params.get("model") or config.get("model")
+        if is_agy(model or defaults.get("model")):
+            if not model:
+                host = self.agy.hosts.get(machine_id)
+                if not host or not any(
+                    entry["model"] == defaults["model"] for entry in await host.presets()
+                ):
+                    return
+                model = defaults["model"]
+            params["model"] = model
+            if "model_reasoning_effort" not in config and (
+                saved := defaults["models"].get(model, {}).get("effort")
+            ):
+                params["config"] = {**config, "model_reasoning_effort": saved}
+            return
+        params.pop("agyMode", None)
+        if not defaults.get("model") and not defaults["models"]:
+            return
         model_provider = params.get("modelProvider") or config.get("model_provider")
         result = await self.rpc(
             machine_id, "model/list", {"modelProvider": model_provider} if model_provider else {}
@@ -2245,6 +2325,11 @@ class SessionService:
         settings: dict,
         save_defaults: list[str] | None = None,
     ) -> dict:
+        if is_agy(thread_id):
+            thread = await self.agy.host(machine_id).get(thread_id)
+            return await thread.change(settings, save_defaults)
+        if is_agy(settings.get("model")):
+            raise NexusError("请选择 Codex 模型")
         if self.agent_limits.suppressed(machine_id, thread_id):
             raise NexusError("子代理上限正在切换，请完成后再修改", status_code=409)
         previous = await self.thread_state(machine_id, thread_id)
@@ -2358,6 +2443,8 @@ class SessionService:
             return {"goal": None, "supported": False}
 
     async def update_goal(self, machine_id: str, thread_id: str, body: dict) -> dict:
+        if is_agy(thread_id):
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
         if body.get("status") == "active" and body.get("origin", "user") == "user":
             if self.agent_limits.suppressed(machine_id, thread_id):
                 raise NexusError("子代理上限正在切换，请完成后再恢复", status_code=409)
@@ -2379,6 +2466,8 @@ class SessionService:
             return await self.rpc(machine_id, "thread/goal/set", params)
 
     async def stop_goal(self, machine_id: str, thread_id: str, origin: str = "user") -> dict:
+        if is_agy(thread_id):
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
         async with self.turn_locks[(machine_id, thread_id)]:
             await self.agent_limits.goal_changed(machine_id, thread_id)
             result = await self.rpc(
@@ -2412,6 +2501,10 @@ class SessionService:
         return None
 
     async def send_message(self, machine_id: str, thread_id: str, body: dict) -> dict:
+        if is_agy(thread_id):
+            thread = await self.agy.host(machine_id).get(thread_id)
+            async with self.turn_locks[(machine_id, thread_id)]:
+                return await thread.send(body)
         if await self.agent_limits.gate_message(machine_id, thread_id, body):
             return {"mode": "queued", "queued": True}
         async with self.turn_locks[(machine_id, thread_id)]:
@@ -2421,6 +2514,11 @@ class SessionService:
         key = (machine_id, thread_id)
         params = {"threadId": thread_id}
         async with self.turn_locks[key]:
+            if is_agy(thread_id):
+                thread = await self.agy.host(machine_id).get(thread_id, load=False)
+                if discard_empty and thread.transcript and not thread.transcript.turns:
+                    return await thread.discard()
+                return await thread.archive(True)
             fresh = self.sessions.fresh_threads.get(key)
             if discard_empty and fresh and not fresh["turns"] and not fresh["archived"]:
                 await self.rpc(machine_id, "thread/delete", params)
@@ -2428,6 +2526,8 @@ class SessionService:
             return await self.rpc(machine_id, "thread/archive", params)
 
     async def resume_turn(self, machine_id: str, thread_id: str, turn_id: str) -> dict:
+        if is_agy(thread_id):
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
         async with self.turn_locks[(machine_id, thread_id)]:
             history = await self.history(machine_id, thread_id, limit=1)
             latest = next(iter(history["data"]), None)
@@ -2514,6 +2614,8 @@ class SessionService:
                     raise NexusError("机器连接已断开", status_code=503)
 
     async def edit_message(self, machine_id: str, thread_id: str, item_id: str, body: dict) -> dict:
+        if is_agy(thread_id):
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
         turn_id, text = body.get("turnId"), body.get("text")
         if not turn_id or not isinstance(text, str):
             raise NexusError("编辑消息需要 turnId 和 text")
@@ -2592,6 +2694,8 @@ class SessionService:
     async def regenerate_turn(
         self, machine_id: str, thread_id: str, turn_id: str, body: dict
     ) -> dict:
+        if is_agy(thread_id):
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
         async with self.turn_locks[(machine_id, thread_id)]:
             state = await self.thread_state(machine_id, thread_id)
             cursor = None
@@ -2668,6 +2772,8 @@ class SessionService:
     async def regenerate_message(
         self, machine_id: str, thread_id: str, item_id: str, body: dict
     ) -> dict:
+        if is_agy(thread_id):
+            raise NexusError("Antigravity 不支持此操作", status_code=409)
         turn_id = body.get("turnId")
         if not turn_id:
             raise NexusError("重新生成消息需要 turnId")
@@ -2795,6 +2901,9 @@ class SessionService:
         return {"turnId": turn_id, "mode": mode}
 
     async def interrupt(self, machine_id: str, thread_id: str, turn_id: str | None = None) -> dict:
+        if is_agy(thread_id):
+            thread = await self.agy.host(machine_id).get(thread_id, load=False)
+            return await thread.interrupt(turn_id)
         return await self.agent_limits.pause(machine_id, thread_id, turn_id)
 
     async def get_requests(
@@ -2812,7 +2921,11 @@ class SessionService:
             if key not in self.pending_requests:
                 raise NexusError("该请求已结束", status_code=404)
             request = self.pending_requests[key]
-            if self.demo_network:
+            if is_agy(request.get("threadId")):
+                await self.agy.host(request["machineId"]).respond(
+                    self.native_request_ids[key], result.get("decision")
+                )
+            elif self.demo_network:
                 await self.demo_network.respond(
                     request["machineId"], self.native_request_ids[key], result
                 )

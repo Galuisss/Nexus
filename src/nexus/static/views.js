@@ -17,6 +17,7 @@ export const titleOf = thread => {
   return preview.length > 60 ? `${preview.slice(0, 59)}…` : preview || t("新会话");
 };
 export const threadKey = thread => `${thread.machineId}/${thread.id}`;
+export const isAgy = id => Boolean(id?.startsWith('agy:'));
 export const statusType = thread => typeof thread?.status === 'string' ? thread.status : thread?.status?.type || 'notLoaded';
 export const isRunning = thread => statusType(thread) === 'active';
 export const isWaiting = thread => Boolean(thread?.status?.activeFlags?.some(flag => ['waitingOnApproval', 'waitingOnUserInput'].includes(flag)));
@@ -104,7 +105,8 @@ export function sessionList(threads, selected, requests, { groupDays = true } = 
     const waiting = requests.some(r => r.machineId === thread.machineId && r.threadId === thread.id) || isWaiting(thread);
     const archived = Boolean(thread.archived);
     const action = archived ? t("取消归档") : t("归档会话");
-    return `${heading}<div class="session-entry"><button class="session-row ${selected && selected.machineId === thread.machineId && selected.threadId === thread.id ? 'selected' : ''}" data-thread-id="${h(thread.id)}" data-machine-id="${h(thread.machineId)}" data-archived="${archived}"><div class="session-title-row"><span class="session-title">${h(titleOf(thread))}</span>${waiting ? icon('circle-help', 'waiting-icon') : isRunning(thread) ? '<i class="running-dot"></i>' : ''}</div><div class="session-meta"><span class="session-context">${h(thread.machineName || thread.machineId)}${thread.cwd ? ` · ${h(basename(thread.cwd))}` : ''}</span><time class="session-time">${h(timeAgo(updated))}</time></div>${thread.searchMatch ? `<div class="session-match">${h(thread.searchMatch.text)}</div>` : ''}</button><button class="icon-button small session-archive" data-archive-thread="${h(thread.id)}" data-machine-id="${h(thread.machineId)}" data-archived="${archived}" aria-label="${action}" data-tooltip="${action}">${icon(archived ? 'archive-restore' : 'archive')}</button></div>`;
+    const context = [isAgy(thread.id) && 'agy', thread.machineName || thread.machineId, basename(thread.cwd)].filter(Boolean);
+    return `${heading}<div class="session-entry"><button class="session-row ${selected && selected.machineId === thread.machineId && selected.threadId === thread.id ? 'selected' : ''}" data-thread-id="${h(thread.id)}" data-machine-id="${h(thread.machineId)}" data-archived="${archived}"><div class="session-title-row"><span class="session-title">${h(titleOf(thread))}</span>${waiting ? icon('circle-help', 'waiting-icon') : isRunning(thread) ? '<i class="running-dot"></i>' : ''}</div><div class="session-meta"><span class="session-context">${h(context.join(' · '))}</span><time class="session-time">${h(timeAgo(updated))}</time></div>${thread.searchMatch ? `<div class="session-match">${h(thread.searchMatch.text)}</div>` : ''}</button><button class="icon-button small session-archive" data-archive-thread="${h(thread.id)}" data-machine-id="${h(thread.machineId)}" data-archived="${archived}" aria-label="${action}" data-tooltip="${action}">${icon(archived ? 'archive-restore' : 'archive')}</button></div>`;
   }).join('');
 }
 
@@ -290,10 +292,11 @@ function userContent(item, machineId, imageVersion) {
   }).join('');
 }
 
-function agentMessageActions(item, { busy, editing, readOnly, turnRunning }) {
+function agentMessageActions(item, { busy, editing, readOnly, turnRunning, editableHistory }) {
   const complete = !turnRunning || item._active === false || item.completedAtMs != null;
   if (readOnly || !complete) return '';
-  return `<div class="agent-message-actions" role="group" aria-label="${t("这条消息的操作")}" data-i18n-aria-label="这条消息的操作"><button class="icon-button" data-copy-message="${h(item.id)}" data-tooltip="${t("复制这条消息")}" aria-label="${t("复制这条消息")}" data-i18n-data-tooltip="复制这条消息" data-i18n-aria-label="复制这条消息">${icon('copy')}</button><button class="icon-button" data-fork-message="${h(item.id)}" data-tooltip="${t("从消息末尾分叉")}" aria-label="${t("从消息末尾分叉")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-data-tooltip="从消息末尾分叉" data-i18n-aria-label="从消息末尾分叉">${icon('git-fork')}</button><button class="icon-button" data-regenerate-message="${h(item.id)}" data-tooltip="${t("重新生成这条消息")}" aria-label="${t("重新生成这条消息")}" ${busy || editing ? 'disabled' : ''} data-i18n-data-tooltip="重新生成这条消息" data-i18n-aria-label="重新生成这条消息">${icon('refresh')}</button></div>`;
+  const actions = editableHistory ? `<button class="icon-button" data-fork-message="${h(item.id)}" data-tooltip="${t("从消息末尾分叉")}" aria-label="${t("从消息末尾分叉")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-data-tooltip="从消息末尾分叉" data-i18n-aria-label="从消息末尾分叉">${icon('git-fork')}</button><button class="icon-button" data-regenerate-message="${h(item.id)}" data-tooltip="${t("重新生成这条消息")}" aria-label="${t("重新生成这条消息")}" ${busy || editing ? 'disabled' : ''} data-i18n-data-tooltip="重新生成这条消息" data-i18n-aria-label="重新生成这条消息">${icon('refresh')}</button>` : '';
+  return `<div class="agent-message-actions" role="group" aria-label="${t("这条消息的操作")}" data-i18n-aria-label="这条消息的操作"><button class="icon-button" data-copy-message="${h(item.id)}" data-tooltip="${t("复制这条消息")}" aria-label="${t("复制这条消息")}" data-i18n-data-tooltip="复制这条消息" data-i18n-aria-label="复制这条消息">${icon('copy')}</button>${actions}</div>`;
 }
 
 function resolveToolPath(path, cwd) {
@@ -331,7 +334,7 @@ function toolImageContent({ path = '', resolvedPath = '', url = '', alt = '', pr
   return heading + preview + revised + error;
 }
 
-export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, cwd, imageVersion, readOnly = false } = {}) {
+export function renderItem(item, agents = new Map(), { editing, busy = false, running = false, turnRunning = false, questionPending = false, machineId, cwd, imageVersion, readOnly = false, editableHistory = true } = {}) {
   switch (item.type) {
     case 'userMessage': {
       const delivery = messageDelivery(item);
@@ -341,14 +344,15 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
       const sentAt = item.startedAtMs ?? item.completedAtMs;
       const timestamp = sentAt == null ? '' : `<time class="message-time" datetime="${new Date(sentAt).toISOString()}" data-tooltip="${t("发送时间")}" data-i18n-data-tooltip="发送时间">${formatDateTime(sentAt / 1000)}</time>`;
       const retry = item._sendError ? `<button class="icon-button small message-send-error" data-retry-message="${h(item.id)}" data-tooltip="${t("发送失败：{0}。点击重新发送", h(errorText(item._sendError)))}" aria-label="${t("发送失败，重新发送")}" ${busy || editing?.saving ? 'disabled' : ''} data-i18n-aria-label="发送失败，重新发送">${icon('circle-alert')}</button>` : '';
-      const content = editing?.itemId === item.id && !editing.regenerating ? messageEditor(editing, running) : `<div class="user-bubble">${userContent(item, machineId, imageVersion)}</div>${copiedRecipients(delivery)}${readOnly ? '' : `<div class="message-actions${item._sendError ? ' has-send-error' : ''}">${timestamp}<button class="icon-button small" data-copy-message="${h(item.id)}" data-tooltip="${t("复制消息")}" aria-label="${t("复制消息")}" data-i18n-data-tooltip="复制消息" data-i18n-aria-label="复制消息">${icon('copy')}</button>${retry || `<button class="icon-button small" data-edit-message="${h(item.id)}" data-tooltip="${t("编辑消息")}" aria-label="${t("编辑消息")}" ${busy || editing?.saving || item._local ? 'disabled' : ''} data-i18n-data-tooltip="编辑消息" data-i18n-aria-label="编辑消息">${icon('pencil')}</button>`}</div>`}`;
+      const edit = editableHistory ? `<button class="icon-button small" data-edit-message="${h(item.id)}" data-tooltip="${t("编辑消息")}" aria-label="${t("编辑消息")}" ${busy || editing?.saving || item._local ? 'disabled' : ''} data-i18n-data-tooltip="编辑消息" data-i18n-aria-label="编辑消息">${icon('pencil')}</button>` : '';
+      const content = editing?.itemId === item.id && !editing.regenerating ? messageEditor(editing, running) : `<div class="user-bubble">${userContent(item, machineId, imageVersion)}</div>${copiedRecipients(delivery)}${readOnly ? '' : `<div class="message-actions${item._sendError ? ' has-send-error' : ''}">${timestamp}<button class="icon-button small" data-copy-message="${h(item.id)}" data-tooltip="${t("复制消息")}" aria-label="${t("复制消息")}" data-i18n-data-tooltip="复制消息" data-i18n-aria-label="复制消息">${icon('copy')}</button>${retry || edit}</div>`}`;
       const label = !incoming && name ? `<div class="message-source">${icon('link')}${h(name)}</div>` : '';
       return `<div class="message user-message${incoming ? ' incoming-message' : ''}" data-message-id="${h(item.id)}"${readOnly ? '' : ' tabindex="0"'}>${header ? `${header.avatar}<div class="incoming-message-content">${header.meta}${content}</div>` : label + content}</div>`;
     }
     case 'agentMessage': {
       const streaming = turnRunning && item._active !== false && item.completedAtMs == null;
       const content = questionPending ? questionForm(item.questions, `message:${item.id}`, `data-question-item="${h(item.id)}"`, busy) : `<div class="markdown">${markdown(itemText(item), { streaming })}</div>`;
-      const actions = agentMessageActions(item, { busy, editing, readOnly, turnRunning });
+      const actions = agentMessageActions(item, { busy, editing, readOnly, turnRunning, editableHistory });
       return `<div class="message agent-message" data-message-id="${h(item.id)}"${actions ? ' tabindex="0"' : ''}>${content}${actions}</div>`;
     }
     case 'reasoning': {
@@ -430,7 +434,7 @@ export function renderItem(item, agents = new Map(), { editing, busy = false, ru
   }
 }
 
-export function turnFooter(turn, { busy = false, editing, settings } = {}) {
+export function turnFooter(turn, { busy = false, editing, settings, editableHistory = true } = {}) {
   if (turn._local) return '';
   const complete = !isTurnRunning(turn);
   const duration = turnDuration(turn);
@@ -438,7 +442,8 @@ export function turnFooter(turn, { busy = false, editing, settings } = {}) {
   const completedAt = turn.completedAt == null ? '' : `<time class="turn-completed" datetime="${new Date(turn.completedAt * 1000).toISOString()}" data-tooltip="${t("结束时间")}" data-i18n-data-tooltip="结束时间">${formatDateTime(turn.completedAt)}</time>`;
   const hasReply = turn.items.some(item => item.type === 'agentMessage');
   const regeneratable = hasReply || turn.items.some(item => item.type === 'userMessage');
-  const menu = `<details class="action-menu turn-menu"><summary class="icon-button" aria-label="${t("本轮操作")}" data-tooltip="${t("本轮操作")}" data-i18n-aria-label="本轮操作" data-i18n-data-tooltip="本轮操作">${icon('ellipsis')}</summary><div class="menu-popup"><button data-copy-turn="${h(turn.id)}" ${hasReply ? '' : 'disabled'}>${icon('copy')}<span data-i18n="复制本轮全部回复">${t("复制本轮全部回复")}</span></button><button data-regenerate-turn="${h(turn.id)}" ${busy || editing || !regeneratable ? 'disabled' : ''}>${icon('refresh')}<span data-i18n="从本轮开头重新生成">${t("从本轮开头重新生成")}</span></button>${hasReply ? '' : `<button data-fork-turn="${h(turn.id)}" ${busy || editing?.saving ? 'disabled' : ''}>${icon('git-fork')}<span data-i18n="从本轮末尾分叉">${t("从本轮末尾分叉")}</span></button>`}</div></details>`;
+  const actions = editableHistory ? `<button data-regenerate-turn="${h(turn.id)}" ${busy || editing || !regeneratable ? 'disabled' : ''}>${icon('refresh')}<span data-i18n="从本轮开头重新生成">${t("从本轮开头重新生成")}</span></button>${hasReply ? '' : `<button data-fork-turn="${h(turn.id)}" ${busy || editing?.saving ? 'disabled' : ''}>${icon('git-fork')}<span data-i18n="从本轮末尾分叉">${t("从本轮末尾分叉")}</span></button>`}` : '';
+  const menu = !editableHistory && !hasReply ? '' : `<details class="action-menu turn-menu"><summary class="icon-button" aria-label="${t("本轮操作")}" data-tooltip="${t("本轮操作")}" data-i18n-aria-label="本轮操作" data-i18n-data-tooltip="本轮操作">${icon('ellipsis')}</summary><div class="menu-popup"><button data-copy-turn="${h(turn.id)}" ${hasReply ? '' : 'disabled'}>${icon('copy')}<span data-i18n="复制本轮全部回复">${t("复制本轮全部回复")}</span></button>${actions}</div></details>`;
   const outcome = ['interrupted', 'failed'].includes(turn.status) ? outcomeLabel(turn.status) : '';
   return `${turn.error ? `<div class="turn-error" title="${h(errorDetail(turn.error))}">${h(errorText(turn.error))}</div>` : ''}${complete ? `<footer class="turn-footer" aria-label="${t("本轮统计和操作")}" data-i18n-aria-label="本轮统计和操作"><div class="turn-meta">${duration == null ? '' : `<span class="turn-duration" data-tooltip="${t("本轮用时")}" data-i18n-data-tooltip="本轮用时">${t("用时 {0}", formatDuration(duration))}</span>`}${metric ? `<span class="turn-tps" data-tooltip="${t("本轮已测回复平均速度{0}", metric.estimated ? t("（估算）") : '')}">${throughput.format(metric)}</span>` : ''}${completedAt}</div>${outcome ? `<span class="turn-outcome">${h(outcome)}</span>` : ''}${menu}</footer>` : ''}`;
 }
@@ -578,6 +583,6 @@ export function machineCards(machines, pending = new Set()) {
   return machines.map(machine => {
     const connecting = ['connected', 'connecting', 'reconnecting'].includes(machine.status);
     const disabled = pending.has(machine.id) ? 'disabled' : '';
-    return `<article class="machine-card"><div class="machine-card-heading">${icon(machine.transport === 'ssh' ? 'server' : 'monitor')}<strong>${h(machine.name)}</strong><span class="machine-card-status"><i class="status-dot ${h(machine.status)}"></i>${h(machineLabel(machine))}</span></div><div class="machine-card-meta">${h(machine.transport === 'ssh' ? `${machine.user ? `${machine.user}@` : ''}${machine.host}${machine.port && machine.port !== 22 ? `:${machine.port}` : ''}` : t("本机"))}${machine.version ? ` · Codex ${h(machine.version)}` : ''}</div><div class="machine-card-actions"><button type="button" class="button subtle" data-machine-action="${connecting ? 'disconnect' : 'connect'}" data-machine-id="${h(machine.id)}" ${disabled}>${connecting ? t("断开连接") : t("连接")}</button><button type="button" class="button subtle" data-machine-action="reconnect" data-machine-id="${h(machine.id)}" ${disabled} data-i18n="重新连接">${t("重新连接")}</button><button type="button" class="button subtle" data-machine-find="${h(machine.id)}" data-i18n="查找会话">${t("查找会话")}</button><button type="button" class="button subtle" data-machine-edit="${h(machine.id)}" data-i18n="编辑">${t("编辑")}</button><button type="button" class="icon-button" data-machine-delete="${h(machine.id)}" aria-label="${t("移除 {0}", h(machine.name))}" data-tooltip="${t("移除机器配置")}" data-i18n-data-tooltip="移除机器配置">${icon('trash')}</button></div>${machine.error ? `<div class="machine-error">${h(errorText(machine.errorDetail || machine.error))}</div>` : ''}</article>`;
+    return `<article class="machine-card"><div class="machine-card-heading">${icon(machine.transport === 'ssh' ? 'server' : 'monitor')}<strong>${h(machine.name)}</strong><span class="machine-card-status"><i class="status-dot ${h(machine.status)}"></i>${h(machineLabel(machine))}</span></div><div class="machine-card-meta">${h(machine.transport === 'ssh' ? `${machine.user ? `${machine.user}@` : ''}${machine.host}${machine.port && machine.port !== 22 ? `:${machine.port}` : ''}` : t("本机"))}${machine.version ? ` · Codex ${h(machine.version)}` : ''}${machine.agyAvailable ? ' · Antigravity' : ''}</div><div class="machine-card-actions"><button type="button" class="button subtle" data-machine-action="${connecting ? 'disconnect' : 'connect'}" data-machine-id="${h(machine.id)}" ${disabled}>${connecting ? t("断开连接") : t("连接")}</button><button type="button" class="button subtle" data-machine-action="reconnect" data-machine-id="${h(machine.id)}" ${disabled} data-i18n="重新连接">${t("重新连接")}</button><button type="button" class="button subtle" data-machine-find="${h(machine.id)}" data-i18n="查找会话">${t("查找会话")}</button><button type="button" class="button subtle" data-machine-edit="${h(machine.id)}" data-i18n="编辑">${t("编辑")}</button><button type="button" class="icon-button" data-machine-delete="${h(machine.id)}" aria-label="${t("移除 {0}", h(machine.name))}" data-tooltip="${t("移除机器配置")}" data-i18n-data-tooltip="移除机器配置">${icon('trash')}</button></div>${machine.error ? `<div class="machine-error">${h(errorText(machine.errorDetail || machine.error))}</div>` : ''}</article>`;
   }).join('');
 }

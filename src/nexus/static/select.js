@@ -20,6 +20,9 @@ export function updateSelectOptions(select, markup) {
 }
 
 export function setSettingsDisabled(control, unavailable, saving) {
+  if (!saving && control.classList.contains('settings-pending') && control.tagName === 'SELECT') {
+    control.selectedIndex = Math.max(0, [...control.options].findIndex(option => option.defaultSelected));
+  }
   control.classList.toggle('settings-pending', Boolean(saving && !unavailable));
   const disabled = Boolean(unavailable || saving);
   if (control.disabled !== disabled) control.disabled = disabled;
@@ -86,7 +89,10 @@ function enhanceSelect(select) {
     if (loader) await loader();
     if (opening !== instance || !select.isConnected || button.disabled) return;
     opening = null;
-    menu.innerHTML = [...select.options].map((option, index) => `<button type="button" role="option" tabindex="-1" data-option-index="${index}"${tooltips && option.dataset.tooltip ? ` data-tooltip="${h(option.dataset.tooltip)}"` : ''} aria-selected="${option.selected}" ${option.disabled ? 'disabled' : ''}><span>${h(option.label)}</span>${option.selected ? icon('check') : ''}</button>`).join('');
+    const renderOption = option => `<button type="button" role="option" tabindex="-1" data-option-index="${option.index}"${tooltips && option.dataset.tooltip ? ` data-tooltip="${h(option.dataset.tooltip)}"` : ''} aria-selected="${option.selected}" ${option.disabled ? 'disabled' : ''}><span>${h(option.label)}</span>${option.selected ? icon('check') : ''}</button>`;
+    menu.innerHTML = [...select.children].map(child => child.tagName === 'OPTGROUP'
+      ? `<div role="group" aria-label="${h(child.label)}"><div class="select-group-label">${h(child.label)}</div>${[...child.children].map(renderOption).join('')}</div>`
+      : renderOption(child)).join('');
     active = instance;
     button.setAttribute('aria-expanded', 'true');
     menu.showPopover();
@@ -95,7 +101,8 @@ function enhanceSelect(select) {
     const below = window.innerHeight - rect.bottom - margin;
     const above = rect.top - margin;
     const upwards = button.closest('.composer') || (below < Math.min(280, menu.scrollHeight) && above > below);
-    menu.style.maxHeight = `${Math.min(320, Math.max(0, (upwards ? above : below) - margin))}px`;
+    const maxHeight = select.querySelector('optgroup') ? 480 : 320;
+    menu.style.maxHeight = `${Math.min(maxHeight, Math.max(0, (upwards ? above : below) - margin))}px`;
     menu.style.minWidth = `${Math.min(Math.max(rect.width, 160), window.innerWidth - margin * 2)}px`;
     menu.style.maxWidth = `${window.innerWidth - margin * 2}px`;
     menu.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - menu.offsetWidth - margin))}px`;
@@ -122,6 +129,16 @@ function enhanceSelect(select) {
   menu.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeSelectMenu(true); return; }
     if (event.key === 'Tab') { closeSelectMenu(true); return; }
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      const groups = menu.querySelectorAll('[role="group"]');
+      if (!groups.length) return;
+      event.preventDefault();
+      const group = event.target.closest('[role="group"]');
+      const row = group ? [...group.querySelectorAll('[role="option"]')].indexOf(event.target) : 0;
+      const column = groups[event.key === 'ArrowRight' ? 1 : 0].querySelectorAll('[role="option"]');
+      column[Math.min(row, column.length - 1)].focus();
+      return;
+    }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
     const options = [...menu.querySelectorAll('[role="option"]:not(:disabled)')];

@@ -29,7 +29,8 @@ class AgentMessaging:
         short = bool(re.fullmatch(r"[0-9a-f]{6}", identifier))
         if not short:
             try:
-                identifier = str(UUID(identifier))
+                prefix = "agy:" if identifier.startswith("agy:") else ""
+                identifier = prefix + str(UUID(identifier.removeprefix(prefix)))
             except ValueError:
                 raise NexusError("请提供六位 bot ID 或完整会话 ID") from None
         service = self.service

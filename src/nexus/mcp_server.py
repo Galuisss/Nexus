@@ -65,13 +65,19 @@ class NexusAPI:
         return response.json() if response.content else {}
 
 
-def create_mcp_server(url: str | None = None) -> MCPServer:
+def create_mcp_server(url: str | None = None, *, agy_callers=None) -> MCPServer:
+    def caller(ctx):
+        if agy_callers and (token := (ctx.headers or {}).get("x-nexus-session")):
+            if token in agy_callers:
+                return agy_callers[token]
+        return _caller_thread(ctx)
+
     api = NexusAPI(url or default_url())
     server = MCPServer(
         "nexus",
         version=__version__,
         instructions=(
-            "Manage Codex sessions across machines through one Nexus service. "
+            "Manage Codex and Antigravity sessions across machines through one Nexus service. "
             "Use machine IDs from list_machines. Native Codex IDs and parameters are preserved. "
             "execute_command runs a command directly on a registered machine, independently of Codex. "
             "capture_screenshot returns an Android screenshot as an image using adb on the named machine. "
@@ -80,9 +86,9 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
             "Use add_project and remove_project to change tracked directories without replacing projects. "
             "list_threads discovers saved history, including archived and unloaded conversations by default. "
             "Each bot uses the last six characters of its thread ID as botId. "
-            "whoami reads your identity automatically from the Codex request context. "
+            "whoami reads your identity automatically from your managed session. "
             "resolve_thread expands a botId into machineId and the full threadId. "
-            "send_message starts a turn when idle and steers the current turn while running. "
+            "send_message starts a turn when idle and steers a running Codex turn or queues a message for Antigravity. "
             "It identifies the sender automatically; supply one recipient, a recipient list, or a group_name. "
             "Use small recipient lists for targeted collaboration; use a group only when all members need the message. "
             "A list sends independent messages; cc=true shows each recipient the other recipients. "
@@ -419,7 +425,7 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
             resolved = await api.request(
                 "GET",
                 "/api/threads/resolve",
-                params=_params(threadId=thread_id or _caller_thread(ctx), machineId=machine_id),
+                params=_params(threadId=thread_id or caller(ctx), machineId=machine_id),
             )
             machine_id = resolved["machineId"]
             thread_id = resolved["threadId"]
@@ -469,7 +475,7 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         Call from the root after handoff documents are ready, then finish the root turn.
         Nexus waits for the entire tree to become idle before replacing its runtime.
         """
-        if _caller_thread(ctx) != thread_id:
+        if caller(ctx) != thread_id:
             raise ToolError("交接完成须由主代理提交")
         return await api.request(
             "POST", f"{_thread_path(machine_id, thread_id)}/agent-control/handoff"
@@ -499,7 +505,8 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Update native settings such as model, effort, serviceTier, or collaborationMode.
 
-        Read model effort choices with list_models. Changes persist for subsequent turns;
+        Read model effort choices with list_models. Antigravity accepts model, effort and
+        agyMode (default, accept-edits, plan). Codex changes persist for subsequent turns;
         model, effort, and service tier also apply to subsequent steps of an active turn.
         For all running subagents at once, use update_subagent_settings.
         """
@@ -532,8 +539,9 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
         effort: str | None = None,
         approval_policy: str | dict[str, Any] | None = None,
         max_subagents: int | None = None,
+        agy_mode: Literal["default", "accept-edits", "plan"] | None = None,
     ) -> dict[str, Any]:
-        """Create a Codex conversation in a directory. Omitted settings inherit shared Nexus and remote defaults."""
+        """Create a conversation in a directory. Pick an agy: model from list_models for Antigravity. Omitted settings inherit shared Nexus and remote defaults."""
         return await api.request(
             "POST",
             f"{_machine_path(machine_id)}/threads",
@@ -544,15 +552,14 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
                 effort=effort,
                 approvalPolicy=approval_policy,
                 maxSubagents=max_subagents,
+                agyMode=agy_mode,
             ),
         )
 
     @server.tool()
     async def whoami(ctx: Context) -> dict[str, Any]:
-        """Read your botId, machineId, and full threadId from the calling Codex session."""
-        return await api.request(
-            "GET", "/api/threads/resolve", params={"threadId": _caller_thread(ctx)}
-        )
+        """Read your botId, machineId, and full threadId from the calling Nexus session."""
+        return await api.request("GET", "/api/threads/resolve", params={"threadId": caller(ctx)})
 
     @server.tool()
     async def resolve_thread(thread_id: str, machine_id: str | None = None) -> dict[str, Any]:
@@ -608,7 +615,7 @@ def create_mcp_server(url: str | None = None) -> MCPServer:
             "POST",
             "/api/messages",
             json=_params(
-                senderThreadId=_caller_thread(ctx),
+                senderThreadId=caller(ctx),
                 threadId=thread_id,
                 machineId=machine_id,
                 groupName=group_name,

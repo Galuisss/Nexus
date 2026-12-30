@@ -25,6 +25,7 @@ from starlette.background import BackgroundTask
 
 from . import __version__
 from .access import EntryAccessMiddleware, entry_security
+from .acp import is_agy
 from .assets import FrontendAssets
 from .commands import CommandRequest, ScreenshotRequest
 from .context_usage import context_usage
@@ -149,7 +150,7 @@ def create_app(
     service = SessionService(
         Path(directory), demo=demo, nexus_url=nexus_url, demo_config=demo_config
     )
-    mcp = create_mcp_server(nexus_url)
+    mcp = create_mcp_server(nexus_url, agy_callers=service.agy.callers)
     mcp_app = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
@@ -168,7 +169,7 @@ def create_app(
 
     app = FastAPI(
         title="Nexus",
-        description="Control Codex sessions across your machines.",
+        description="Control Codex and Antigravity sessions across your machines.",
         version=__version__,
         lifespan=lifespan,
     )
@@ -651,8 +652,9 @@ def create_app(
             params["config"] = {**(params.get("config") or {}), "model_reasoning_effort": effort}
         await service.apply_session_defaults(machine_id, params)
         result = await service.rpc(machine_id, "thread/start", params)
-        if "maxSubagents" in body or not (body.get("config") or {}).get(
-            "agents.max_concurrent_threads_per_session"
+        if not is_agy(result["thread"]["id"]) and (
+            "maxSubagents" in body
+            or not (body.get("config") or {}).get("agents.max_concurrent_threads_per_session")
         ):
             await service.database.run(
                 service.agent_limits.creation_override,
@@ -984,7 +986,14 @@ def create_app(
             return task
 
         async def fetch() -> dict:
-            result = await service.rpc(machine_id, "model/list", {})
+            if host := service.agy.hosts.get(machine_id):
+                base, extra = await asyncio.gather(
+                    service.rpc(machine_id, "model/list", {}),
+                    host.presets(),
+                )
+                result = {**base, "data": [*base["data"], *extra]}
+            else:
+                result = await service.rpc(machine_id, "model/list", {})
             models_cache[machine_id] = (time.monotonic(), result)
             return result
 

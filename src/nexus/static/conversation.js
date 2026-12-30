@@ -256,7 +256,7 @@ export class ConversationRenderer {
     const controls = ['userMessage', 'agentMessage'].includes(item.type);
     const signature = JSON.stringify([
       locale(), options.machineId, options.cwd,
-      editing, controls && options.busy, controls && options.running, controls && Boolean(options.editing), controls && options.editing?.saving, turnRunning, questionPending, options.readOnly,
+      editing, controls && options.busy, controls && options.running, controls && Boolean(options.editing), controls && options.editing?.saving, turnRunning, questionPending, options.readOnly, options.editableHistory,
       ['subAgentActivity', 'collabAgentToolCall'].includes(item.type) ? agentLabels : '',
     ]);
     const dirty = this.dirty.has(entry.turnId) && (!this.dirty.get(entry.turnId) || this.dirty.get(entry.turnId).has(item.id));
@@ -293,7 +293,7 @@ export class ConversationRenderer {
     // Fast incremental path for streaming deltas when only specific already-mounted items changed.
     const fastKey = JSON.stringify([
       locale(), options.machineId, options.cwd, options.busy, options.running,
-      Boolean(options.editing), options.editing?.itemId, options.editing?.saving, options.readOnly,
+      Boolean(options.editing), options.editing?.itemId, options.editing?.saving, options.readOnly, options.editableHistory,
     ]);
     const turnLayout = turns.map(turn => `${turn.id}:${turn.status}:${turn.items?.length || 0}`).join('|');
     if (

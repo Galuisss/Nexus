@@ -16,7 +16,7 @@ function machines(items) {
 }
 
 function windowCard(label, window) {
-  const remaining = Number.isFinite(window?.usedPercent) ? Math.max(0, Math.min(100, 100 - window.usedPercent)) : null;
+  const remaining = Number.isFinite(window?.usedPercent) ? Math.max(0, Math.min(100, Math.round((100 - window.usedPercent) * 100) / 100)) : null;
   const color = remaining === null ? 'unknown' : remaining <= 10 ? 'critical' : remaining <= 25 ? 'low' : '';
   return `<div class="quota-window ${color}"><div class="quota-window-heading"><span>${h(label)}</span><strong>${remaining === null ? '—' : h(t('剩余 {0}%', remaining))}</strong></div><div class="quota-track" ${remaining === null ? '' : `role="progressbar" aria-label="${h(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${remaining}" aria-valuetext="${h(t('剩余 {0}%', remaining))}"`}><span style="width:${remaining ?? 0}%"></span></div><div class="quota-reset"><span>${t('重置时间')}</span>${timestamp(window?.resetsAt)}</div></div>`;
 }
@@ -48,14 +48,17 @@ function resets(summary) {
 }
 
 function accountCard(account, distinguishWorkspace) {
+  const google = account.authType === 'google';
   const usage = account.usage;
   const buckets = Object.values(usage?.rateLimitsByLimitId || {});
   if (!buckets.length) buckets.push(usage?.rateLimits || {});
   const planType = usage?.rateLimits?.planType || usage?.rateLimitsByLimitId?.codex?.planType || account.planType;
-  const plan = ({ prolite: 'Pro 10x', pro: 'Pro 20x', promax: 'Pro 50x' })[planType]
+  const plan = google ? planType || 'Google' : ({ prolite: 'Pro 10x', pro: 'Pro 20x', promax: 'Pro 50x' })[planType]
     || (planType ? planType.replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase()) : '');
   const workspace = account.workspaceName || (distinguishWorkspace ? t('工作区 {0}', account.accountId?.slice(0, 8) || account.machines[0].name) : '');
-  return `<article class="account-card"><header class="account-card-heading"><h3>${h(account.email || account.userId || t('ChatGPT 账号'))}</h3>${plan ? `<span class="account-plan">${h(plan)}</span>` : ''}</header>${workspace ? `<div class="account-workspace">${h(workspace)}</div>` : ''}${machines(account.machines)}<div class="account-quotas">${buckets.map(quotaBucket).join('')}</div><div class="account-balances">${creditBalance(usage?.rateLimits?.credits || usage?.rateLimitsByLimitId?.codex?.credits)}${resets(usage?.rateLimitResetCredits)}</div>${account.error ? `<div class="account-error" role="alert">${h(errorText(account.errorDetail || account.error))}${account.updatedAt ? `<span>${h(t('更新于 {0}', new Date(account.updatedAt).toLocaleString(locale())))}</span>` : ''}</div>` : ''}</article>`;
+  const title = account.email || account.userId || (google ? t('Google 账号') : t('ChatGPT 账号'));
+  const balances = google ? '' : `<div class="account-balances">${creditBalance(usage?.rateLimits?.credits || usage?.rateLimitsByLimitId?.codex?.credits)}${resets(usage?.rateLimitResetCredits)}</div>`;
+  return `<article class="account-card"><header class="account-card-heading"><h3>${h(title)}</h3>${plan ? `<span class="account-plan">${h(plan)}</span>` : ''}</header>${workspace ? `<div class="account-workspace">${h(workspace)}</div>` : ''}${machines(account.machines)}<div class="account-quotas">${buckets.map(quotaBucket).join('')}</div>${balances}${account.error ? `<div class="account-error" role="alert">${h(errorText(account.errorDetail || account.error))}${account.updatedAt ? `<span>${h(t('更新于 {0}', new Date(account.updatedAt).toLocaleString(locale())))}</span>` : ''}</div>` : ''}</article>`;
 }
 
 function otherMachine(machine) {
@@ -101,7 +104,7 @@ export class AccountLimits {
     button.disabled = Boolean(this.loading);
     this.root.querySelector('.account-limits-error').textContent = this.error ? errorText(this.error) : '';
     const rows = this.data && !this.loading?.opening ? [
-      ...this.data.accounts.map(account => ({ key: account.id, html: accountCard(account, this.data.accounts.some(other => other.id !== account.id && other.email === account.email)) })),
+      ...this.data.accounts.map(account => ({ key: account.id, html: accountCard(account, this.data.accounts.some(other => other.id !== account.id && other.authType === account.authType && other.email === account.email)) })),
       ...this.data.otherMachines.map(machine => ({ key: `machine:${machine.id}`, html: otherMachine(machine) })),
     ] : [{ key: 'loading', html: `<div class="account-limits-empty" role="status">${this.error ? t('限额暂不可用') : t('正在读取限额…')}</div>` }];
     if (!rows.length) rows.push({ key: 'empty', html: `<div class="account-limits-empty">${t('暂无机器')}</div>` });

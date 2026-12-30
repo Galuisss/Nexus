@@ -2,7 +2,11 @@
 
 UI behavior is specified in [UI specification](ui-spec.md); setup and usage are covered in the [guide](guide.md).
 
-Nexus exposes an HTTP JSON API, SSE, and MCP over Streamable HTTP or stdio. New, forked and cold-loaded managed threads enable `features.defer_mailbox_preemption`, delivering agent mail before the next model request after the current response finishes. Codex owns in-session execution and history; Nexus also executes machine-level commands and transfers files independently. Runtime connections reuse the shared daemon through `codex app-server proxy`; local spawn mode is available for isolated runtimes. SSH uses argv, never a shell-built local command. Explicit demo mode supplies interactive example data.
+Nexus exposes an HTTP JSON API, SSE, and MCP over Streamable HTTP or stdio. New, forked and cold-loaded managed Codex threads enable `features.defer_mailbox_preemption`, delivering agent mail before the next model request after the current response finishes. Codex owns in-session execution and history; Nexus also executes machine-level commands and transfers files independently. Runtime connections reuse the shared daemon through `codex app-server proxy`; local spawn mode is available for isolated runtimes. SSH uses argv, never a shell-built local command. Explicit demo mode supplies interactive example data.
+
+Connected machines expose `agyAvailable` for signed-in Antigravity CLIs. `GET /machines/{m}/models` appends `backend:"agy"` entries from `agy models` with `agy:`-prefixed model IDs. Variant suffixes map to `supportedReasoningEfforts`. A prefixed model on creation selects the ACP backend. Thread IDs are `agy:<sessionId>`. Create and settings accept `agyMode:default|accept-edits|plan`. `session/load` replays the transcript. `session/prompt` streams messages, tool activity and usage over the existing Nexus events API. Concurrent submissions return `{mode:"queued",queued:true}`. Approval replies use `accept`, `decline` or `cancel`. Forking copies the entire conversation.
+
+The official `agy acp` process owns authentication and model traffic. Nexus supplies a per-session MCP connection with an opaque `X-Nexus-Session` handle mapped to the thread in memory. Google account cards use `provider:"google"` and `authType:"google"`. `agy usage --json` groups populate `usage.rateLimitsByLimitId` with five-hour and weekly windows.
 
 `GET /features` returns `{toolCallId:boolean}`; `PATCH /features` updates that default and publishes `nexus/features/updated`. It defaults to false and applies to newly created root conversations. Existing conversations retain their creation-time choice; derived conversations inherit their source's ID capability. Thread settings include `toolCallId`.
 
@@ -143,7 +147,7 @@ All paths below start with `/api`. Native Codex JSON fields retain camelCase.
 - `POST /machines/{m}/threads/{t}/background-tasks/clean`.
 - `GET /requests?machineId=&threadId=` → `{data:Request[]}`. Request: `{id,machineId,threadId?,turnId?,method,params,createdAt}`; `id` is a platform request key.
 - `POST /requests/{id}/respond` `{result:<native result>}`.
-- `GET /machines/{m}/models` → native `{data,nextCursor?}`.
+- `GET /machines/{m}/models` → combined `{data,nextCursor?}`.
 - `POST /machines/{m}/rpc` `{method,params}` → `{result:<native result>}`.
 - `GET /machines/{m}/threads/{t}/snapshot?limit=30&itemLimit=100` → `{thread,settings,tokenUsage,retrying,compactionIds,data,nextCursor,eventCursor:{epoch,id}}`. With `itemLimit`, the snapshot combines the latest persisted items with in-progress assistant text through `eventCursor`. Continue with events strictly after that cursor. Omitting `itemLimit` loads recent turns through `thread/resume.initialTurnsPage` or read-only history for archived threads.
 - `GET /machines/{m}/threads/{t}/wait?timeoutSeconds=60&turnId=` → `{reason,thread,turn?|history?|requests?}`. Checks initial state, then waits for events. Reasons: `turn_completed`, `idle`, `input_required`, `system_error`, `timeout`, `disconnected`.
@@ -176,7 +180,7 @@ Switching releases descendant runtimes before replacing the root. Nexus temporar
 
 Bot identity is the lowercase final six characters of the native thread ID. Thread creation, lists, search and details expose `botId`. MCP `resolve_thread(thread_id,machine_id?)` resolves a short or full ID to `{botId,machineId,threadId}` using indexed history and observed sessions, with loaded-session discovery on a miss. Indexed addresses remain available offline. Ambiguous IDs return HTTP 409 with candidate addresses; optional machine scoping or the full ID selects a target.
 
-MCP `whoami()` and `send_message` read the caller from request `_meta.threadId` through the MCP context. The model supplies no sender argument. `send_message(text,thread_id?:string|string[],machine_id?,group_name?,cc=false,input?,actor_name?,model?,effort?,service_tier?)` calls `POST /api/messages`. Supply either `thread_id` or `group_name`. `input`, when supplied, replaces `text`; the message header prefixes its first text item. Image and skill items are retained. `actor_name` optionally sets the UI attribution label; prompts use the sender's botId.
+MCP `whoami()` and `send_message` read the Codex caller from request `_meta.threadId` through the MCP context. The model supplies no sender argument. `send_message(text,thread_id?:string|string[],machine_id?,group_name?,cc=false,input?,actor_name?,model?,effort?,service_tier?)` calls `POST /api/messages`. Supply either `thread_id` or `group_name`. `input`, when supplied, replaces `text`; the message header prefixes its first text item. Image and skill items are retained. `actor_name` optionally sets the UI attribution label; prompts use the sender's botId.
 
 Headers are `From [sender]: text` for single delivery and plain broadcast, `From [sender], CC [other], [other]: text` for CC, and `In group [name], From [sender]: text` for group delivery. Each CC list contains all other recipients. Group delivery excludes the sender. Generated prompt labels and instructions use English; user content, names and paths retain their original text.
 

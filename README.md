@@ -2,7 +2,7 @@
 
 <h1>Nexus</h1>
 
-<p><strong>All your Codex sessions. One workspace.</strong></p>
+<p><strong>One workspace for Codex and Antigravity sessions.</strong></p>
 
 <p>Manage sessions, bring agents together, and keep working from your phone.<br>Self-hosted on your own machines.</p>
 
@@ -32,7 +32,7 @@ Open Nexus on your phone or install it as a PWA. Follow progress, send the next 
 
 ## Quick start
 
-The control machine needs a Unix environment (Linux or macOS), Python 3.11+, and [uv](https://docs.astral.sh/uv/). Interactive terminals also need Node.js 22+. On Windows, run Nexus in WSL. Execution machines need Codex CLI 0.169.0+ with OAuth configured.
+The control machine needs a Unix environment (Linux or macOS), Python 3.11+, and [uv](https://docs.astral.sh/uv/). Interactive terminals also need Node.js 22+. On Windows, run Nexus in WSL. Execution machines need Codex CLI 0.169.0+ with OAuth configured. To add Antigravity, install [Antigravity CLI](https://antigravity.google/docs/cli/) and run `agy login` on the execution machine. Choose an Antigravity model in **New session** and check Google quotas in **Account limits**.
 
 ```bash
 uv sync

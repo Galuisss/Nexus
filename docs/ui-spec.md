@@ -14,6 +14,8 @@ English terminology follows the [Codex App Server](https://learn.chatgpt.com/doc
 
 ## Layout and composer
 
+On machines with a signed-in Antigravity CLI, the project + button opens **New session** with the directory selected. The model menu groups Codex and Antigravity models. A session can switch models within its backend. Antigravity sessions show the agy mode selector and the selected model’s supported efforts. Google account cards show per-group quota windows and omit Codex credit controls.
+
 Model and effort menus load the execution machine's current runtime catalog before opening. New-session creation, session selection and reconnection also refresh it. Concurrent requests share the same fetch. Persistent uses native `effort:persistent` and follows the model's supported reasoning efforts.
 
 Main and side panes use the same status and activity rules: connection, archive, model retry, requested input, agent stop/pause, subagent activity, running turn and idle state. Model retries identify the cause and automatic retry, including capacity, account usage, request rate, response interruption and service failure. Machine and terminal connection labels name their connection scope. Snapshots retain the complete native retry error; recovery and turn termination clear it. Concurrent command output preserves the retry state. Thinking is shown while a reasoning item is active; otherwise a running turn without an active item shows Processing. Failed, declined, cancelled and interrupted operations have distinct outcomes.

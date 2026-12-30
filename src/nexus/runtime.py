@@ -137,7 +137,12 @@ def command_for(
     machine: dict, arguments: list[str], forward_url: str | None = None
 ) -> tuple[str, ...]:
     codex = machine.get("codexBin") or "codex"
-    command = [codex, *arguments]
+    return machine_command(machine, [codex, *arguments], forward_url)
+
+
+def machine_command(
+    machine: dict, command: list[str], forward_url: str | None = None
+) -> tuple[str, ...]:
     if machine.get("transport") != "ssh":
         return tuple(command)
     target = ssh_target(machine)

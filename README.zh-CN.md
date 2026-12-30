@@ -2,7 +2,7 @@
 
 <h1>Nexus</h1>
 
-<p><strong>所有机器上的 Codex，一个工作台。</strong></p>
+<p><strong>在一个工作台管理 Codex 和 Antigravity 会话。</strong></p>
 
 <p>集中管理会话，让 agent 协作，从电脑或手机接续工作。<br>自托管，运行在你自己的机器上。</p>
 
@@ -32,7 +32,7 @@
 
 ## 快速开始
 
-控制机需要 Unix 环境（Linux 或 macOS）、Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。交互终端还需要 Node.js 22+。Windows 用户请在 WSL 中运行 Nexus。执行机器需要 Codex CLI 0.169.0+ 并配置 OAuth。
+控制机需要 Unix 环境（Linux 或 macOS）、Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。交互终端还需要 Node.js 22+。Windows 用户请在 WSL 中运行 Nexus。执行机器需要 Codex CLI 0.169.0+ 并配置 OAuth。要接入 Antigravity，在相应机器安装 [Antigravity CLI](https://antigravity.google/docs/cli/) 并运行 `agy login`。新建会话时可选该机器的 agy 模型，在“账号限额”查看 Google 额度。
 
 ```bash
 uv sync

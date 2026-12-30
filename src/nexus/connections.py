@@ -124,6 +124,7 @@ class MachineConnections:
             self.service._start_project_index(machine_id)
             self.service.search_sync.wake(machine_id)
             self.service.history_watch.start(machine_id)
+            self.service.agy.discover(machine_id)
             await self.service._machine_event(machine_id)
             return self.service._machine_view(machine)
 
@@ -162,6 +163,7 @@ class MachineConnections:
     async def _disconnect(self, machine_id: str, *, reconnecting: bool = False) -> dict:
         machine = self.service.machine(machine_id)
         self.wanted.discard(machine_id)
+        await self.service.agy.close(machine_id)
         await self.service.history_watch.stop(machine_id)
         await self.service.search_sync.stop(machine_id)
         project_task = self.service.project_tasks.pop(machine_id, None)
@@ -209,6 +211,7 @@ class MachineConnections:
                 {key: turn for key, turn in sessions.active_turns.items() if key[0] == machine_id}
             )
             self.status[machine_id] = {"status": "reconnecting", "error": error}
+            await self.service.agy.close(machine_id)
             await self.service.history_watch.stop(machine_id)
             await self.service.search_sync.stop(machine_id)
             self.connections.pop(machine_id)
