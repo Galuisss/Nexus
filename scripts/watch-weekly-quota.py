@@ -1,4 +1,4 @@
-"""Interrupt active turns on the local Codex daemon once weekly quota exceeds 60%.
+"""Interrupt active turns on the local Codex daemon once weekly quota exceeds 80%.
 
 Run with uv run python scripts/watch-weekly-quota.py. Use --dry-run to inspect once.
 """
@@ -54,16 +54,26 @@ async def interrupt_active(client, ids, dry_run):
     async def interrupt(thread_id):
         try:
             target = await active_turn(client, thread_id)
-            if target:
-                if not dry_run:
-                    await client.rpc("turn/interrupt", target)
-                logging.info("%s %s", "运行中" if dry_run else "已请求中断", thread_id)
+            if not target:
+                return False
+            if not dry_run:
+                await client.rpc("turn/interrupt", target)
+            logging.info("%s %s", "运行中" if dry_run else "已请求中断", thread_id)
+            return True
         except NexusError as error:
             logging.error("处理会话 %s 失败，%s", thread_id, error)
-            return False
-        return True
+            return None
 
-    return all(await asyncio.gather(*(interrupt(tid) for tid in ids)))
+    results = await asyncio.gather(*(interrupt(tid) for tid in ids))
+    failures = results.count(None)
+    logging.info(
+        "检查 %d 个会话，%s %d 个，失败 %d 个",
+        len(ids),
+        "运行中" if dry_run else "已请求中断",
+        results.count(True),
+        failures,
+    )
+    return failures == 0
 
 
 async def watch(dry_run):
@@ -76,7 +86,7 @@ async def watch(dry_run):
             while True:
                 remaining = weekly_remaining(await client.rpc("account/rateLimits/read", {}))
                 logging.info("Codex 每周剩余额度 %g%%", remaining)
-                if dry_run or remaining > 60:
+                if dry_run or remaining > 80:
                     ids = await loaded_threads(client)
                     return await interrupt_active(client, ids, dry_run)
                 await asyncio.sleep(INTERVAL)
