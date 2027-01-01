@@ -44,7 +44,11 @@ export function live(turn, now = performance.now()) {
   return { tps: (samples.at(-1).tokens - baseline) * 1000 / duration, estimated: true };
 }
 
-export function average(turn) {
+export function average(turn, preferTurn = false) {
+  const turnMetric = turn?.nexusTps;
+  const measured = turnMetric?.durationMs > 0 && turnMetric.tokens > 0
+    ? { tps: turnMetric.tokens * 1000 / turnMetric.durationMs, estimated: false } : null;
+  if (preferTurn && measured) return measured;
   const messages = (turn?.items || []).filter(item => item.type === 'agentMessage' && (item.text || item.nexusTps));
   let tokens = 0;
   let durationMs = 0;
@@ -62,12 +66,7 @@ export function average(turn) {
       estimated = true;
     }
   }
-  if (durationMs > 0) return { tps: tokens * 1000 / durationMs, estimated };
-  const turnMetric = turn?.nexusTps;
-  if (turnMetric?.durationMs > 0 && turnMetric.tokens > 0) {
-    return { tps: turnMetric.tokens * 1000 / turnMetric.durationMs, estimated: false };
-  }
-  return null;
+  return durationMs > 0 ? { tps: tokens * 1000 / durationMs, estimated } : measured;
 }
 
 export function format(metric) {

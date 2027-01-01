@@ -444,7 +444,7 @@ export function turnFooter(turn, { busy = false, editing, settings, editableHist
   if (turn._local) return '';
   const complete = !isTurnRunning(turn);
   const duration = turnDuration(turn);
-  const metric = complete && throughput.enabled(settings, turn) && throughput.average(turn);
+  const metric = complete && throughput.enabled(settings, turn) && throughput.average(turn, isAgy(settings?.model));
   const completedAt = turn.completedAt == null ? '' : `<time class="turn-completed" datetime="${new Date(turn.completedAt * 1000).toISOString()}" data-tooltip="${t("结束时间")}" data-i18n-data-tooltip="结束时间">${formatDateTime(turn.completedAt)}</time>`;
   const hasReply = turn.items.some(item => item.type === 'agentMessage');
   const regeneratable = hasReply || turn.items.some(item => item.type === 'userMessage');

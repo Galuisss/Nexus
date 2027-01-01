@@ -426,6 +426,8 @@ class SessionService:
                 params = {**params, "item": {**params["item"], "nexusTps": metric}}
         if method == "turn/started":
             self.sessions.active_step_tools.pop(key, None)
+            if is_agy(thread_id):
+                self.sessions.agy_output_tokens[key] = 0
             self.sessions.step_started_at[key] = received_at
         elif method == "hook/completed":
             if not self.sessions.active_step_tools.get(key):
@@ -450,23 +452,14 @@ class SessionService:
             turn_id = params.get("turnId") or self.sessions.active_turns.get(key)
             last_usage = (params.get("tokenUsage") or {}).get("last") or {}
             out_tokens = last_usage.get("outputTokens") or 0
-            proxy_timing = self.sessions.consume_response_timing(key, now=received_at)
-            step_started = self.sessions.step_started_at.pop(key, None)
-            step_tokens = step_duration_ms = 0
-            if proxy_timing is not None:
-                step_tokens, step_duration_ms = proxy_timing
-            elif step_started is not None and isinstance(out_tokens, int) and out_tokens > 0:
-                elapsed_ms = round((received_at - step_started) * 1000)
-                if elapsed_ms >= 500:
-                    step_tokens, step_duration_ms = out_tokens, elapsed_ms
-            if turn_id and step_tokens > 0 and step_duration_ms >= 500:
+            step = self.sessions.step_throughput(key, out_tokens, received_at)
+            if turn_id and step:
                 turn_metric = await self.database.run(
                     self.records.add_turn_throughput,
                     machine_id,
                     thread_id,
                     turn_id,
-                    step_tokens,
-                    step_duration_ms,
+                    *step,
                 )
                 if turn_metric:
                     params = {**params, "turnId": turn_id, "turnNexusTps": turn_metric}

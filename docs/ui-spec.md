@@ -90,7 +90,9 @@ Completed-turn footers use 16px action icons and 14px metadata, including the na
 
 The context-usage sidebar shows a used-token donut and category percentages; estimated requests are labelled in its title. Unused capacity and diagnostic ledgers remain in the API and JSON export.
 
-TPS sampling and display are enabled only when `settings.summary` is `"none"`. Turns containing reasoning summaries also hide saved TPS. With TPS enabled, the running indicator includes a TPS field. While assistant text streams, it shows estimated output TPS over a rolling three-second window, using UTF-8 bytes / 4 as the token estimate. The first chunk establishes the sampling baseline; live sampling starts after 500 ms and falls to zero during output pauses. Between replies, the indicator shows the current turn's measured average; before any output it shows `— TPS`. Completed-turn footers show the same average beside elapsed time. Averages divide sampled assistant tokens by the combined first-to-last text-delta durations, excluding completion-event latency and tool time; unobserved replies are skipped. Native token counts replace estimates; `≈` marks estimates when completion telemetry is absent. Browser snapshots retain ongoing samples and completion metrics.
+TPS appears when a turn has measured steps or when `settings.summary` is `"none"` and the turn contains no reasoning summaries. During streaming, the running indicator estimates tokens as UTF-8 bytes / 4 over a rolling three-second window. Sampling starts 500 ms after the first chunk and pauses after three seconds without output. `≈` marks estimates and `— TPS` indicates no samples yet.
+
+Between replies and in completed-turn footers, Antigravity prefers the measured turn average, including after reload. Codex prefers message samples and falls back to the turn average. Message averages divide native or estimated tokens by the combined first-to-last text-delta durations. Turn averages divide measured output tokens by combined generation time, excluding tools. Browser snapshots retain ongoing samples and completion metrics.
 
 ## Terminals and files
 

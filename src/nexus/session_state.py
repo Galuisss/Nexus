@@ -1,4 +1,4 @@
-"""Session state derived from native Codex responses and notifications."""
+"""Session state derived from backend responses and notifications."""
 
 from copy import deepcopy
 from io import StringIO
@@ -74,6 +74,7 @@ class SessionState:
         self.streaming_messages: dict[tuple[str, str], dict[str, StreamingMessage]] = {}
         self.active_step_tools: dict[tuple[str, str], set[str]] = {}
         self.step_started_at: dict[tuple[str, str], float | None] = {}
+        self.agy_output_tokens: dict[tuple[str, str], int] = {}
         self.response_created_at: dict[tuple[str, str], float] = {}
         self.proxy_response_timing: dict[tuple[str, str], tuple[int, int, float]] = {}
         self.usage_bootstrapped: set[tuple[str, str]] = set()
@@ -117,9 +118,31 @@ class SessionState:
             return None
         return tokens, duration_ms
 
+    def step_throughput(
+        self, key: tuple[str, str], output_tokens: int, now: float
+    ) -> tuple[int, int] | None:
+        if not isinstance(output_tokens, int):
+            output_tokens = 0
+        if key in self.agy_output_tokens:
+            # ACP turnUsage is cumulative. Advance even for steps too short to time.
+            previous = self.agy_output_tokens[key]
+            if output_tokens <= previous:
+                return None
+            self.agy_output_tokens[key] = output_tokens
+            output_tokens -= previous
+
+        started = self.step_started_at.pop(key, None)
+        if timing := self.consume_response_timing(key, now=now):
+            return timing
+        if started is None or output_tokens <= 0:
+            return None
+        duration_ms = round((now - started) * 1000)
+        return (output_tokens, duration_ms) if duration_ms >= 500 else None
+
     def clear_step_timing(self, key: tuple[str, str]) -> None:
         self.active_step_tools.pop(key, None)
         self.step_started_at.pop(key, None)
+        self.agy_output_tokens.pop(key, None)
         self.response_created_at.pop(key, None)
         self.proxy_response_timing.pop(key, None)
 
@@ -387,6 +410,9 @@ class SessionState:
         }
         self.step_started_at = {
             key: value for key, value in self.step_started_at.items() if key[0] != machine_id
+        }
+        self.agy_output_tokens = {
+            key: value for key, value in self.agy_output_tokens.items() if key[0] != machine_id
         }
         self.response_created_at = {
             key: value for key, value in self.response_created_at.items() if key[0] != machine_id

@@ -493,7 +493,7 @@ function refreshTurnTimer() {
   $('working-duration').hidden = duration == null;
   const tpsEnabled = throughput.enabled(state.settings, turn);
   const realtime = tpsEnabled && state.online && machine(state.selected?.machineId)?.status === 'connected' && throughput.live(turn);
-  const metric = tpsEnabled && (realtime || throughput.average(turn));
+  const metric = tpsEnabled && (realtime || throughput.average(turn, view.isAgy(state.settings.model)));
   $('working-tps').textContent = throughput.format(metric) || '— TPS';
   $('working-tps').dataset.tooltip = realtime ? t("实时回复速度（估算）") : metric ? t("本轮已测回复平均速度") : t("等待回复输出");
   $('working-tps').hidden = !turn || !tpsEnabled;
