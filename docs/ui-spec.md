@@ -48,7 +48,7 @@ Attachments upload original files before sending. The composer has separate file
 
 Session Markdown resolves local images and file links on the session's machine, relative to its working directory. Images display inline through the file preview endpoint; file links open the file browser. Newly loaded image previews use distinct URLs to reflect overwritten files; each message retains its image URLs during streaming and control updates.
 
-Incoming agent and group deliveries align left with the group chat's sender name and Identicon, retaining the user-bubble styling. Group names appear beside the sender; CC recipients appear as separate avatar chips below the body. Prompt headers stay in model context; the transcript, copy action and editor show only the body. Editing and resending preserve delivery metadata and restore the prompt header. Historical Chinese and English headers use the same presentation. Direct user messages align right.
+Incoming agent and group deliveries align left with the group chat's sender name and Identicon, retaining the user-bubble styling. Group names appear beside the sender; CC recipients appear as separate avatar chips below the body. Delivered bodies render as Markdown. Copy and edit use the Markdown source. Prompt headers stay in model context. Editing and resending preserve delivery metadata and restore the prompt header. Historical Chinese and English headers use the same presentation. Direct user messages align right.
 
 ## Projects and session lists
 
@@ -75,6 +75,8 @@ Each opening shows a loading state until its own request completes. While open, 
 ## Transcript and message actions
 
 Each command, MCP, dynamic or function tool occupies one collapsible row. Expanding it shows adjacent call and result cards, with arguments or commands in the call card and output, errors and exit status in the result card. Updates preserve expansion and each card's scroll position.
+
+Nexus `send_message` call cards render the recipient and Markdown body above expandable raw arguments. Native `input` text takes precedence over `text`.
 
 Tool results display MCP and native text blocks directly, preserving line breaks, quotes and literal HTML. Structured-only results use formatted JSON.
 

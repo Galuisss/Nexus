@@ -334,6 +334,7 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .message-group .icon { width: 14px; height: 14px; flex-shrink: 0; }
 .user-bubble { background: var(--user); padding: 11px 17px; border-radius: 19px; max-width: 88%; white-space: pre-wrap; line-height: 1.85; }
 .incoming-message-content > .user-bubble { max-width: 100%; }
+.user-bubble > .markdown { white-space: normal; }
 .message-recipients { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .message-cc-label { margin-right: 2px; color: var(--muted); font-size: .75rem; }
 .message-recipient { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px 3px 3px; border: 1px solid var(--border); border-radius: 7px; font: .75rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -432,10 +433,15 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 5px 0; }
 .tool-content { margin: 3px 0 15px 20px; border: 1px solid var(--border); border-radius: 8px; background: var(--subtle); overflow: hidden; }
 .tool-content.tool-cards { display: grid; gap: 8px; border: 0; border-radius: 0; background: none; overflow: visible; }
 .tool-card { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--subtle); }
-.tool-card-heading { padding: 8px 14px; border-bottom: 1px solid var(--border); color: var(--text); }
+.tool-card-heading { padding: 8px 14px; border-bottom: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
+.tool-card > .markdown { color: var(--text); line-height: 1.7; overflow-wrap: anywhere; }
+.tool-arguments { border-top: 1px solid var(--border); }
+.tool-arguments > summary { padding: 8px 14px; cursor: pointer; }
 .tool-content pre { margin: 0; padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; font: .8125rem/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; color: var(--muted); max-height: 360px; overflow-y: auto; }
 .tool-content .markdown { padding: 10px 14px; font-size: .8125rem; }
 .tool-content .markdown p { margin-bottom: 7px; }
+:is(.user-bubble, .tool-card) > .markdown > :first-child { margin-top: 0; }
+:is(.user-bubble, .tool-card) > .markdown > :last-child { margin-bottom: 0; }
 .tool-content .markdown .code-block-header { padding: 4px 8px 4px 14px; }
 .file-change-heading { display: flex; gap: 6px; padding: 9px 13px; border-bottom: 1px solid var(--border); font-size: .8125rem; color: var(--text); }
 .tool-image-heading { display: flex; align-items: center; gap: 7px; padding: 8px 13px; border-bottom: 1px solid var(--border); font-size: .8125rem; color: var(--text); }

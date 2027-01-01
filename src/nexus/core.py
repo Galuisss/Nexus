@@ -103,6 +103,7 @@ class SessionService:
         self.messaging = AgentMessaging(self)
         self.listed_threads: dict[str, dict] = {}
         self.observer_tasks: set[asyncio.Task] = set()
+        self.wait_notifications: dict[tuple[str, str, str | None, str], asyncio.Task] = {}
         self._bootstrapping: set[tuple[str, str]] = set()
         self.viewers: dict[object, set[tuple[str, str]]] = {}
         self.project_tasks: dict[str, asyncio.Task] = {}
@@ -153,6 +154,10 @@ class SessionService:
 
     async def close(self) -> None:
         self.closing = True
+        notifications = list(self.wait_notifications.values())
+        for task in notifications:
+            task.cancel()
+        await asyncio.gather(*notifications, return_exceptions=True)
         await self.agy.close()
         await self.agent_limits.close()
         await self.terminals.close()
@@ -2549,17 +2554,72 @@ class SessionService:
         return {"reason": "running", "thread": thread, "requests": requests}
 
     async def wait_for_thread(
-        self, machine_id: str, thread_id: str, timeout: float = 60, turn_id: str | None = None
+        self,
+        machine_id: str,
+        thread_id: str,
+        timeout: float = 60,
+        turn_id: str | None = None,
+        *,
+        notify_thread_id: str | None = None,
     ) -> dict:
         deadline = asyncio.get_running_loop().time() + timeout
         cursor = self.events.sequence
+        await self.thread_state(machine_id, thread_id)
+        state = await self._wait_status(machine_id, thread_id, turn_id)
+        if state["reason"] != "running":
+            return state
+        if notify_thread_id is None:
+            return await self._wait_events(machine_id, thread_id, turn_id, cursor, state, deadline)
+
+        caller = await self.messaging.resolve(notify_thread_id)
+        recipient = (caller["machineId"], caller["threadId"])
+        if recipient == (machine_id, thread_id):
+            raise NexusError("无法订阅当前会话的完成通知")
+        key = (machine_id, thread_id, turn_id, caller["threadId"])
+        if key not in self.wait_notifications:
+            task = asyncio.create_task(
+                self._notify_wait(recipient, machine_id, thread_id, turn_id, cursor, state),
+                name=f"notify-{thread_id}",
+            )
+            self.wait_notifications[key] = task
+            task.add_done_callback(lambda _: self.wait_notifications.pop(key))
+        return {
+            "reason": "subscribed",
+            "machineId": machine_id,
+            "threadId": thread_id,
+            "turnId": turn_id,
+        }
+
+    async def _notify_wait(self, recipient, machine_id, thread_id, turn_id, cursor, state):
+        try:
+            result = await self._wait_events(machine_id, thread_id, turn_id, cursor, state)
+            turn = result.get("turn") or next(iter(result.get("history", [])), {})
+            reason = result["reason"]
+        except Exception:
+            logger.exception("Failed to watch %s/%s", machine_id, thread_id)
+            turn, reason = {}, "system_error"
+        if self.closing:
+            return
+        text = f"Nexus thread {machine_id}/{thread_id} · {reason}"
+        if identifier := turn.get("id") or turn_id:
+            text += f" · turn {identifier}"
+        if status := turn.get("status"):
+            text += f" · {status}"
+        try:
+            await self.send_message(
+                *recipient, {"actor": "tool", "actorName": "Nexus", "text": text}
+            )
+        except NexusError:
+            logger.exception("Failed to notify %s/%s", *recipient)
+
+    async def _wait_events(self, machine_id, thread_id, turn_id, cursor, state, deadline=None):
         iterator = self.events.subscribe(after=cursor, machine_id=machine_id)
         async with aclosing(iterator):
-            await self.thread_state(machine_id, thread_id)
-            state = await self._wait_status(machine_id, thread_id, turn_id)
             while state["reason"] == "running":
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
+                remaining = (
+                    None if deadline is None else deadline - asyncio.get_running_loop().time()
+                )
+                if remaining is not None and remaining <= 0:
                     return {**state, "reason": "timeout"}
                 try:
                     event = await asyncio.wait_for(anext(iterator), remaining)

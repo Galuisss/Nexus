@@ -111,6 +111,8 @@ url = "http://127.0.0.1:8765/mcp"
 
 Agents can manage tasks with `list_machines` → `create_thread` → `send_message` → `wait_for_thread`, and send messages to six-character session IDs or groups. See the [API and protocol contract](api-contract.md) for endpoints, tools, and events.
 
+For long tasks, call `wait_for_thread(machine_id, thread_id, turn_id=turn_id, notify=true)` once with the turn ID from `send_message`. On `subscribed`, continue other work or finish your turn. A Nexus message wakes an idle caller, steers active Codex or queues for active Antigravity. Use `read_history` for the result. Use `list_agents(running_only=true)` to see active agents.
+
 ## Demo scenes and screenshots
 
 [demo.json](../src/nexus/demo.json) defines the built-in scene; [demo.py](../src/nexus/demo.py) loads it and handles interactive behavior. Copy the JSON to customize machines, projects, sessions, messages, and approvals:

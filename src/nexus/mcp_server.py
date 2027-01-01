@@ -94,6 +94,7 @@ def create_mcp_server(url: str | None = None, *, agy_callers=None) -> MCPServer:
             "A list sends independent messages; cc=true shows each recipient the other recipients. "
             "set_group saves a named recipient list and list_groups reads group membership. "
             "To reply publicly in a group, use send_message with group_name; ordinary assistant output stays in your own conversation. "
+            "For long tasks use wait_for_thread with notify=true once. Nexus messages the caller when the wait ends. "
             "interrupt_turn and background task termination are separate operations. "
             "fork_thread accepts turn boundaries or turn_id with last_item_id for an assistant-message boundary. "
             "Forking a side conversation creates another side conversation under the same main thread. "
@@ -436,14 +437,16 @@ def create_mcp_server(url: str | None = None, *, agy_callers=None) -> MCPServer:
         ctx: Context,
         machine_id: str | None = None,
         thread_id: str | None = None,
+        running_only: bool = False,
     ) -> dict[str, Any]:
-        """List the root and all subagents in a conversation's agent tree.
+        """List a conversation's agent tree. Use running_only=true to omit inactive agents.
 
         Returns each agent's thread id, agentPath, parentThreadId, depth, model, reasoningEffort,
         effective serviceTier, and running status (running agents first).
         Omit machine_id and thread_id to list the caller's own agent tree.
         """
-        return await api.request("GET", await agent_tree_path(ctx, machine_id, thread_id))
+        path = await agent_tree_path(ctx, machine_id, thread_id)
+        return await api.request("GET", path, params={"runningOnly": running_only})
 
     @server.tool()
     async def update_subagent_settings(
@@ -829,15 +832,27 @@ def create_mcp_server(url: str | None = None, *, agy_callers=None) -> MCPServer:
     async def wait_for_thread(
         machine_id: str,
         thread_id: str,
+        ctx: Context,
         timeout_seconds: float = 60,
         turn_id: str | None = None,
+        notify: bool = False,
     ) -> dict[str, Any]:
         """Wait for completion, an input request, or a runtime error.
 
-        Returns reason, thread, and recent history or pending requests. On timeout, call again to continue waiting.
-        Supply turn_id from send_message to wait for that exact turn.
+        For long tasks set notify=true. If still running, returns reason="subscribed"
+        immediately and sends one message to the calling thread when the wait ends.
+        Continue other work or end your turn. Nexus wakes idle callers and queues
+        notifications for busy Antigravity callers. Already finished waits return
+        their result directly. timeout_seconds applies only to synchronous waits.
+        Supply turn_id from send_message to watch that exact turn, or omit it for idle.
         """
         path = _thread_path(machine_id, thread_id)
+        if notify:
+            return await api.request(
+                "POST",
+                f"{path}/wait",
+                json=_params(callerThreadId=caller(ctx), turnId=turn_id),
+            )
         return await api.request(
             "GET",
             f"{path}/wait",

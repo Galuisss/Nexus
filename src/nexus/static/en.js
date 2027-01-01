@@ -507,6 +507,8 @@ export default {
   "修改 {0} 个文件": count => `Edited ${count} ${Number(count) === 1 ? 'file' : 'files'}`,
   "修改已记录。": "Changes recorded.",
   "工具调用": "Tool call",
+  "原始参数": "Raw arguments",
+  "无法订阅当前会话的完成通知": "A conversation cannot subscribe to its own completion",
   "等待 {0}": "Wait {0}",
   "网页搜索": "Web search",
   "查看图片": "View image",

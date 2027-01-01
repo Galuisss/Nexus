@@ -211,12 +211,30 @@ function toolResult(value) {
   return toolValue(value?.structuredContent ?? value);
 }
 
-function toolCard(id, title, value) {
-  return `<section class="tool-card" data-tool-card="${h(id)}"><div class="tool-card-heading">${h(title)}</div><pre>${h(toolValue(value))}</pre></section>`;
+function sentMessage(item, input) {
+  const tool = item.tool || item.name;
+  const nexus = /^(?:mcp__)?nexus(?:_[a-f0-9]+)?$/.test(item.server || item.namespace);
+  if (tool !== 'mcp__nexus__send_message' && !(nexus && tool === 'send_message')) return;
+  if (typeof input === 'string') {
+    try { input = JSON.parse(input); } catch { return; }
+  }
+  const text = Array.isArray(input?.input) ? textContent(input.input.filter(part => part.type === 'text')) : input?.text;
+  if (!text) return;
+  const target = input.group_name || [input.thread_id].flat().filter(Boolean).map(id => String(id).slice(-6)).join(', ');
+  return { text, target };
+}
+
+function toolCard(id, title, value, message) {
+  if (message?.target) title = `${t("发送消息")} → ${message.target}`;
+  const raw = `<pre>${h(toolValue(value))}</pre>`;
+  const content = message
+    ? `<div class="markdown">${markdown(message.text)}</div><details class="tool-arguments" data-item-id="${h(id)}:args"><summary>${t("原始参数")}</summary>${raw}</details>`
+    : raw;
+  return `<section class="tool-card" data-tool-card="${h(id)}"><div class="tool-card-heading">${h(title)}</div>${content}</section>`;
 }
 
 function toolCards(item, title, input, output) {
-  const content = toolCard(`${item.id}:call`, t("工具调用"), input)
+  const content = toolCard(`${item.id}:call`, t("工具调用"), input, sentMessage(item, input))
     + (output === undefined ? '' : toolCard(`${item.id}:result`, t("工具返回"), toolResult(output)));
   return toolItem(item, title, 'terminal', content, { cards: true });
 }
@@ -285,7 +303,8 @@ function userContent(item, machineId, imageVersion) {
   const downloads = files.map(path => {
     return `<button type="button" class="message-file" data-download-machine="${h(machineId)}" data-download-path="${h(path)}" data-tooltip="${h(path)}">${icon('file-code')}<span>${h(basename(path))}</span>${icon('download')}</button>`;
   }).join('');
-  return h(text) + downloads + images.map(image => {
+  const body = text && messageDelivery(item) ? `<div class="markdown">${markdown(text)}</div>` : h(text);
+  return body + downloads + images.map(image => {
     const url = /^(data:image\/(png|jpeg|webp|gif);base64,|https?:\/\/)/i.test(image.url || '') ? image.url : image.path && machineId ? fileUrl(machineId, image.path, true, imageVersion) : '';
     const download = image.path && machineId ? `<button type="button" class="message-file" data-download-machine="${h(machineId)}" data-download-path="${h(image.path)}" data-tooltip="${h(image.path)}">${icon('image')}<span>${h(basename(image.path))}</span>${icon('download')}</button>` : '';
     return url ? `<button type="button" class="message-image" data-preview-image aria-label="${t("预览图片")}" data-i18n-aria-label="预览图片"><img src="${h(url)}" alt="${t("用户图片")}" loading="lazy" data-i18n-alt="用户图片"></button>${download}` : `<div class="message-image-path">${icon('image')}${h(image.path || t("图片"))}</div>`;

@@ -725,13 +725,15 @@ def create_app(
         )
 
     @app.get("/api/machines/{machine_id}/threads/{thread_id}/agents")
-    async def thread_agents(machine_id: str, thread_id: str):
-        return JSONResponse(
+    async def thread_agents(machine_id: str, thread_id: str, runningOnly: bool = False):
+        tree = (
             await service.agy.host(machine_id).agents(thread_id)
             if is_agy(thread_id)
-            else await service.agent_limits.list_agents(machine_id, thread_id),
-            headers={"Cache-Control": "no-store"},
+            else await service.agent_limits.list_agents(machine_id, thread_id)
         )
+        if runningOnly:
+            tree = {**tree, "data": [agent for agent in tree["data"] if agent["running"]]}
+        return JSONResponse(tree, headers={"Cache-Control": "no-store"})
 
     @app.patch("/api/machines/{machine_id}/threads/{thread_id}/agents/settings")
     async def subagent_settings(machine_id: str, thread_id: str, body: dict = Body(...)):
@@ -806,6 +808,17 @@ def create_app(
         turnId: str | None = None,
     ):
         return await service.wait_for_thread(machine_id, thread_id, timeoutSeconds, turnId)
+
+    @app.post("/api/machines/{machine_id}/threads/{thread_id}/wait")
+    async def notify_thread(
+        machine_id: str,
+        thread_id: str,
+        callerThreadId: str = Body(..., min_length=1),
+        turnId: str | None = Body(None),
+    ):
+        return await service.wait_for_thread(
+            machine_id, thread_id, turn_id=turnId, notify_thread_id=callerThreadId
+        )
 
     @app.patch("/api/machines/{machine_id}/threads/{thread_id}/settings")
     async def thread_settings(machine_id: str, thread_id: str, body: dict = Body(...)):
